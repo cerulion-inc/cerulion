@@ -870,6 +870,13 @@ any node whose name begins with `cerulion_replay_`, any unnamed publisher, or
 a publisher the daemon had not identified before it departed. The driver must
 therefore run under a named node that is none of those forms.
 
+Run the driver and `cerulion-rcpd` as the same OS user: by default, the
+transport's shared-memory and metadata files are accessible only to the
+user that created them, so processes of two unprivileged users cannot share
+a topic. The filter does not compare user ids, but when the daemon lacks
+permission to inspect a publisher's node, it logs a warning and drops that
+publisher's frames, so no observation or outcome from it is used.
+
 The `cerulion_rcp` codec refuses any malformed command frame, a malformed
 `estop` included, and does not enforce a driver's fault response. A driver
 must therefore advance its stop generation, latch its stop, halt, and fence
