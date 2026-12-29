@@ -1176,10 +1176,17 @@ fn read_frame_validity(reader: &BagReader, scan: &BagScan) -> (FrameValiditySumm
     if !scan.finalized {
         return (FrameValiditySummary::default(), 0);
     }
-    let expected_hashes: BTreeMap<&str, u64> = scan
+    let expected_hashes: BTreeMap<&str, (u64, bool)> = scan
         .channels
         .iter()
-        .filter_map(|c| c.schema_hash.map(|h| (c.topic.as_str(), h)))
+        .filter_map(|c| {
+            c.schema_hash.map(|h| {
+                (
+                    c.topic.as_str(),
+                    (h, bag_cmd::is_refused_rcp_command_channel(c)),
+                )
+            })
+        })
         .collect();
     if expected_hashes.is_empty() {
         return (
@@ -1205,7 +1212,7 @@ fn read_frame_validity(reader: &BagReader, scan: &BagScan) -> (FrameValiditySumm
         return (FrameValiditySummary::default(), 0);
     };
 
-    let mut channel_hash: BTreeMap<u16, Option<(u64, bool, bool)>> = BTreeMap::new();
+    let mut channel_hash: BTreeMap<u16, Option<(u64, bool, bool, bool)>> = BTreeMap::new();
     let mut valid_channels: BTreeSet<u16> = BTreeSet::new();
     let mut valid_frames = 0u64;
     let mut rejected_frames = 0u64;
@@ -1214,17 +1221,20 @@ fn read_frame_validity(reader: &BagReader, scan: &BagScan) -> (FrameValiditySumm
     while let Ok(Some((channel_id, span))) = walk.next_user_frame() {
         let info = *channel_hash.entry(channel_id).or_insert_with(|| {
             let topic = walk.topic(channel_id);
-            expected_hashes.get(topic).map(|&hash| {
+            expected_hashes.get(topic).map(|&(hash, is_rcp_refused)| {
                 let is_v1 = legacy_topics.contains(topic);
                 let is_earlier_remap = !is_v1 && earlier_hash_topics.contains(topic);
-                (hash, is_v1, is_earlier_remap)
+                (hash, is_v1, is_earlier_remap, is_rcp_refused)
             })
         });
-        let Some((expected_hash, is_v1, is_earlier_remap)) = info else {
+        let Some((expected_hash, is_v1, is_earlier_remap, is_rcp_refused)) = info else {
             continue;
         };
         if is_earlier_remap {
             earlier_hash_remap_bytes = earlier_hash_remap_bytes.saturating_add(span.len as u64);
+        }
+        if is_rcp_refused {
+            continue;
         }
         let frame = reader.frame(&span);
         let is_valid = if is_v1 && frame.len() >= V1_HEADER_SIZE {
@@ -1485,6 +1495,13 @@ pub fn evaluate_bag_info(inputs: BagInfoInputs) -> BagInfoReport {
         || unproven_final_step.is_some_and(|t| t.previous_step.is_none());
     let legacy_upgrade_exceeded =
         scan.legacy_upgrade_bytes > cerulion_bag::LEGACY_UPGRADE_CAP_BYTES as u64;
+    let rcp_command_only_unplayable = scan.finalized
+        && scan.channels.iter().any(|c| c.frames > 0)
+        && scan
+            .channels
+            .iter()
+            .filter(|c| c.frames > 0)
+            .all(bag_cmd::is_refused_rcp_command_channel);
     let next_step = choose_next_step(
         &bag_path,
         bag_path_utf8,
@@ -1492,6 +1509,7 @@ pub fn evaluate_bag_info(inputs: BagInfoInputs) -> BagInfoReport {
         verify_blocked,
         verify_only_unknown.as_deref(),
         legacy_upgrade_exceeded,
+        rcp_command_only_unplayable,
     );
     let mut unknowns = build_unknowns(
         &scan,
@@ -2102,15 +2120,29 @@ fn evaluate_replayability(
     }
 
     let populated_channels = scan.channels.iter().filter(|c| c.frames > 0).count();
+    let rcp_refused_channels = scan
+        .channels
+        .iter()
+        .filter(|c| c.frames > 0 && bag_cmd::is_refused_rcp_command_channel(c))
+        .count();
+    let descriptorless_channels = scan
+        .channels
+        .iter()
+        .filter(|c| c.frames > 0 && c.schema_hash.is_none())
+        .count();
     let playable_channels = scan
         .channels
         .iter()
-        .filter(|c| c.frames > 0 && c.schema_hash.is_some())
+        .filter(|c| {
+            c.frames > 0 && c.schema_hash.is_some() && !bag_cmd::is_refused_rcp_command_channel(c)
+        })
         .count();
     let playable_frames: u64 = scan
         .channels
         .iter()
-        .filter(|c| c.frames > 0 && c.schema_hash.is_some())
+        .filter(|c| {
+            c.frames > 0 && c.schema_hash.is_some() && !bag_cmd::is_refused_rcp_command_channel(c)
+        })
         .map(|c| c.frames)
         .sum();
     let legacy_upgrade_cap = cerulion_bag::LEGACY_UPGRADE_CAP_BYTES as u64;
@@ -2128,41 +2160,90 @@ fn evaluate_replayability(
             ),
         }
     } else if playable_channels == 0 {
+        let reason = if rcp_refused_channels > 0 && descriptorless_channels == 0 {
+            format!(
+                "All {rcp_refused_channels} populated topic(s) carry recorded RCP command frames and are refused by plain `cerulion bag play`."
+            )
+        } else if rcp_refused_channels > 0 {
+            format!(
+                "None of the {populated_channels} populated topic(s) can be played by plain `cerulion bag play`: {rcp_refused_channels} topic(s) carry recorded RCP command frames and are refused, and {descriptorless_channels} topic(s) carry no Cerulion schema descriptor hash."
+            )
+        } else {
+            format!(
+                "None of the {populated_channels} populated topic(s) carry a Cerulion schema descriptor hash; `cerulion bag play` refuses channels without one."
+            )
+        };
         ModeAssessment {
             status: CapabilityStatus::Unsupported,
-            reason: format!(
-                "None of the {populated_channels} populated topic(s) carry a Cerulion schema descriptor hash; `cerulion bag play` refuses channels without one."
-            ),
+            reason,
         }
     } else if frame_validity.checked
         && frame_validity.valid_frames == 0
         && frame_validity.rejected_frames > 0
     {
-        ModeAssessment {
-            status: CapabilityStatus::Unsupported,
-            reason: format!(
+        let reason = if rcp_refused_channels > 0 {
+            format!(
+                "All {} frame(s) across the {playable_channels} non-command descriptor-bearing topic(s) failed wire-frame validation (malformed header, size mismatch, or schema-hash mismatch), and {rcp_refused_channels} topic(s) carry recorded RCP command frames and are refused by plain `cerulion bag play`.",
+                frame_validity.rejected_frames
+            )
+        } else {
+            format!(
                 "All {} frame(s) across the {playable_channels} descriptor-bearing topic(s) failed wire-frame validation (malformed header, size mismatch, or schema-hash mismatch) and will be rejected by `cerulion bag play`.",
                 frame_validity.rejected_frames
-            ),
+            )
+        };
+        ModeAssessment {
+            status: CapabilityStatus::Unsupported,
+            reason,
         }
     } else if frame_validity.checked && frame_validity.rejected_frames > 0 {
-        ModeAssessment {
-            status: CapabilityStatus::Supported,
-            reason: format!(
+        let reason = if rcp_refused_channels > 0 && descriptorless_channels > 0 {
+            format!(
+                "Partial playback: {} of {} playable descriptor-bearing frame(s) across {} topic(s) pass wire-frame validation; {} frame(s) will be rejected, {rcp_refused_channels} topic(s) carrying recorded RCP command frames will be refused, and {descriptorless_channels} topic(s) without a descriptor hash will be skipped by `cerulion bag play`.",
+                frame_validity.valid_frames,
+                frame_validity.valid_frames + frame_validity.rejected_frames,
+                frame_validity.valid_channels,
+                frame_validity.rejected_frames
+            )
+        } else if rcp_refused_channels > 0 {
+            format!(
+                "Partial playback: {} of {} playable descriptor-bearing frame(s) across {} topic(s) pass wire-frame validation; {} frame(s) will be rejected and {rcp_refused_channels} topic(s) carrying recorded RCP command frames will be refused by `cerulion bag play`.",
+                frame_validity.valid_frames,
+                frame_validity.valid_frames + frame_validity.rejected_frames,
+                frame_validity.valid_channels,
+                frame_validity.rejected_frames
+            )
+        } else {
+            format!(
                 "Partial playback: {} of {} descriptor-bearing frame(s) across {} topic(s) pass wire-frame validation; {} frame(s) will be rejected by `cerulion bag play`.",
                 frame_validity.valid_frames,
                 frame_validity.valid_frames + frame_validity.rejected_frames,
                 frame_validity.valid_channels,
                 frame_validity.rejected_frames
-            ),
-        }
-    } else if playable_channels < populated_channels {
-        let skipped = populated_channels - playable_channels;
+            )
+        };
         ModeAssessment {
             status: CapabilityStatus::Supported,
-            reason: format!(
+            reason,
+        }
+    } else if playable_channels < populated_channels {
+        let reason = if rcp_refused_channels > 0 && descriptorless_channels == 0 {
+            format!(
+                "Partial playback: {playable_channels} of {populated_channels} populated topic(s) ({playable_frames} frame(s)) can be played onto local shared memory; {rcp_refused_channels} topic(s) carrying recorded RCP command frames will be refused by plain `cerulion bag play`."
+            )
+        } else if rcp_refused_channels > 0 {
+            format!(
+                "Partial playback: {playable_channels} of {populated_channels} populated topic(s) ({playable_frames} frame(s)) can be played onto local shared memory; {rcp_refused_channels} topic(s) carrying recorded RCP command frames will be refused and {descriptorless_channels} topic(s) without a descriptor hash will be skipped by plain `cerulion bag play`."
+            )
+        } else {
+            let skipped = populated_channels - playable_channels;
+            format!(
                 "Partial playback: {playable_channels} of {populated_channels} populated topic(s) ({playable_frames} frame(s)) carry a Cerulion schema descriptor hash and can be played; {skipped} topic(s) without a descriptor hash will be skipped by `cerulion bag play`."
-            ),
+            )
+        };
+        ModeAssessment {
+            status: CapabilityStatus::Supported,
+            reason,
         }
     } else {
         ModeAssessment {
@@ -3236,6 +3317,7 @@ fn choose_next_step(
     verify_blocked: bool,
     verify_only_unknown: Option<&str>,
     legacy_upgrade_exceeded: bool,
+    rcp_command_only_unplayable: bool,
 ) -> NextStep {
     let quoted = format_cli_path_arg(bag_path);
     if replayability.rerun_from_start.status == CapabilityStatus::Supported
@@ -3283,6 +3365,13 @@ fn choose_next_step(
             action: NextStepAction::UpgradeOrMigrate,
             command: None,
             summary: "Write a migrated copy into a new bag with `cerulion bag migrate` to fit within this build's in-memory upgrade cap (migration may refuse unupgradable frames, unmatched schema hashes, or damaged graph YAML; if migration refuses this bag, open it with a recording-era Cerulion build)."
+                .to_string(),
+        }
+    } else if rcp_command_only_unplayable {
+        NextStep {
+            action: NextStepAction::UpgradeOrMigrate,
+            command: None,
+            summary: "This recording is intact, but plain `cerulion bag play` refuses recorded RCP command channels and this bag lacks the embedded graph and trace needed for `--resim all`."
                 .to_string(),
         }
     } else {

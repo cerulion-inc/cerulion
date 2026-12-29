@@ -11,14 +11,20 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use cerulion_bag::legacy_fixture::{downgrade_bag_to_v1, restamp_bag_with_earlier_hash};
+use cerulion_bag::legacy_fixture::{
+    downgrade_bag_to_v1, downgrade_bag_to_v1_editing, restamp_bag_with_earlier_hash,
+};
 use cerulion_bag::{BagReader, BagWriter, BagWriterConfig, TopicSchema};
 use cerulion_cli_engine::bag_cmd::{self, PlayOptions};
+use cerulion_cli_engine::bag_info_json::{
+    self, BagInfoInputs, CapabilityStatus, FrameValiditySummary, NextStepAction,
+};
 use cerulion_cli_engine::topic_cmd::STD_MSGS_STRING_SCHEMA_HASH;
+use cerulion_core::trace::bag::PREVIOUS_HASH_RECIPE;
 use cerulion_core::transport::{TransportConfig, TransportManager};
 use cerulion_core::wire::{MaxSliceLen, WireHeader};
 
-const EARLIER_STRING_HASH: u64 = 0x1111_2222_3333_4444;
+const NON_STRING_SCHEMA_HASH: u64 = 0x1122_3344_5566_7788;
 
 fn unique() -> u64 {
     static N: AtomicU64 = AtomicU64::new(0);
@@ -124,6 +130,18 @@ fn assert_rcp_refusal_text(text: &str) {
     assert!(
         text.contains("RCP command"),
         "refusal message must explain it is an RCP command channel, got:\n{text}"
+    );
+    assert!(
+        text.contains("private shared-memory namespace"),
+        "refusal message must describe the private shared-memory namespace, got:\n{text}"
+    );
+    assert!(
+        text.contains("safe to drive or disconnected"),
+        "refusal message must warn about nodes that drive hardware directly, got:\n{text}"
+    );
+    assert!(
+        !text.contains("isolated resimulation"),
+        "refusal message must not claim isolated resimulation, got:\n{text}"
     );
     assert!(
         !text.contains("Stop the live producer"),
@@ -572,7 +590,10 @@ fn evasion_cases_attach_earlier_hash_and_legacy_v1_are_refused() {
     .expect_err("attach-mode unknown schema channel must be refused");
     assert_rcp_refusal_text(&err.to_string());
 
-    // Earlier hash recipe channel.
+    // Earlier hash recipe channel: std_msgs/String has a single primitive
+    // `string data` field, so its recipe-3 hash equals STD_MSGS_STRING_SCHEMA_HASH.
+    // Restamp the bag as PREVIOUS_HASH_RECIPE and assert apply_earlier_hashes
+    // exercises the mapping before plain bag play refuses it.
     let earlier_topic = format!("/evade/earlier_{}", unique());
     let earlier_src = write_bag(
         tmp.path(),
@@ -594,10 +615,27 @@ fn evasion_cases_attach_earlier_hash_and_legacy_v1_are_refused() {
     );
     let earlier_bag = tmp.path().join("earlier.mcap");
     let mut remap = BTreeMap::new();
-    remap.insert(earlier_topic.clone(), EARLIER_STRING_HASH);
+    remap.insert(earlier_topic.clone(), STD_MSGS_STRING_SCHEMA_HASH);
     let earlier_bytes =
         restamp_bag_with_earlier_hash(&std::fs::read(&earlier_src).expect("read"), &remap);
     std::fs::write(&earlier_bag, earlier_bytes).expect("write earlier");
+    {
+        let reader = BagReader::open(&earlier_bag).expect("open earlier");
+        let mut scan = bag_cmd::scan_bag(&reader, &earlier_bag).expect("scan earlier");
+        bag_cmd::apply_earlier_hashes(&mut scan, &reader, None, None);
+        let ch = scan
+            .channels
+            .iter()
+            .find(|c| c.topic == earlier_topic)
+            .expect("earlier channel");
+        assert_eq!(ch.hash_recipe, Some(PREVIOUS_HASH_RECIPE));
+        assert_eq!(
+            ch.current_hash,
+            Some(STD_MSGS_STRING_SCHEMA_HASH),
+            "earlier-recipe std_msgs/String channel must be matched by apply_earlier_hashes"
+        );
+        assert!(scan.earlier_hash_unmatched.is_empty());
+    }
     let mut banner = Vec::new();
     let err = bag_cmd::bag_play_with_manager(
         &mgr,
@@ -642,6 +680,101 @@ fn evasion_cases_attach_earlier_hash_and_legacy_v1_are_refused() {
     )
     .expect_err("legacy v1 command channel must be refused");
     assert_rcp_refusal_text(&err.to_string());
+
+    // Mixed header versions on a legacy topic: frame 1 is a harmless 32-byte v1
+    // frame, frame 2 is a current 40-byte-header RCP command frame on the same
+    // topic (in legacy_wire_header_topics).
+    let mixed_v1_topic = format!("/evade/mixed_v1_{}", unique());
+    let mixed_v1_src = write_bag(
+        tmp.path(),
+        "mixed_v1_src.mcap",
+        &[ChannelSpec {
+            topic: &mixed_v1_topic,
+            schema_name: "std_msgs/String",
+            schema_hash: STD_MSGS_STRING_SCHEMA_HASH,
+            frames: vec![
+                (1, 1_000_000, string_frame(1, 1_000_000, "harmless v1")),
+                (2, 2_000_000, string_frame(2, 2_000_000, "placeholder")),
+            ],
+        }],
+    );
+    let mixed_v1_bag = tmp.path().join("mixed_v1.mcap");
+    let v2_cmd_frame = string_frame(
+        2,
+        2_000_000,
+        r#"{"call_id":9,"tool":"move_joints","args":{"stop_generation":0}}"#,
+    );
+    let mut seen = 0usize;
+    let mixed_v1_bytes =
+        downgrade_bag_to_v1_editing(&std::fs::read(&mixed_v1_src).expect("read"), |t, frame| {
+            if t == mixed_v1_topic {
+                seen += 1;
+                if seen == 2 {
+                    *frame = v2_cmd_frame.clone();
+                }
+            }
+        });
+    std::fs::write(&mixed_v1_bag, mixed_v1_bytes).expect("write mixed_v1");
+    {
+        let reader = BagReader::open(&mixed_v1_bag).expect("open mixed_v1");
+        let scan = bag_cmd::scan_bag(&reader, &mixed_v1_bag).expect("scan mixed_v1");
+        assert!(scan.legacy_wire_header_topics.contains(&mixed_v1_topic));
+        assert!(scan.channels[0].has_rcp_command);
+    }
+    let mut banner = Vec::new();
+    let err = bag_cmd::bag_play_with_manager(
+        &mgr,
+        &mixed_v1_bag,
+        PlayOptions::default(),
+        Arc::new(AtomicBool::new(true)),
+        &mut banner,
+    )
+    .expect_err("mixed v1/v2 topic with a current-layout command frame must be refused");
+    assert_rcp_refusal_text(&err.to_string());
+
+    // Hash-gated, never name-gated: std_msgs/String hash under a misleading
+    // schema name must still be refused; hash 0 placeholder must also be refused.
+    for (label, name, hash) in [
+        (
+            "misleading_name",
+            "custom_msgs/Telemetry",
+            STD_MSGS_STRING_SCHEMA_HASH,
+        ),
+        ("hash_zero_placeholder", "unknown", 0u64),
+    ] {
+        let topic = format!("/evade/{label}_{}", unique());
+        let bag = write_bag(
+            tmp.path(),
+            &format!("{label}.mcap"),
+            &[ChannelSpec {
+                topic: &topic,
+                schema_name: name,
+                schema_hash: hash,
+                frames: vec![(
+                    1,
+                    1_000_000,
+                    string_frame_padded(
+                        hash,
+                        1,
+                        1_000_000,
+                        r#"{"call_id":1,"tool":"estop_clear","args":{"stop_generation":1}}"#,
+                        0,
+                        0,
+                    ),
+                )],
+            }],
+        );
+        let mut banner = Vec::new();
+        let err = bag_cmd::bag_play_with_manager(
+            &mgr,
+            &bag,
+            PlayOptions::default(),
+            Arc::new(AtomicBool::new(true)),
+            &mut banner,
+        )
+        .expect_err(&format!("{label}: must be refused"));
+        assert_rcp_refusal_text(&err.to_string());
+    }
 }
 
 #[test]
@@ -751,6 +884,322 @@ fn bag_info_on_command_bag_succeeds_unchanged() {
     assert!(rendered.contains(topic), "{rendered}");
     assert!(
         !rendered.contains("REFUSED"),
-        "bag info output must not change for command bags:\n{rendered}"
+        "human-readable bag info output must not change for command bags:\n{rendered}"
+    );
+}
+
+#[test]
+fn non_string_schema_with_envelope_json_in_first_variable_field_still_plays() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mgr = manager("non_string_schema");
+    let topic = format!("/custom/envelope_field_{}", unique());
+    let sub = mgr.create_subscriber(&topic).expect("sub");
+
+    let frame = string_frame_padded(
+        NON_STRING_SCHEMA_HASH,
+        1,
+        1_000_000,
+        r#"{"call_id":1,"tool":"move_joints","args":{"stop_generation":0}}"#,
+        0,
+        0,
+    );
+    let bag = write_bag(
+        tmp.path(),
+        "non_string.mcap",
+        &[ChannelSpec {
+            topic: &topic,
+            schema_name: "custom_msgs/LogEntry",
+            schema_hash: NON_STRING_SCHEMA_HASH,
+            frames: vec![(1, 1_000_000, frame)],
+        }],
+    );
+
+    let running = Arc::new(AtomicBool::new(true));
+    let mgr_play = Arc::clone(&mgr);
+    let bag_play_path = bag.clone();
+    let flag = Arc::clone(&running);
+    let handle = std::thread::spawn(move || {
+        let mut banner = Vec::new();
+        bag_cmd::bag_play_with_manager(
+            &mgr_play,
+            &bag_play_path,
+            PlayOptions {
+                repeat: true,
+                ..PlayOptions::default()
+            },
+            flag,
+            &mut banner,
+        )
+    });
+
+    let received = collect_frames(&sub, 1);
+    running.store(false, Ordering::Relaxed);
+    let summary = handle
+        .join()
+        .expect("player thread")
+        .expect("non-std_msgs/String channel must play");
+    assert!(
+        !received.is_empty(),
+        "non-std_msgs/String channel carrying envelope JSON must still deliver"
+    );
+    assert!(summary.refused.is_empty());
+}
+
+#[test]
+fn bag_info_json_reflects_rcp_command_channel_refusal() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Command-only bag: play_recorded_messages is Unsupported naming RCP
+    // commands, and next_step does not recommend plain playback or re-record.
+    let cmd_only_bag = write_bag(
+        tmp.path(),
+        "cmd_only.mcap",
+        &[ChannelSpec {
+            topic: "/arm/rcp/command",
+            schema_name: "std_msgs/String",
+            schema_hash: STD_MSGS_STRING_SCHEMA_HASH,
+            frames: vec![(
+                1,
+                1_000_000,
+                string_frame(
+                    1,
+                    1_000_000,
+                    r#"{"call_id":1,"tool":"move_joints","args":{"stop_generation":0}}"#,
+                ),
+            )],
+        }],
+    );
+    let report = bag_info_json::bag_info_report(&cmd_only_bag, None).expect("cmd_only json");
+    assert_eq!(
+        report.replayability.play_recorded_messages.status,
+        CapabilityStatus::Unsupported
+    );
+    assert!(
+        report
+            .replayability
+            .play_recorded_messages
+            .reason
+            .contains("RCP command"),
+        "{}",
+        report.replayability.play_recorded_messages.reason
+    );
+    assert_ne!(
+        report.next_step.action,
+        NextStepAction::PlayRecordedMessages
+    );
+    assert_ne!(report.next_step.action, NextStepAction::ReRecord);
+    assert!(
+        report.next_step.summary.contains("intact")
+            && report.next_step.summary.contains("RCP command"),
+        "unexpected next_step summary: {}",
+        report.next_step.summary
+    );
+    assert!(report.next_step.command.is_none());
+
+    // 2. Mixed bag (command + harmless): partial playback naming RCP commands.
+    let mixed_bag = write_bag(
+        tmp.path(),
+        "mixed.mcap",
+        &[
+            ChannelSpec {
+                topic: "/arm/rcp/command",
+                schema_name: "std_msgs/String",
+                schema_hash: STD_MSGS_STRING_SCHEMA_HASH,
+                frames: vec![(
+                    1,
+                    1_000_000,
+                    string_frame(
+                        1,
+                        1_000_000,
+                        r#"{"call_id":1,"tool":"hold","args":{"stop_generation":0}}"#,
+                    ),
+                )],
+            },
+            ChannelSpec {
+                topic: "/arm/status",
+                schema_name: "std_msgs/String",
+                schema_hash: STD_MSGS_STRING_SCHEMA_HASH,
+                frames: vec![(2, 2_000_000, string_frame(2, 2_000_000, "ok"))],
+            },
+        ],
+    );
+    let mixed_report = bag_info_json::bag_info_report(&mixed_bag, None).expect("mixed json");
+    assert_eq!(
+        mixed_report.replayability.play_recorded_messages.status,
+        CapabilityStatus::Supported
+    );
+    assert!(
+        mixed_report
+            .replayability
+            .play_recorded_messages
+            .reason
+            .contains("Partial playback")
+            && mixed_report
+                .replayability
+                .play_recorded_messages
+                .reason
+                .contains("RCP command"),
+        "{}",
+        mixed_report.replayability.play_recorded_messages.reason
+    );
+
+    // 3. Mixed bag with invalid frame + RCP command channel: read_frame_validity
+    // excludes the refused command channel's valid frame, and partial playback
+    // names both rejected frames and RCP commands.
+    let mut bad_frame = string_frame(3, 3_000_000, "corrupt");
+    bad_frame[0..8].copy_from_slice(&0xDEAD_BEEF_u64.to_le_bytes());
+    let mixed_invalid_bag = write_bag(
+        tmp.path(),
+        "mixed_invalid.mcap",
+        &[
+            ChannelSpec {
+                topic: "/arm/rcp/command",
+                schema_name: "std_msgs/String",
+                schema_hash: STD_MSGS_STRING_SCHEMA_HASH,
+                frames: vec![(
+                    1,
+                    1_000_000,
+                    string_frame(
+                        1,
+                        1_000_000,
+                        r#"{"call_id":1,"tool":"estop","args":{"stop_generation":1}}"#,
+                    ),
+                )],
+            },
+            ChannelSpec {
+                topic: "/arm/status",
+                schema_name: "std_msgs/String",
+                schema_hash: STD_MSGS_STRING_SCHEMA_HASH,
+                frames: vec![
+                    (2, 2_000_000, string_frame(2, 2_000_000, "good")),
+                    (3, 3_000_000, bad_frame.clone()),
+                ],
+            },
+        ],
+    );
+    let mixed_invalid_report =
+        bag_info_json::bag_info_report(&mixed_invalid_bag, None).expect("mixed_invalid json");
+    assert_eq!(
+        mixed_invalid_report
+            .replayability
+            .play_recorded_messages
+            .status,
+        CapabilityStatus::Supported
+    );
+    let r = &mixed_invalid_report
+        .replayability
+        .play_recorded_messages
+        .reason;
+    assert!(
+        r.contains("Partial playback") && r.contains("1 of 2") && r.contains("RCP command"),
+        "expected 1 of 2 playable frames (excluding command channel) and RCP command mention:\n{r}"
+    );
+
+    // 4. Command channel + non-command channel whose frames are ALL invalid:
+    // Unsupported (must not count the refused command channel's valid frame!).
+    let cmd_plus_all_invalid_bag = write_bag(
+        tmp.path(),
+        "cmd_plus_all_invalid.mcap",
+        &[
+            ChannelSpec {
+                topic: "/arm/rcp/command",
+                schema_name: "std_msgs/String",
+                schema_hash: STD_MSGS_STRING_SCHEMA_HASH,
+                frames: vec![(
+                    1,
+                    1_000_000,
+                    string_frame(
+                        1,
+                        1_000_000,
+                        r#"{"call_id":1,"tool":"estop_clear","args":{"stop_generation":1}}"#,
+                    ),
+                )],
+            },
+            ChannelSpec {
+                topic: "/arm/broken",
+                schema_name: "std_msgs/String",
+                schema_hash: STD_MSGS_STRING_SCHEMA_HASH,
+                frames: vec![(2, 2_000_000, bad_frame)],
+            },
+        ],
+    );
+    let broken_report =
+        bag_info_json::bag_info_report(&cmd_plus_all_invalid_bag, None).expect("broken json");
+    assert_eq!(
+        broken_report.replayability.play_recorded_messages.status,
+        CapabilityStatus::Unsupported
+    );
+    assert!(
+        broken_report
+            .replayability
+            .play_recorded_messages
+            .reason
+            .contains("RCP command"),
+        "{}",
+        broken_report.replayability.play_recorded_messages.reason
+    );
+
+    // 5. Pure evaluation: mixed bag with playable + RCP command + descriptorless
+    // channel reports partial playback naming both causes.
+    let reader = BagReader::open(&mixed_bag).expect("open mixed");
+    let mut scan = bag_cmd::scan_bag(&reader, &mixed_bag).expect("scan mixed");
+    scan.channels.push(bag_cmd::ChannelScan {
+        topic: "/foreign/raw".to_string(),
+        schema_name: "foreign".to_string(),
+        schema_hash: None,
+        hash_recipe: None,
+        current_hash: None,
+        frames: 2,
+        max_frame_len: 64,
+        first_log_time: Some(1),
+        last_log_time: Some(2),
+        has_rcp_command: false,
+    });
+    let inputs = BagInfoInputs {
+        bag_path: mixed_bag.display().to_string(),
+        bag_path_utf8: true,
+        scan,
+        capture_scope: bag_cmd::CaptureMetadataScope::ThisFile,
+        frame_validity: FrameValiditySummary {
+            checked: true,
+            valid_frames: 1,
+            rejected_frames: 0,
+            valid_channels: 1,
+        },
+        completeness_status: bag_info_json::CompletenessStatus::Finalized,
+        flashback: bag_info_json::FlashbackFullReading::Absent,
+        coverage: bag_cmd::CoverageReading::AbsentPre942,
+        state_coverage: bag_cmd::StateCoverageReading::Absent,
+        state_rings: bag_cmd::StateRingsReading::NotAnAttach,
+        graph: bag_info_json::GraphAttachmentReading::Absent,
+        coordination: None,
+        recorder_refusal: None,
+        trace: bag_info_json::TraceReading::Present {
+            records: 0,
+            departure_records: 0,
+            rank_first_steps: BTreeMap::new(),
+            rank_last_boundary_target_ns: BTreeMap::new(),
+        },
+        trace_manifests: bag_info_json::TraceManifestsReading::Missing,
+        anchor_check: bag_info_json::AnchorCheckReading::Unchecked,
+        unproven_final_step: None,
+        earlier_hash_remap_bytes: 0,
+        resim_precheck_refusal: None,
+        resim_neutral_unknown: None,
+        verify_only_refusal: None,
+        verify_only_unknown: None,
+        driver_stamp_absent: false,
+    };
+    let eval = bag_info_json::evaluate_bag_info(inputs);
+    assert_eq!(
+        eval.replayability.play_recorded_messages.status,
+        CapabilityStatus::Supported
+    );
+    let r = &eval.replayability.play_recorded_messages.reason;
+    assert!(
+        r.contains("Partial playback")
+            && r.contains("RCP command")
+            && r.contains("descriptor hash"),
+        "expected both RCP command and descriptorless causes:\n{r}"
     );
 }

@@ -193,9 +193,33 @@ pub struct ChannelScan {
     /// See [`ChannelScan::first_log_time`].
     pub last_log_time: Option<u64>,
     /// `true` when at least one recorded frame on this channel carries an RCP
-    /// command JSON envelope. Plain `bag play` refuses the whole channel;
-    /// `bag info` ignores this flag.
+    /// command JSON envelope. Plain `bag play` refuses the whole channel when
+    /// its effective published schema hash matches `std_msgs/String` (or `0`);
+    /// `bag info --json` excludes refused channels from `play_recorded_messages`,
+    /// while human-readable `bag info` is unchanged.
     pub has_rcp_command: bool,
+}
+
+/// Whether plain `bag play` refuses this channel for carrying recorded RCP
+/// command frames.
+///
+/// Decided from the effective published schema hash (`current_hash`, or the
+/// recorded `schema_hash` when no earlier-hash remap applies), never from the
+/// recorded schema name. Every typed, accumulated, plugin-ABI, Python, and
+/// `rcpd` receiver enforces the wire `schema_hash`, so a non-`std_msgs/String`
+/// channel cannot be misread as an RCP command even if its first variable field
+/// happens to hold JSON. Hash `0` (quiet-start / attach-mode placeholder) is
+/// refused conservatively when a command envelope is present.
+#[must_use]
+pub(crate) fn is_refused_rcp_command_channel(c: &ChannelScan) -> bool {
+    if !c.has_rcp_command {
+        return false;
+    }
+    let Some(recorded) = c.schema_hash else {
+        return false;
+    };
+    let effective = c.current_hash.unwrap_or(recorded);
+    effective == crate::topic_cmd::STD_MSGS_STRING_SCHEMA_HASH || effective == 0
 }
 
 /// The result of one full pre-scan pass over a bag.
@@ -1046,29 +1070,25 @@ pub fn scan_bag(reader: &BagReader, path: &Path) -> CliResult<BagScan> {
                 legacy_upgrade_bytes +=
                     (span.len + WireHeader::SIZE - cerulion_core::wire::V1_HEADER_SIZE) as u64;
             }
-            let (stamp, served_len, payload_off) =
-                match slot_is_v1[slot].then(|| v1_served_len(frame)) {
-                    Some(Some(len)) => (
-                        Some(u64::from_le_bytes(
-                            frame[24..32].try_into().expect("8 bytes"),
-                        )),
-                        len,
-                        cerulion_core::wire::V1_HEADER_SIZE,
-                    ),
-                    Some(None) => {
-                        legacy_passthrough_frames += 1;
-                        (
-                            WireHeader::read_from_buf(frame).map(|h| h.timestamp_ns),
-                            span.len,
-                            WireHeader::SIZE,
-                        )
-                    }
-                    None => (
+            let (stamp, served_len) = match slot_is_v1[slot].then(|| v1_served_len(frame)) {
+                Some(Some(len)) => (
+                    Some(u64::from_le_bytes(
+                        frame[24..32].try_into().expect("8 bytes"),
+                    )),
+                    len,
+                ),
+                Some(None) => {
+                    legacy_passthrough_frames += 1;
+                    (
                         WireHeader::read_from_buf(frame).map(|h| h.timestamp_ns),
                         span.len,
-                        WireHeader::SIZE,
-                    ),
-                };
+                    )
+                }
+                None => (
+                    WireHeader::read_from_buf(frame).map(|h| h.timestamp_ns),
+                    span.len,
+                ),
+            };
             match stamp {
                 Some(ts) => {
                     // Counted PER CHANNEL: a backwards step against this
@@ -1095,10 +1115,15 @@ pub fn scan_bag(reader: &BagReader, path: &Path) -> CliResult<BagScan> {
                 entry.last_log_time = Some(ts);
             }
             if !entry.has_rcp_command {
-                if let Some(payload) = frame.get(payload_off..) {
-                    if crate::bag_rcp_guard::payload_is_rcp_command(payload) {
-                        entry.has_rcp_command = true;
-                    }
+                let is_cmd = frame
+                    .get(WireHeader::SIZE..)
+                    .is_some_and(crate::bag_rcp_guard::payload_is_rcp_command)
+                    || (slot_is_v1[slot]
+                        && frame
+                            .get(cerulion_core::wire::V1_HEADER_SIZE..)
+                            .is_some_and(crate::bag_rcp_guard::payload_is_rcp_command));
+                if is_cmd {
+                    entry.has_rcp_command = true;
                 }
             }
         }
@@ -5269,12 +5294,13 @@ fn open_route(
     if c.frames == 0 {
         return Ok(None);
     }
-    if c.has_rcp_command {
+    if is_refused_rcp_command_channel(c) {
         return Err(
             "channel carries recorded RCP command frames; plain `cerulion bag play` refuses \
              command channels so a recording cannot move a live robot driver or release its \
-             e-stop. Use `cerulion bag play <BAG> --resim all` to replay recorded commands \
-             inside an isolated resimulation."
+             e-stop. Use `cerulion bag play <BAG> --resim all` to re-execute the recorded \
+             graph on a private shared-memory namespace (a node that drives hardware directly \
+             still does so during a resim, so devices must be safe to drive or disconnected)."
                 .to_string(),
         );
     }
