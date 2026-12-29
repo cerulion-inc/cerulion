@@ -590,6 +590,33 @@ REFUSED (not played):
 Silence here would be the worst outcome: a viewer showing one topic and no
 explanation for the missing one.
 
+### Recorded RCP command channels are refused BY NAME
+
+Plain `cerulion bag play` publishes directly into the live shared-memory
+namespace. If a `std_msgs/String` channel (decided from its effective published
+schema hash, including hash `0` placeholders, never from the recorded schema
+name) carries any recorded RCP command envelope (a top-level JSON object with
+`tool` and `args` keys), the player refuses the **entire channel** by name,
+prints why, and plays the remaining channels:
+
+```
+REFUSED (not played):
+  /arm/rcp/command: channel carries recorded RCP command frames; plain `cerulion bag play` refuses
+        command channels so a recording cannot move a live robot driver or release its e-stop.
+        Use `cerulion bag play <BAG> --resim all` to re-execute the recorded graph on a private
+        shared-memory namespace (a node that drives hardware directly still does so during a
+        resim, so devices must be safe to drive or disconnected).
+```
+
+Refusal applies to every frame on a flagged channel regardless of topic name,
+whether a live producer or subscriber is currently attached, or whether
+`--start-offset` / `--duration` excludes the command frame. `cerulion bag info
+--json` also excludes refused RCP command channels from its
+`play_recorded_messages` assessment. Use `cerulion bag play <BAG> --resim all`
+to re-execute the recorded graph on a private shared-memory namespace, bearing
+in mind that a node driving hardware directly still does so during a resim, so
+devices must be safe to drive or disconnected.
+
 ### Timing
 
 Recorded stamps come from the **producing process's clock**, and stamps from

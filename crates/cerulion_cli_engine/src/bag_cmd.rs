@@ -192,6 +192,34 @@ pub struct ChannelScan {
     pub first_log_time: Option<u64>,
     /// See [`ChannelScan::first_log_time`].
     pub last_log_time: Option<u64>,
+    /// `true` when at least one recorded frame on this channel carries an RCP
+    /// command JSON envelope. Plain `bag play` refuses the whole channel when
+    /// its effective published schema hash matches `std_msgs/String` (or `0`);
+    /// `bag info --json` excludes refused channels from `play_recorded_messages`,
+    /// while human-readable `bag info` is unchanged.
+    pub has_rcp_command: bool,
+}
+
+/// Whether plain `bag play` refuses this channel for carrying recorded RCP
+/// command frames.
+///
+/// Decided from the effective published schema hash (`current_hash`, or the
+/// recorded `schema_hash` when no earlier-hash remap applies), never from the
+/// recorded schema name. Every typed, accumulated, plugin-ABI, Python, and
+/// `rcpd` receiver enforces the wire `schema_hash`, so a non-`std_msgs/String`
+/// channel cannot be misread as an RCP command even if its first variable field
+/// happens to hold JSON. Hash `0` (quiet-start / attach-mode placeholder) is
+/// refused conservatively when a command envelope is present.
+#[must_use]
+pub(crate) fn is_refused_rcp_command_channel(c: &ChannelScan) -> bool {
+    if !c.has_rcp_command {
+        return false;
+    }
+    let Some(recorded) = c.schema_hash else {
+        return false;
+    };
+    let effective = c.current_hash.unwrap_or(recorded);
+    effective == crate::topic_cmd::STD_MSGS_STRING_SCHEMA_HASH || effective == 0
 }
 
 /// The result of one full pre-scan pass over a bag.
@@ -1086,6 +1114,18 @@ pub fn scan_bag(reader: &BagReader, path: &Path) -> CliResult<BagScan> {
                 entry.first_log_time.get_or_insert(ts);
                 entry.last_log_time = Some(ts);
             }
+            if !entry.has_rcp_command {
+                let is_cmd = frame
+                    .get(WireHeader::SIZE..)
+                    .is_some_and(crate::bag_rcp_guard::payload_is_rcp_command)
+                    || (slot_is_v1[slot]
+                        && frame
+                            .get(cerulion_core::wire::V1_HEADER_SIZE..)
+                            .is_some_and(crate::bag_rcp_guard::payload_is_rcp_command));
+                if is_cmd {
+                    entry.has_rcp_command = true;
+                }
+            }
         }
     }
 
@@ -1093,8 +1133,13 @@ pub fn scan_bag(reader: &BagReader, path: &Path) -> CliResult<BagScan> {
     // listing — an operator asking "why is /foo silent?" should see it exists.
     // Fold into a name-keyed map here (once, off the per-frame path) so the
     // rendered order is canonical rather than first-frame order.
-    let mut per_topic: BTreeMap<String, ChannelScan> =
-        order.into_iter().map(|c| (c.topic.clone(), c)).collect();
+    let mut per_topic: BTreeMap<String, ChannelScan> = BTreeMap::new();
+    for mut c in order {
+        if let Some(prev) = per_topic.get(&c.topic) {
+            c.has_rcp_command |= prev.has_rcp_command;
+        }
+        per_topic.insert(c.topic.clone(), c);
+    }
     for (topic, meta) in &channel_meta {
         if topic.starts_with(RESERVED_PREFIX) {
             continue;
@@ -1162,6 +1207,7 @@ fn new_channel_scan(topic: &str, meta: Option<&BagChannel>) -> ChannelScan {
         max_frame_len: 0,
         first_log_time: None,
         last_log_time: None,
+        has_rcp_command: false,
     }
 }
 
@@ -5244,6 +5290,16 @@ fn open_route(
 ) -> Result<Option<PlayRoute>, String> {
     if c.frames == 0 {
         return Ok(None);
+    }
+    if is_refused_rcp_command_channel(c) {
+        return Err(
+            "channel carries recorded RCP command frames; plain `cerulion bag play` refuses \
+             command channels so a recording cannot move a live robot driver or release its \
+             e-stop. Use `cerulion bag play <BAG> --resim all` to re-execute the recorded \
+             graph on a private shared-memory namespace (a node that drives hardware directly \
+             still does so during a resim, so devices must be safe to drive or disconnected)."
+                .to_string(),
+        );
     }
     let Some(recorded_hash) = c.schema_hash else {
         return Err(
@@ -9627,6 +9683,7 @@ mod tests {
                     max_frame_len: 64,
                     first_log_time: Some(0),
                     last_log_time: Some(1),
+                    has_rcp_command: false,
                 })
                 .collect(),
             total_frames: topics.iter().map(|(_, n)| *n).sum(),
