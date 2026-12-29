@@ -870,6 +870,14 @@ any node whose name begins with `cerulion_replay_`, any unnamed publisher, or
 a publisher the daemon had not identified before it departed. The driver must
 therefore run under a named node that is none of those forms.
 
+On the command side, plain `cerulion bag play` refuses to play any
+`std_msgs/String` channel in which a recorded frame is a JSON object with
+top-level `tool` and `args` keys, whatever the topic is named, and plays the
+other channels. To replay such a recording, use
+`cerulion bag play <BAG> --resim all`, which re-executes the graph on a
+private shared-memory namespace (see
+[Recorded RCP command channels](bag.md#recorded-rcp-command-channels-are-refused-by-name)).
+
 Run the driver and `cerulion-rcpd` as the same OS user: by default, the
 transport's shared-memory and metadata files are accessible only to the
 user that created them, so processes of two unprivileged users cannot share
