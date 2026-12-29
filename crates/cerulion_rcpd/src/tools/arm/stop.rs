@@ -3,7 +3,11 @@
 use super::*;
 
 impl ToolHost {
-    pub(in crate::tools) async fn driver_estop(&self, reason: String) -> CallToolResult {
+    pub(in crate::tools) async fn driver_estop(
+        &self,
+        reason: String,
+        remote_gen: Option<crate::caller::EstopGeneration>,
+    ) -> CallToolResult {
         let digest = args_digest(&json!({ "reason": reason }));
         let call = Call {
             host: self,
@@ -11,38 +15,70 @@ impl ToolHost {
             digest,
         };
         let id = self.next_call_id();
-        let (mut dispatch, generation) = {
+        let queued = {
             let _io = self.latch_io.lock().unwrap_or_else(PoisonError::into_inner);
-            self.latch.store(true, Ordering::SeqCst);
-            let observed = self
-                .driver_observation(false)
-                .ok()
-                .flatten()
-                .map_or(0, |(observation, _)| observation.stop.generation);
-            let generation = self
-                .stops
-                .stop_generation
-                .load(Ordering::SeqCst)
-                .max(observed)
-                .saturating_add(1);
-            self.stops
-                .stop_generation
-                .store(generation, Ordering::SeqCst);
-            let frame = command_frame(
-                id,
-                Command::Estop {
-                    reason,
-                    stop_generation: Some(generation),
-                },
-            )
-            .expect("an e-stop reason and generation can be serialized");
-            let dispatch =
-                self.journal
-                    .submit_arm(id, frame, ESTOP_TIMEOUT, ArmLane::Stop, Vec::new(), None);
-            self.stops
-                .driver_stops_queued
-                .fetch_add(1, Ordering::SeqCst);
-            (dispatch, generation)
+            if let Some(generation) = remote_gen {
+                let state = self
+                    .remote_gen
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if state.epoch == generation.epoch && generation.seq <= state.cleared_through_seq {
+                    // `admit_estop` already bumped `engages`; balance
+                    // `driver_stops_queued` so later clears are not overtaken
+                    // forever by this skipped frame.
+                    self.stops
+                        .driver_stops_queued
+                        .fetch_add(1, Ordering::SeqCst);
+                    drop(state);
+                    None
+                } else {
+                    drop(state);
+                    Some(())
+                }
+            } else {
+                Some(())
+            }
+            .map(|()| {
+                self.require_local_clear_if_unreadable();
+                self.latch.store(true, Ordering::SeqCst);
+                let observed = self
+                    .driver_observation(false)
+                    .ok()
+                    .flatten()
+                    .map_or(0, |(observation, _)| observation.stop.generation);
+                let generation = self
+                    .stops
+                    .stop_generation
+                    .load(Ordering::SeqCst)
+                    .max(observed)
+                    .saturating_add(1);
+                self.stops
+                    .stop_generation
+                    .store(generation, Ordering::SeqCst);
+                let frame = command_frame(
+                    id,
+                    Command::Estop {
+                        reason,
+                        stop_generation: Some(generation),
+                    },
+                )
+                .expect("an e-stop reason and generation can be serialized");
+                let dispatch = self.journal.submit_arm(
+                    id,
+                    frame,
+                    ESTOP_TIMEOUT,
+                    ArmLane::Stop,
+                    Vec::new(),
+                    None,
+                );
+                self.stops
+                    .driver_stops_queued
+                    .fetch_add(1, Ordering::SeqCst);
+                (dispatch, generation)
+            })
+        };
+        let Some((mut dispatch, generation)) = queued else {
+            return self.superseded_estop_refusal(&call.digest);
         };
         if dispatch.published().await {
             self.record(ESTOP_TOOL, &call.digest, ReceiptOutcome::Intent);
@@ -67,7 +103,7 @@ impl ToolHost {
             Ok(outcome)
         });
         // The operations plane reads `estopped` to know the daemon's latch
-        // closed, which `begin_estop` did before this call could wait.
+        // closed, which `admit_estop` did before this call could wait.
         let extra = JsonObject::from_iter([
             ("estopped".into(), true.into()),
             ("graph_acknowledged".into(), answer.is_ok().into()),
@@ -80,6 +116,7 @@ impl ToolHost {
         reason: String,
         digest: String,
         cancel: Option<Cancel>,
+        seen: Option<u64>,
     ) -> CallToolResult {
         let call = Call {
             host: self,
@@ -87,9 +124,42 @@ impl ToolHost {
             digest,
         };
         let answer: Result<CallToolResult, CallToolResult> = async {
-            let seen = self.stops.engages.load(Ordering::SeqCst);
+            let seen = seen.unwrap_or_else(|| self.stops.engages.load(Ordering::SeqCst));
             let _serial = self.call_lock.lock().await;
+            let remote_gen = crate::caller::estop_gen();
+            let remote_clear = remote_call_in_scope();
+            let answered = if remote_clear {
+                0
+            } else {
+                self.needs_local_clear.load(Ordering::SeqCst)
+            };
             call.check_cancel(cancel.as_ref())?;
+            let held = || remote_clear && self.needs_local_clear.load(Ordering::SeqCst) != 0;
+            let refuse_overtaken = || {
+                let message = if held() {
+                    ESTOP_HELD_MESSAGE
+                } else {
+                    "a newer stop is pending"
+                };
+                call.deny("estop_overtaken", message)
+            };
+            let gen_overtaken_locked = |state: &RemoteEstopEpoch| {
+                remote_gen.is_some_and(|generation| {
+                    state.epoch == generation.epoch && state.max_engage_seq > generation.seq
+                })
+            };
+            let early_overtaken = || {
+                let state = self
+                    .remote_gen
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                self.stops.engages.load(Ordering::SeqCst) != seen
+                    || held()
+                    || gen_overtaken_locked(&state)
+            };
+            if early_overtaken() {
+                return Err(refuse_overtaken());
+            }
             let (observation, arrived) = self
                 .driver_observation(crate::caller::remote().is_some())
                 .map_err(|reason| call.deny("local_only", &reason))?
@@ -103,8 +173,39 @@ impl ToolHost {
             let scope = call.scope()?;
             let id = self.next_call_id();
             let generation = observation.stop.generation;
-            let overtaken = || self.stops.overtake(seen, generation);
-            let refuse_overtaken = || call.deny("estop_overtaken", "a newer stop is pending");
+            let overtaken_locked = |state: &RemoteEstopEpoch| {
+                self.stops.overtake(seen, generation) || held() || gen_overtaken_locked(state)
+            };
+            let overtaken = || {
+                let state = self
+                    .remote_gen
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                overtaken_locked(&state)
+            };
+            let commit_gen_locked = |state: &mut RemoteEstopEpoch| {
+                if let Some(generation) = remote_gen {
+                    if state.epoch != generation.epoch {
+                        *state = RemoteEstopEpoch {
+                            epoch: generation.epoch,
+                            max_engage_seq: 0,
+                            cleared_through_seq: generation.seq,
+                        };
+                    } else {
+                        state.cleared_through_seq = state.cleared_through_seq.max(generation.seq);
+                    }
+                }
+            };
+            let reset_hold_if_answered = || {
+                if answered != 0 {
+                    let _ = self.needs_local_clear.compare_exchange(
+                        answered,
+                        0,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    );
+                }
+            };
             if overtaken() {
                 return Err(refuse_overtaken());
             }
@@ -115,6 +216,23 @@ impl ToolHost {
                         "call estop to synchronize the driver's stop before clearing",
                     ));
                 }
+                let committed = {
+                    let _io = self.latch_io.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut state = self
+                        .remote_gen
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if overtaken_locked(&state) || self.estopped() {
+                        false
+                    } else {
+                        commit_gen_locked(&mut state);
+                        true
+                    }
+                };
+                if !committed {
+                    return Err(refuse_overtaken());
+                }
+                reset_hold_if_answered();
                 let receipt = self.record(ESTOP_CLEAR_TOOL, &call.digest, ReceiptOutcome::Ok);
                 return Ok(receipted_read(
                     json!({"estopped":false,"was_estopped":false}),
@@ -167,22 +285,41 @@ impl ToolHost {
                 }
                 Ok(outcome)
             });
-            let (result, receipted) = call.terminal(id, answer);
-            let opened = {
+            let (result, receipted) = call.terminal_with_fn(id, answer, |receipted| {
+                JsonObject::from_iter([("estopped".into(), (!(acknowledged && receipted)).into())])
+            });
+            let (opened, committed) = {
                 let _io = self.latch_io.lock().unwrap_or_else(PoisonError::into_inner);
-                if acknowledged && receipted && !overtaken() {
+                let mut state = self
+                    .remote_gen
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if overtaken_locked(&state) {
+                    (false, false)
+                } else if acknowledged && receipted {
                     self.stops
                         .stop_generation
                         .store(generation, Ordering::SeqCst);
                     self.latch.store(false, Ordering::SeqCst);
-                    if overtaken() {
+                    // Re-read `engages` and `needs_local_clear` after opening
+                    // the latch, since both are updated lock-free by
+                    // `admit_estop`.
+                    if overtaken_locked(&state) {
                         self.latch.store(true, Ordering::SeqCst);
+                        (false, false)
+                    } else {
+                        commit_gen_locked(&mut state);
+                        (true, true)
                     }
+                } else {
+                    (true, false)
                 }
-                !overtaken()
             };
             if !opened {
                 return Err(refuse_overtaken());
+            }
+            if committed {
+                reset_hold_if_answered();
             }
             Ok(result)
         }

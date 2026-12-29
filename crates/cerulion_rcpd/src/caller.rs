@@ -182,6 +182,54 @@ tokio::task_local! {
     static LEASE_DIRECTIVE: LeaseDirective;
 }
 
+/// Snapshot of every caller task-local for propagation across `tokio::spawn`.
+#[derive(Debug, Clone)]
+pub(crate) struct ScopeSnapshot {
+    caller: Option<String>,
+    estop_gen: Option<EstopGeneration>,
+    unreadable_estop_gen: bool,
+    lease_directive: Option<LeaseDirective>,
+}
+
+impl ScopeSnapshot {
+    /// Capture every task-local in this module from the current task.
+    pub(crate) fn capture() -> Self {
+        Self {
+            caller: remote(),
+            estop_gen: estop_gen(),
+            unreadable_estop_gen: unreadable_estop_gen(),
+            lease_directive: lease_directive(),
+        }
+    }
+
+    /// Run `fut` with the captured task-locals restored.
+    pub(crate) async fn run<F: Future>(self, fut: F) -> F::Output {
+        let fut = async move {
+            match self.lease_directive {
+                Some(directive) => lease_directive_scope(directive, fut).await,
+                None => fut.await,
+            }
+        };
+        let fut = async move {
+            if self.unreadable_estop_gen {
+                unreadable_estop_gen_scope(fut).await
+            } else {
+                fut.await
+            }
+        };
+        let fut = async move {
+            match self.estop_gen {
+                Some(generation) => estop_gen_scope(generation, fut).await,
+                None => fut.await,
+            }
+        };
+        match self.caller {
+            Some(caller) => scope(caller, fut).await,
+            None => fut.await,
+        }
+    }
+}
+
 /// Whether `caller` is 1 to [`MAX_CALLER_LEN`] bytes from
 /// `[A-Za-z0-9:._@/-]`.
 pub fn valid_caller(caller: &str) -> bool {
@@ -361,5 +409,40 @@ mod tests {
         assert!(valid_lease_blocked("lease_required"));
         assert!(!valid_lease_blocked(""));
         assert!(!valid_lease_blocked("lease held"));
+    }
+
+    #[tokio::test]
+    async fn scope_snapshot_propagates_all_task_locals_across_spawn() {
+        let gen = EstopGeneration {
+            epoch: 0x0123_4567_89ab_cdef,
+            seq: 7,
+        };
+        let lease = LeaseDirective::Clear {
+            high_water_token: 11,
+        };
+        let seen = scope(
+            "iroh:desk".to_string(),
+            estop_gen_scope(
+                gen,
+                unreadable_estop_gen_scope(lease_directive_scope(lease.clone(), async {
+                    let snapshot = ScopeSnapshot::capture();
+                    tokio::spawn(snapshot.run(async {
+                        (
+                            remote(),
+                            estop_gen(),
+                            unreadable_estop_gen(),
+                            lease_directive(),
+                        )
+                    }))
+                    .await
+                    .unwrap()
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(
+            seen,
+            (Some("iroh:desk".to_string()), Some(gen), true, Some(lease))
+        );
     }
 }

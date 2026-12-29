@@ -77,6 +77,13 @@ pub const ESTOP_REASON_MAX_CHARS: usize = 200;
 /// How long `estop` waits for the graph to acknowledge.
 const ESTOP_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Refusal message for a remote or tagged `estop_clear` while a local-clear
+/// hold is active after an unreadable `x-cerulion-estop-gen` header.
+const ESTOP_HELD_MESSAGE: &str =
+    "an estop arrived with a repeated or malformed x-cerulion-estop-gen header; \
+     a local estop_clear over stdio or loopback without x-cerulion-estop-gen or \
+     x-cerulion-caller is required, or a restart of cerulion-rcpd";
+
 /// The built-in tool that clears the e-stop latch, served under
 /// `limits.estop_clear: agent`.
 pub const ESTOP_CLEAR_TOOL: &str = "estop_clear";
@@ -798,28 +805,29 @@ impl ToolHost {
         if !urgent_stop && !driver_clear && !arm_motion {
             return self.call(&name, args).await;
         }
-        if urgent_stop {
-            self.begin_estop();
-        }
+        let scope = crate::caller::ScopeSnapshot::capture();
+        let estop_admission = urgent_stop.then(|| {
+            let remote_gen = crate::caller::estop_gen();
+            let admitted = self.admit_estop(remote_gen);
+            (remote_gen, admitted)
+        });
+        let clear_seen = driver_clear.then(|| self.stops.engages.load(Ordering::SeqCst));
         let cancel_on_drop = arm::CancelOnDrop::new(client_cancelled);
         let cancel = cancel_on_drop.cancel();
         let host = self.clone();
-        let caller = crate::caller::remote();
         let worker = async move {
             let call = async {
                 let args = args.unwrap_or_default();
-                if urgent_stop {
-                    host.estop_after_engage(&args).await
+                if let Some((remote_gen, admitted)) = estop_admission {
+                    host.estop_after_admit(&args, remote_gen, admitted).await
                 } else if driver_clear {
-                    host.estop_clear(&args, Some(cancel)).await
+                    host.estop_clear_with_seen(&args, Some(cancel), clear_seen)
+                        .await
                 } else {
                     host.arm_call(&name, args, Some(cancel)).await
                 }
             };
-            match caller {
-                Some(caller) => crate::caller::scope(caller, call).await,
-                None => call.await,
-            }
+            scope.run(call).await
         };
         tokio::spawn(worker).await.unwrap_or_else(|error| {
             refusal("journal_stopped", &error.to_string(), None, Value::Null)
@@ -1122,13 +1130,6 @@ impl ToolHost {
         }
     }
 
-    fn begin_estop(&self) {
-        // Count the engage, then close the latch, before anything that can
-        // fail or wait.
-        self.stops.engages.fetch_add(1, Ordering::SeqCst);
-        self.latch.store(true, Ordering::SeqCst);
-    }
-
     /// Fast in-memory e-stop admission that runs before any disk I/O or
     /// `latch_io` contention. Returns `true` after bumping `engages` and
     /// closing `latch`, or `false` when a tagged remote engage was already
@@ -1199,11 +1200,6 @@ impl ToolHost {
         self.estop_after_admit(args, remote_gen, admitted).await
     }
 
-    async fn estop_after_engage(&self, args: &JsonObject) -> CallToolResult {
-        let remote_gen = crate::caller::estop_gen();
-        self.estop_after_admit(args, remote_gen, true).await
-    }
-
     async fn estop_after_admit(
         &self,
         args: &JsonObject,
@@ -1211,13 +1207,13 @@ impl ToolHost {
         admitted: bool,
     ) -> CallToolResult {
         let reason = reason_arg(args);
-        if self.rcp.is_v2() && self.journal.has_driver() {
-            return self.driver_estop(reason).await;
-        }
         let clean = json!({ "reason": reason });
         let digest = args_digest(&clean);
         if !admitted {
             return self.superseded_estop_refusal(&digest);
+        }
+        if self.rcp.is_v2() && self.journal.has_driver() {
+            return self.driver_estop(reason, remote_gen).await;
         }
         let call_id = self.next_call_id();
         let frame = if self.rcp.is_v2() {
@@ -1370,9 +1366,7 @@ impl ToolHost {
         let held = || remote_clear && self.needs_local_clear.load(Ordering::SeqCst) != 0;
         let overtaken_message = || {
             if held() {
-                "an estop arrived with a repeated or malformed x-cerulion-estop-gen header; \
-                 a local estop_clear over stdio or loopback without x-cerulion-estop-gen or \
-                 x-cerulion-caller is required, or a restart of cerulion-rcpd"
+                ESTOP_HELD_MESSAGE
             } else {
                 "an estop engaged after the clear was requested; the e-stop is engaged"
             }
@@ -1491,6 +1485,15 @@ impl ToolHost {
     /// `estop_clear`; a driver clear whose MCP request reports `cancel` before
     /// it is published is never published.
     async fn estop_clear(&self, args: &JsonObject, cancel: Option<Cancel>) -> CallToolResult {
+        self.estop_clear_with_seen(args, cancel, None).await
+    }
+
+    async fn estop_clear_with_seen(
+        &self,
+        args: &JsonObject,
+        cancel: Option<Cancel>,
+        seen: Option<u64>,
+    ) -> CallToolResult {
         let digest = args_digest(&Value::Object(args.clone()));
         if self.estop_clear == EstopClear::Operator {
             let receipt = self.record(ESTOP_CLEAR_TOOL, &digest, ReceiptOutcome::Denied);
@@ -1518,12 +1521,12 @@ impl ToolHost {
         }
         let reason = reason_arg(args);
         if self.rcp.is_v2() && self.journal.has_driver() {
-            return self.driver_clear(reason, digest, cancel).await;
+            return self.driver_clear(reason, digest, cancel, seen).await;
         }
         let clean = json!({ "reason": reason });
         // Read before waiting behind a call in flight: an estop engaged while
         // this clear waits is not cleared by it.
-        let seen = self.stops.engages.load(Ordering::SeqCst);
+        let seen = seen.unwrap_or_else(|| self.stops.engages.load(Ordering::SeqCst));
         let _serial = self.call_lock.lock().await;
         let answered = if remote_call_in_scope() {
             0
@@ -2701,5 +2704,71 @@ mod tests {
             drop(clear);
             assert_eq!(tagged_refused().await, overtake);
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn driver_clear_snapshots_engages_before_spawn_in_call_mcp() {
+        use std::future::Future as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (host, _, _) = arm_host("pre_spawn_seen", dir.path());
+        // Drive `call_mcp` past its synchronous pre-spawn prefix (which
+        // snapshots `seen` and spawns the worker) without letting the worker
+        // run yet on this current-thread runtime.
+        let mut clear = Box::pin(host.call_mcp(ESTOP_CLEAR_TOOL.into(), None, || false));
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        assert!(clear.as_mut().poll(&mut cx).is_pending());
+
+        // An estop admitted after `call_mcp` accepted the clear request and
+        // before the spawned worker starts must overtake the clear.
+        assert!(host.admit_estop(None));
+        host.stops
+            .driver_stops_queued
+            .fetch_add(1, Ordering::SeqCst);
+
+        let reply = clear.await;
+        assert_eq!(reply.is_error, Some(true));
+        let body: serde_json::Value =
+            serde_json::from_str(&reply.content[0].as_text().expect("text").text).expect("JSON");
+        assert_eq!(body["error"]["code"], "estop_overtaken");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn driver_estop_superseded_under_latch_io_keeps_stops_counters_balanced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (host, _, _) = arm_host("superseded_balance", dir.path());
+        let gen1 = crate::caller::EstopGeneration {
+            epoch: 0x0123_4567_89ab_cdef,
+            seq: 1,
+        };
+        assert!(host.admit_estop(Some(gen1)));
+        assert_eq!(host.stops.engages.load(Ordering::SeqCst), 1);
+        assert_eq!(host.stops.driver_stops_queued.load(Ordering::SeqCst), 0);
+
+        // Simulate a newer clear committing in the gap between `admit_estop`
+        // and `driver_estop` acquiring `latch_io`.
+        {
+            let mut state = host
+                .remote_gen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.cleared_through_seq = 1;
+            host.latch.store(false, Ordering::SeqCst);
+        }
+
+        let reply =
+            crate::caller::estop_gen_scope(gen1, host.driver_estop("late".into(), Some(gen1)))
+                .await;
+        assert_eq!(reply.is_error, Some(true));
+        let body: serde_json::Value =
+            serde_json::from_str(&reply.content[0].as_text().expect("text").text).expect("JSON");
+        assert_eq!(body["error"]["code"], "estop_superseded");
+        assert!(!host.estopped());
+        assert_eq!(
+            host.stops.driver_stops_queued.load(Ordering::SeqCst),
+            host.stops.engages.load(Ordering::SeqCst),
+            "superseded driver estop must not wedge Stops::overtake"
+        );
+        assert!(!host.stops.overtake(1, 0));
     }
 }

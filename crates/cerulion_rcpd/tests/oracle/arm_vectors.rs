@@ -777,6 +777,7 @@ async fn estop_clear_opens_the_latch_only_on_an_acknowledged_generation() {
         assert!(!cleared.0);
         assert_eq!(cleared.1["outcome"], outcome);
         assert_eq!(cleared.1["reason"], json!(reason));
+        assert_eq!(cleared.1["estopped"], json!(terminal != "ok"));
         assert_eq!(rig.latch.load(Ordering::SeqCst), terminal != "ok");
         assert_eq!(rig.stages("estop_clear"), ["intent", terminal]);
         assert!(latch_path(&rig.receipts).exists());
@@ -794,6 +795,7 @@ async fn estop_clear_keeps_the_latch_closed_when_its_terminal_receipt_fails() {
         rig.driver.outcome(&frame, "completed", None, false, 1);
     });
     assert_eq!(cleared.1["outcome"], "unknown");
+    assert_eq!(cleared.1["estopped"], true);
     assert_eq!(
         cleared.1["reason"],
         "the terminal receipt could not be written"
@@ -1004,6 +1006,7 @@ async fn estop_clear_without_an_answer_stays_latched() {
         assert_eq!(rig.driver.next().await["tool"], "estop_clear");
     });
     assert_eq!(cleared.1["outcome"], "unknown");
+    assert_eq!(cleared.1["estopped"], true);
     assert!(cleared.1["reason"]
         .as_str()
         .unwrap()

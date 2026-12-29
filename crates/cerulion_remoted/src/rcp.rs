@@ -8780,5 +8780,26 @@ mod tests {
         assert!(estop_outcome(&answered(typed_only))
             .unwrap_err()
             .starts_with("rcpd's estop answer does not say estopped: "));
+
+        // Driver `estop_clear` results carry `estopped: false` only when the
+        // daemon's latch opened; unacknowledged or receipt-failed answers carry
+        // `estopped: true` and are rejected by `estop_clear_outcome`.
+        let clear_opened = r#"{"outcome":"completed","observation_seq":12,
+            "stop":{"latched":false,"generation":1,"motion":"idle"},
+            "estopped":false,"operation_id":4294967299,
+            "receipt":{"seq":6,"hash":"1b2c"}}"#;
+        let clear_still_latched = r#"{"outcome":"rejected","observation_seq":12,
+            "stop":{"latched":true,"generation":1,"motion":"stopped"},
+            "estopped":true,"operation_id":4294967300,
+            "receipt":{"seq":7,"hash":"3d4e"}}"#;
+        let clear_typed_only = r#"{"outcome":"completed","observation_seq":12,
+            "stop":{"latched":false,"generation":1,"motion":"idle"},"operation_id":2}"#;
+        assert_eq!(estop_clear_outcome(&answered(clear_opened)), Ok(()));
+        assert!(estop_clear_outcome(&answered(clear_still_latched))
+            .unwrap_err()
+            .starts_with("rcpd's estop_clear answer does not say estopped=false: "));
+        assert!(estop_clear_outcome(&answered(clear_typed_only))
+            .unwrap_err()
+            .starts_with("rcpd's estop_clear answer does not say estopped=false: "));
     }
 }

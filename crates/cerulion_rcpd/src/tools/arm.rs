@@ -116,6 +116,17 @@ impl Call<'_> {
         outcome: Result<Outcome, String>,
         extra: JsonObject,
     ) -> (CallToolResult, bool) {
+        self.terminal_with_fn(id, outcome, |_| extra)
+    }
+
+    /// [`Self::terminal`] with extra fields computed after the terminal receipt
+    /// durability (`receipted`) is known.
+    fn terminal_with_fn(
+        &self,
+        id: u64,
+        outcome: Result<Outcome, String>,
+        extra: impl FnOnce(bool) -> JsonObject,
+    ) -> (CallToolResult, bool) {
         let stage = match &outcome {
             Ok(frame) if frame.outcome == OutcomeKind::Completed => ReceiptOutcome::Ok,
             // The receipt stage is the outcome's wire name.
@@ -146,7 +157,7 @@ impl Call<'_> {
                 ("reason".into(), reason.into()),
             ]),
         };
-        result.extend(extra);
+        result.extend(extra(receipted));
         result.insert("operation_id".into(), id.into());
         result.insert(
             "receipt".into(),

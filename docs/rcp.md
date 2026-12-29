@@ -824,9 +824,12 @@ argument, an array included, returns `invalid_args` and publishes nothing.
 `estop` never refuses its arguments: a `reason` that is not a string is
 sent as an empty one. An answered command returns `operation_id`,
 `outcome`, optional `reason`, `observation_seq`, `stop` and a terminal
-`receipt`. `estop` also returns `estopped: true` (the daemon's latch is
-closed) and `graph_acknowledged` (whether the driver acknowledged a latched
-stop of its generation), which the ops plane reads.
+`receipt`. `estop` also returns `estopped: true` (the daemon's latch is closed) and
+`graph_acknowledged` (whether the driver acknowledged a latched stop of its
+generation), which the ops plane reads. `estop_clear` also returns `estopped:
+false` only when the daemon's latch was opened and `estopped: true` otherwise,
+which the ops plane reads. Remote e-stop generation ordering and the local-clear
+hold after an unreadable generation header apply to the driver path as well.
 
 `hold` and `estop` never wait behind another call. `hold` is refused while
 latched. Because both only reduce motion, they publish first and write their
