@@ -1704,6 +1704,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cerulion_rcp"
+version = "2.2.0"
+dependencies = [
+ "indexmap 2.14.2",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "cerulion_rcpd"
 version = "2.2.0"
 dependencies = [
