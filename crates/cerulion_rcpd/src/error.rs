@@ -44,6 +44,21 @@ pub enum RcpdError {
     /// `--http` was asked for without a bearer token.
     #[error("the HTTP transport needs a bearer token: set {}", crate::TOKEN_ENV)]
     MissingToken,
+    /// `CERULION_RCP` held a value other than `1` or `2`.
+    #[error(
+        "invalid {} value {value:?}: allowed values are 1, 2 (or unset for 1)",
+        crate::RCP_ENV
+    )]
+    InvalidRcp {
+        /// The value that was set.
+        value: String,
+    },
+    /// `CERULION_RCP=2` was started with `limits.estop_clear: operator`.
+    #[error(
+        "RCP 2 cannot start with limits.estop_clear: operator: operator mode needs the \
+         Operator clear verb, which is not built yet; limits.estop_clear: agent works"
+    )]
+    Rcp2OperatorClear,
     /// The transport manager could not be opened.
     #[error("transport: {0}")]
     Transport(#[from] TransportError),
