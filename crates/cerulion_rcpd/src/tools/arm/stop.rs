@@ -6,6 +6,7 @@ use super::*;
 enum Uncommitted {
     Overtaken,
     Stale,
+    Cancelled,
     LocalOnly(String),
 }
 
@@ -263,6 +264,8 @@ impl ToolHost {
                         .unwrap_or_else(PoisonError::into_inner);
                     if overtaken_locked(&state) || self.estopped() {
                         Err(Uncommitted::Overtaken)
+                    } else if cancel.as_ref().is_some_and(Cancel::is_cancelled) {
+                        Err(Uncommitted::Cancelled)
                     } else {
                         latest.and_then(|latest| {
                             if latest.latched || latest.generation != generation {
@@ -276,6 +279,7 @@ impl ToolHost {
                 committed.map_err(|why| match why {
                     Uncommitted::Overtaken => refuse_overtaken(),
                     Uncommitted::Stale => call.dispatch_failure(JournalError::SourceStale),
+                    Uncommitted::Cancelled => call.dispatch_failure(JournalError::Cancelled),
                     Uncommitted::LocalOnly(reason) => call.deny("local_only", &reason),
                 })?;
                 reset_hold_if_answered();

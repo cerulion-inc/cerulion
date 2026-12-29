@@ -2778,6 +2778,7 @@ mod tests {
         host: &Arc<ToolHost>,
         dir: &Path,
         generation: Option<crate::caller::EstopGeneration>,
+        cancel: Option<crate::journal::Cancel>,
         interfere: F,
     ) -> (Option<String>, Vec<String>)
     where
@@ -2804,7 +2805,7 @@ mod tests {
         locked_rx.recv().expect("holder acquired latch_io");
         let h = Arc::clone(host);
         let clear = tokio::spawn(async move {
-            let call = h.driver_clear(String::new(), "d".into(), None, None);
+            let call = h.driver_clear(String::new(), "d".into(), cancel, None);
             match generation {
                 Some(generation) => crate::caller::estop_gen_scope(generation, call).await,
                 None => call.await,
@@ -2857,13 +2858,14 @@ mod tests {
         .await
         .expect("the journal saw the observation");
         let generation = crate::caller::EstopGeneration { epoch: 7, seq: 3 };
-        let (code, stages) = interfere_with_open_clear(&host, dir.path(), Some(generation), || {
-            let host = Arc::clone(&host);
-            async move {
-                assert!(host.admit_estop(None));
-            }
-        })
-        .await;
+        let (code, stages) =
+            interfere_with_open_clear(&host, dir.path(), Some(generation), None, || {
+                let host = Arc::clone(&host);
+                async move {
+                    assert!(host.admit_estop(None));
+                }
+            })
+            .await;
         assert_eq!(code.as_deref(), Some("estop_overtaken"));
         assert_eq!(stages, ["Intent", "Denied"]);
         assert_eq!(host.remote_gen.lock().unwrap().cleared_through_seq, 0);
@@ -2906,13 +2908,14 @@ mod tests {
                 .expect("the journal saw the observation");
             };
             observe(1, false, 0).await;
-            let (code, stages) = interfere_with_open_clear(&host, dir.path(), None, || async {
-                match later {
-                    Some((latched, generation)) => observe(2, latched, generation).await,
-                    None => tokio::time::sleep(crate::journal::DRIVER_FRESHNESS).await,
-                }
-            })
-            .await;
+            let (code, stages) =
+                interfere_with_open_clear(&host, dir.path(), None, None, || async {
+                    match later {
+                        Some((latched, generation)) => observe(2, latched, generation).await,
+                        None => tokio::time::sleep(crate::journal::DRIVER_FRESHNESS).await,
+                    }
+                })
+                .await;
             assert_eq!(code.as_deref(), expected, "case {case}");
             let held = host.needs_local_clear.load(Ordering::SeqCst);
             if expected.is_some() {
@@ -2948,7 +2951,7 @@ mod tests {
         })
         .await
         .expect("the journal saw the observation");
-        let (code, stages) = interfere_with_open_clear(&host, dir.path(), None, || async {
+        let (code, stages) = interfere_with_open_clear(&host, dir.path(), None, None, || async {
             host.journal.overwrite_driver_text("not an observation");
         })
         .await;
@@ -2967,5 +2970,40 @@ mod tests {
         .expect("the stop was queued");
         stop.abort();
         assert_eq!(host.stops.stop_generation.load(Ordering::SeqCst), 6);
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_already_open_clear_cancelled_before_it_commits_changes_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (host, mgr, commands) = arm_host("open_clear_cancelled", dir.path());
+        host.needs_local_clear.store(1, Ordering::SeqCst);
+        let mut publisher = mgr
+            .create_publisher_simple(
+                &commands.replace("/commands", "/observations"),
+                cerulion_core::wire::MaxSliceLen::const_new(4096),
+            )
+            .expect("observation publisher");
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !matches!(host.driver_observation(false), Ok(Some(_))) {
+                let mut proxy = publisher.loan_proxy::<RosString>().expect("loan");
+                proxy
+                    .set_data(&open_clear_observation(1, false, 0))
+                    .expect("set");
+                drop(proxy);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the journal saw the observation");
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancelled);
+        let cancel = crate::journal::Cancel::new(move || flag.load(Ordering::SeqCst));
+        let (code, stages) =
+            interfere_with_open_clear(&host, dir.path(), None, Some(cancel), || async {
+                cancelled.store(true, Ordering::SeqCst);
+            })
+            .await;
+        assert_eq!(code.as_deref(), Some("cancelled"));
+        assert_eq!(stages, ["Intent", "Denied"]);
+        assert_eq!(host.needs_local_clear.load(Ordering::SeqCst), 1);
     }
 }
