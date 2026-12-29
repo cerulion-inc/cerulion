@@ -699,11 +699,13 @@ async fn rcp1_restart_first_desk_estop_reaches_rcpd_and_graph() {
     );
 
     f.rcpd.wait_for_rcpd_latched().await;
+    let frames = f.rcpd.wait_for_estop_frames(1).await;
+    // rcpd writes the latch file before it queues the estop frame, while
+    // wait_for_rcpd_latched only observes the in-memory latch.
     assert!(
         f.rcpd.latch_file_exists(),
         "rcpd latch file must be written"
     );
-    let frames = f.rcpd.wait_for_estop_frames(1).await;
     assert_eq!(
         frames.len(),
         1,
@@ -742,8 +744,10 @@ async fn rcp1_restart_later_desk_estop_on_lost_session_reaches_rcpd_and_graph() 
     );
 
     f.rcpd.wait_for_rcpd_latched().await;
-    assert!(f.rcpd.latch_file_exists());
     let frames = f.rcpd.wait_for_estop_frames(1).await;
+    // rcpd writes the latch file before it queues the estop frame, while
+    // wait_for_rcpd_latched only observes the in-memory latch.
+    assert!(f.rcpd.latch_file_exists());
     assert_eq!(frames.len(), 1, "{frames:?}");
     assert_eq!(
         frames[0]["args"]["reason"],
