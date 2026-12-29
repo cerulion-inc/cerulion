@@ -1066,10 +1066,12 @@ async fn shutdown_drain_waits_for_frame_held_between_read_and_engage_live_path()
         .await
         .expect("frame reached serve_session before engage");
 
-    // Simulate shutdown: close endpoint, then start RcpdEstop::shut_down().
+    // Start RcpdEstop::shut_down() while the already-read frame is held before
+    // engage: the drain must wait on the reader-acquired InFlightGuard, then
+    // closing the endpoint aborts the session and ReadFrame::drop admits the
+    // estop without dropping the guard first.
     let (drain_tx, drain_rx) = tokio::sync::oneshot::channel();
     rcpd_estop.set_on_drain_start_for_test(drain_tx);
-    server_ep.close().await;
 
     let rcpd_for_shutdown = Arc::clone(&rcpd_estop);
     let shutdown_task = tokio::spawn(async move {
@@ -1087,6 +1089,7 @@ async fn shutdown_drain_waits_for_frame_held_between_read_and_engage_live_path()
         "shutdown drain must wait while an already-read frame is held before engage"
     );
 
+    server_ep.close().await;
     hold.release();
     tokio::time::timeout(TEST_STEP, shutdown_task)
         .await
@@ -1141,7 +1144,6 @@ async fn shutdown_drain_waits_for_frame_held_between_read_and_engage_lost_sessio
 
     let (drain_tx, drain_rx) = tokio::sync::oneshot::channel();
     rcpd_estop.set_on_drain_start_for_test(drain_tx);
-    server_ep.close().await;
 
     let rcpd_for_shutdown = Arc::clone(&rcpd_estop);
     let shutdown_task = tokio::spawn(async move {
@@ -1159,6 +1161,7 @@ async fn shutdown_drain_waits_for_frame_held_between_read_and_engage_lost_sessio
         "shutdown drain must wait while a lost-session frame is held before engage"
     );
 
+    server_ep.close().await;
     hold.release();
     tokio::time::timeout(TEST_STEP, shutdown_task)
         .await
@@ -1597,4 +1600,345 @@ async fn core_teardown_drains_held_estop_latch_persist() {
         lease.latch_file().unwrap().exists(),
         "estop.latch must exist on disk once CoreTeardown::finish returns"
     );
+}
+
+/// HTTP 404 on an `estop` must trigger the fallback and notify session loss
+/// before awaiting `estop.latch` persistence, so a stalled disk never delays
+/// marking the session lost.
+#[tokio::test]
+async fn http_404_notifies_session_loss_before_persist_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let token_file = write_unit_token(dir.path());
+    let mock = MockRcpd::start(MockMode::DeskSessionLost404OpsOk).await;
+    let gate = PersistGate::new(false);
+    let lease = open_test_lease(dir.path()).with_on_persist_for_test(gate.hook());
+    let (shared, desk_key) = paired_shared_trust(0x71, 0x72);
+    let link = RcpLink {
+        addr: mock.addr,
+        token_file,
+        limits: RcpLimits::default(),
+    };
+    let rcpd_estop = new_test_rcpd_estop(&link, shared.clone(), &lease);
+    let plane = Arc::new(
+        RcpPlane::new(link, shared, lease.clone())
+            .with_rcpd_estop(rcpd_estop.clone())
+            .with_estop_persist_wait_for_test(LONG_PERSIST_WAIT),
+    );
+
+    let (server_ep, client_ep, mut send, mut recv, server_task) =
+        connect_rcp_pair(plane.clone(), 0x71, 0x72, desk_key).await;
+
+    send_json(
+        &mut send,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    )
+    .await;
+    let init = recv_json(&mut recv).await;
+    assert_eq!(init["id"], 1);
+    send_json(
+        &mut send,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    )
+    .await;
+
+    let plane_for_loss = Arc::clone(&plane);
+    let loss_task = tokio::spawn(async move {
+        plane_for_loss.session_loss_seen_for_test().await;
+    });
+
+    send_json(&mut send, &estop_req(3, "404-loss-order")).await;
+    gate.wait_entered().await;
+
+    // Even though persistence is held behind `gate`, session loss must already
+    // be notified and observed promptly.
+    tokio::time::timeout(TEST_STEP, loss_task)
+        .await
+        .expect("HTTP 404 must notify session loss before awaiting persistence")
+        .unwrap();
+    mock.wait_estop_count(1).await;
+
+    // A subsequent ping must immediately get SESSION_LOST from the reader loop
+    // (proving `lost_at` is set) without being forwarded to rcpd.
+    send_json(&mut send, &ping_req(4)).await;
+    let ping_reply = recv_json(&mut recv).await;
+    assert_eq!(ping_reply["id"], 4);
+    assert_eq!(ping_reply["error"]["code"], UPSTREAM_CODE);
+    assert_eq!(ping_reply["error"]["message"], SESSION_LOST);
+    assert_eq!(mock.ping_calls.load(Ordering::Acquire), 0);
+
+    gate.release();
+    let estop_reply = recv_json(&mut recv).await;
+    assert_eq!(estop_reply["id"], 3);
+    assert_eq!(estop_reply["error"]["code"], UPSTREAM_CODE);
+    assert!(
+        estop_reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("delivery to rcpd is pending"),
+        "expected durable pending fallback reply after gate release, got {estop_reply}"
+    );
+
+    client_ep.close().await;
+    server_ep.close().await;
+    let _ = tokio::time::timeout(TEST_STEP, server_task).await;
+    rcpd_estop.shut_down().await;
+    lease.drain_persist(ESTOP_PERSIST_SHUTDOWN_DRAIN).await;
+}
+
+/// A fully read `estop` frame blocked inside `frame_tx.send()` when the reader
+/// task is aborted must still be admitted (with `InFlightGuard` held) rather
+/// than silently dropped.
+#[tokio::test]
+async fn fully_read_frame_blocked_in_channel_send_is_admitted_on_reader_abort() {
+    let dir = tempfile::tempdir().unwrap();
+    let token_file = write_unit_token(dir.path());
+    let mock = MockRcpd::start(MockMode::AcceptAll).await;
+    let lease = open_test_lease(dir.path());
+    let (shared, desk_key) = paired_shared_trust(0x73, 0x74);
+    let link = RcpLink {
+        addr: mock.addr,
+        token_file,
+        limits: RcpLimits::default(),
+    };
+    let rcpd_estop = new_test_rcpd_estop(&link, shared.clone(), &lease);
+    let plane =
+        Arc::new(RcpPlane::new(link, shared, lease.clone()).with_rcpd_estop(rcpd_estop.clone()));
+
+    let (server_ep, client_ep, mut send, mut _recv, server_task) =
+        connect_rcp_pair(plane.clone(), 0x73, 0x74, desk_key).await;
+
+    // Hold frame 1 in `serve_session` so `frames` (capacity 1) fills with
+    // frame 2 and the reader task blocks in `frame_tx.send()` on frame 3.
+    let engage_hold = plane.hold_before_engage_for_test();
+    send_json(&mut send, &ping_req(1)).await;
+    tokio::time::timeout(TEST_STEP, engage_hold.connected())
+        .await
+        .expect("serve_session held on frame 1");
+
+    send_json(&mut send, &ping_req(2)).await;
+    send_json(&mut send, &estop_req(3, "blocked-in-send")).await;
+    tokio::time::timeout(TEST_STEP, plane.wait_frames_read_for_test(3))
+        .await
+        .expect("reader fully read frame 3 and is blocked in frame_tx.send()");
+
+    // Close the connection while frame 3 is blocked in `frame_tx.send()`.
+    // `serve_rcp_connection` aborts `serve_session`, which aborts the reader;
+    // `ReadFrame::drop` must admit frame 3 while still holding `InFlightGuard`.
+    server_ep.close().await;
+    engage_hold.release();
+    tokio::time::timeout(TEST_STEP, server_task)
+        .await
+        .expect("server task finished after close")
+        .unwrap();
+
+    rcpd_estop.shut_down().await;
+    lease.drain_persist(ESTOP_PERSIST_SHUTDOWN_DRAIN).await;
+
+    assert!(
+        lease.holds(),
+        "estop blocked in frame_tx.send() must be engaged on reader abort"
+    );
+    mock.wait_estop_count(1).await;
+    assert!(
+        lease.latch_file().unwrap().exists(),
+        "estop.latch must survive teardown for a frame blocked in frame_tx.send()"
+    );
+    client_ep.close().await;
+}
+
+/// Closing the connection must immediately abort sessions and stop forwarding
+/// already-admitted non-estop requests even while another frame is pending in
+/// `serve_session`.
+#[tokio::test]
+async fn close_stops_forwarding_held_non_estop_while_another_frame_is_pending() {
+    let dir = tempfile::tempdir().unwrap();
+    let token_file = write_unit_token(dir.path());
+    let mock = MockRcpd::start(MockMode::AcceptAll).await;
+    let lease = open_test_lease(dir.path());
+    let (shared, desk_key) = paired_shared_trust(0x75, 0x76);
+    let link = RcpLink {
+        addr: mock.addr,
+        token_file,
+        limits: RcpLimits::default(),
+    };
+    let rcpd_estop = new_test_rcpd_estop(&link, shared.clone(), &lease);
+    let plane =
+        Arc::new(RcpPlane::new(link, shared, lease.clone()).with_rcpd_estop(rcpd_estop.clone()));
+
+    let (server_ep, client_ep, mut send, mut recv, server_task) =
+        connect_rcp_pair(plane.clone(), 0x75, 0x76, desk_key).await;
+
+    send_json(
+        &mut send,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    )
+    .await;
+    let init = recv_json(&mut recv).await;
+    assert_eq!(init["id"], 1);
+    send_json(
+        &mut send,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    )
+    .await;
+
+    // Hold an already-admitted non-estop (`ping(3)`) right before it is sent
+    // to rcpd, and simultaneously hold a pending `estop(4)` in `serve_session`.
+    let forward_hold = plane.hold_after_connect_for_test(json!(3));
+    send_json(&mut send, &ping_req(3)).await;
+    tokio::time::timeout(TEST_STEP, forward_hold.connected())
+        .await
+        .expect("ping(3) admitted and held before sending to rcpd");
+
+    let engage_hold = plane.hold_before_engage_for_test();
+    send_json(&mut send, &estop_req(4, "pending-during-close")).await;
+    tokio::time::timeout(TEST_STEP, engage_hold.connected())
+        .await
+        .expect("estop(4) held before engage");
+
+    // Closing the server endpoint must abort the session immediately (dropping
+    // the held ping forward task before it sends) while admitting `estop(4)`.
+    server_ep.close().await;
+    tokio::time::timeout(TEST_STEP, server_task)
+        .await
+        .expect("server task aborted immediately on close without waiting on holds")
+        .unwrap();
+
+    forward_hold.release();
+    engage_hold.release();
+
+    rcpd_estop.shut_down().await;
+    lease.drain_persist(ESTOP_PERSIST_SHUTDOWN_DRAIN).await;
+
+    assert_eq!(
+        mock.ping_calls.load(Ordering::Acquire),
+        0,
+        "held non-estop request must not be sent to rcpd after connection close"
+    );
+    assert!(
+        lease.holds(),
+        "pending estop must still be admitted via ReadFrame::drop on session abort"
+    );
+    mock.wait_estop_count(1).await;
+    assert!(lease.latch_file().unwrap().exists());
+    client_ep.close().await;
+}
+
+/// With `--rcp-drain-ms 0` (`RcpLimits::drain == 0`), neither deferred fallback
+/// replies nor forwarded tasks waiting on persistence are silently dropped when
+/// the desk half-closes its stream: both flush an immediate non-durable reply
+/// before the output stream closes.
+#[tokio::test]
+async fn drain_zero_flushes_deferred_and_forwarded_estop_replies_instead_of_dropping() {
+    // Part A: deferred reply (no-upstream path) with drain == 0.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = PersistGate::new(false);
+        let lease = open_test_lease(dir.path()).with_on_persist_for_test(gate.hook());
+        let (shared, desk_key) = paired_shared_trust(0x77, 0x78);
+        let limits = RcpLimits {
+            drain: Duration::ZERO,
+            ..RcpLimits::default()
+        };
+        let link = RcpLink {
+            addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 1)),
+            token_file: dir.path().join("missing-token"),
+            limits,
+        };
+        let rcpd_estop = new_test_rcpd_estop(&link, shared.clone(), &lease);
+        let plane = Arc::new(
+            RcpPlane::new(link, shared, lease.clone())
+                .with_rcpd_estop(rcpd_estop.clone())
+                .with_estop_persist_wait_for_test(LONG_PERSIST_WAIT),
+        );
+
+        let (server_ep, client_ep, mut send, mut recv, server_task) =
+            connect_rcp_pair(plane, 0x77, 0x78, desk_key).await;
+
+        send_json(&mut send, &estop_req(3, "drain-zero-deferred")).await;
+        gate.wait_entered().await;
+        send.finish().unwrap();
+
+        let reply = recv_json(&mut recv).await;
+        assert_eq!(reply["id"], 3);
+        assert_eq!(reply["error"]["code"], UPSTREAM_CODE);
+        let text = reply["error"]["message"].as_str().unwrap();
+        assert!(
+            text.contains("may not survive a restart")
+                && text.contains("delivery to rcpd is pending"),
+            "drain=0 deferred reply must flush non-durable pending wording, got: {text}"
+        );
+
+        gate.release();
+        client_ep.close().await;
+        server_ep.close().await;
+        let _ = tokio::time::timeout(TEST_STEP, server_task).await;
+        rcpd_estop.shut_down().await;
+        lease.drain_persist(ESTOP_PERSIST_SHUTDOWN_DRAIN).await;
+    }
+
+    // Part B: forwarded task waiting on persistence (HTTP 500 fallback) with
+    // drain == 0.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let token_file = write_unit_token(dir.path());
+        let mock = MockRcpd::start(MockMode::DeskEstop500OpsOk).await;
+        let gate = PersistGate::new(false);
+        let lease = open_test_lease(dir.path()).with_on_persist_for_test(gate.hook());
+        let (shared, desk_key) = paired_shared_trust(0x79, 0x7a);
+        let limits = RcpLimits {
+            drain: Duration::ZERO,
+            ..RcpLimits::default()
+        };
+        let link = RcpLink {
+            addr: mock.addr,
+            token_file,
+            limits,
+        };
+        let rcpd_estop = new_test_rcpd_estop(&link, shared.clone(), &lease);
+        let plane = Arc::new(
+            RcpPlane::new(link, shared, lease.clone())
+                .with_rcpd_estop(rcpd_estop.clone())
+                .with_estop_persist_wait_for_test(LONG_PERSIST_WAIT),
+        );
+
+        let (server_ep, client_ep, mut send, mut recv, server_task) =
+            connect_rcp_pair(plane, 0x79, 0x7a, desk_key).await;
+
+        send_json(
+            &mut send,
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+        )
+        .await;
+        let init = recv_json(&mut recv).await;
+        assert_eq!(init["id"], 1);
+        send_json(
+            &mut send,
+            &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        )
+        .await;
+
+        send_json(&mut send, &estop_req(3, "drain-zero-forward")).await;
+        gate.wait_entered().await;
+        // Wait until HTTP 500 has triggered the fallback (ops delivery reached
+        // mock) so the forward task is now waiting on persistence.
+        mock.wait_estop_count(1).await;
+        send.finish().unwrap();
+
+        let reply = recv_json(&mut recv).await;
+        assert_eq!(reply["id"], 3);
+        assert_eq!(reply["error"]["code"], UPSTREAM_CODE);
+        let text = reply["error"]["message"].as_str().unwrap();
+        assert!(
+            text.contains("may not survive a restart")
+                && text.contains("delivery to rcpd is pending"),
+            "drain=0 forwarded reply must flush non-durable pending wording, got: {text}"
+        );
+
+        gate.release();
+        client_ep.close().await;
+        server_ep.close().await;
+        let _ = tokio::time::timeout(TEST_STEP, server_task).await;
+        rcpd_estop.shut_down().await;
+        lease.drain_persist(ESTOP_PERSIST_SHUTDOWN_DRAIN).await;
+    }
 }

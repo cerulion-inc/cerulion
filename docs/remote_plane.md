@@ -35,9 +35,11 @@ that motion stopped.
 The engaged state is persisted atomically to `<state_root>/remoted/estop.latch`
 (mode `0600`, with file and parent directory sync) and holds across
 `cerulion-remoted` restarts, crashes and machine reboots. If writing
-`estop.latch` fails or does not finish within 2 s, `cerulion-remoted` keeps the
-in-memory e-stop engaged and RCP fallback replies report plainly that the stop
-may not survive a restart while retrying delivery to `cerulion-rcpd` continues.
+`estop.latch` does not finish within 2 s, the background write continues; if
+the write fails, it is not retried until another engage. In either case,
+`cerulion-remoted` keeps the in-memory e-stop engaged and RCP fallback replies
+report plainly that the stop may not survive a restart while retrying delivery
+to `cerulion-rcpd` continues.
 Graceful teardown waits (bounded) for already-read `estop` frames to finish
 admission and for scheduled `estop.latch` writes to complete after draining
 `cerulion-rcpd` delivery. If `estop.latch` is

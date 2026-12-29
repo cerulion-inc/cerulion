@@ -652,10 +652,11 @@ written atomically with file and parent directory sync), so it holds across
 reboots. When an RCP `estop` takes a fallback path, delivery to rcpd starts at
 once and later `estop` calls on the same stream are not blocked, while the
 fallback reply waits up to 2 s for `estop.latch` to be written before claiming
-the ops e-stop is engaged. If the write fails, does not finish within 2 s, or
-the stream already holds 16 deferred fallback replies waiting on persistence,
-the in-memory e-stop stays engaged, the background write continues, and the
-reply says plainly that the stop may not survive a restart (preserving whether
+the ops e-stop is engaged. If the write does not finish within 2 s or the
+stream already holds 16 deferred fallback replies waiting on persistence, the
+background write continues; if the write fails, it is not retried until another
+engage. In all three cases, the in-memory e-stop stays engaged and the reply
+says plainly that the stop may not survive a restart (preserving whether
 delivery to rcpd is pending). If a newer `clear-estop` lands during the wait,
 the reply returns the superseded refusal and a late write never resurrects the
 cleared latch. Graceful teardown waits (bounded) for already-read RCP `estop`
