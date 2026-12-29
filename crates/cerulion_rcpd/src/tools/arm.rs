@@ -250,7 +250,7 @@ impl ToolHost {
             self.record(HOLD, &call.digest, ReceiptOutcome::Intent);
         }
         let answer = match dispatch.answer().await {
-            Ok(value) => Outcome::parse(&value.to_string()).map_err(|e| e.to_string()),
+            Ok(raw) => Outcome::parse(&raw).map_err(|e| e.to_string()),
             Err(error) if published => Err(error.to_string()),
             Err(error) => return Err(call.dispatch_failure(error)),
         };

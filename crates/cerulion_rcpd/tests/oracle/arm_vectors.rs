@@ -1029,6 +1029,31 @@ async fn estop_publishes_before_its_intent_receipt() {
 }
 
 #[tokio::test]
+async fn a_driver_outcome_with_a_duplicate_key_is_unknown() {
+    // docs/rcp.md, Arm driver tools: the latch opens only after the driver
+    // acknowledges the generation. A repeated key makes the answer ambiguous.
+    for (outcome, latched) in [
+        (r#""rejected","outcome":"completed""#, "false"),
+        (r#""completed""#, r#"true,"latched":false"#),
+    ] {
+        let mut rig = latched_rig(1).await;
+        let (cleared, ()) = tokio::join!(call(&rig.client, "estop_clear", json!({})), async {
+            let frame = rig.driver.next().await;
+            let id = &frame["call_id"];
+            let raw = format!(
+                r#"{{"call_id":{id},"outcome":{outcome},"observation_seq":11,"stop":{{"latched":{latched},"generation":1,"motion":"stopped"}}}}"#
+            );
+            let mut proxy = rig.driver.outcomes.loan_proxy::<RosString>().unwrap();
+            proxy.set_data(&raw).unwrap();
+        });
+        assert_eq!(cleared.1["outcome"], "unknown", "{}", cleared.1);
+        assert_eq!(cleared.1["estopped"], true);
+        assert!(rig.latch.load(Ordering::SeqCst));
+        assert_eq!(rig.stages("estop_clear"), ["intent", "error:unknown"]);
+    }
+}
+
+#[tokio::test]
 async fn estop_clear_without_an_answer_stays_latched() {
     // docs/rcp.md, Arm driver tools: the latch opens only after the driver
     // acknowledges the generation.

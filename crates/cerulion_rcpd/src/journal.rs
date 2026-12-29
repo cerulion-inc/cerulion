@@ -110,7 +110,7 @@ struct CallRequest {
     /// read-only tools).
     bypass_latch: bool,
     remote_scope: Vec<cerulion_core::transport::egress_scope::RemoteTopicLease>,
-    reply: oneshot::Sender<Result<Value, JournalError>>,
+    reply: Reply,
     arm: Option<ArmAdmission>,
 }
 
@@ -173,9 +173,48 @@ struct ArmAdmission {
     published: oneshot::Sender<()>,
 }
 
+/// Where a call's answer goes.
+enum Reply {
+    Parsed(oneshot::Sender<Result<Value, JournalError>>),
+    /// Driver outcomes stay text: parsing into a `Value` would drop repeated
+    /// keys that the typed outcome parser refuses.
+    Raw(oneshot::Sender<Result<String, JournalError>>),
+}
+
+impl Reply {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Parsed(reply) => reply.is_closed(),
+            Self::Raw(reply) => reply.is_closed(),
+        }
+    }
+
+    fn refuse(self, error: JournalError) {
+        match self {
+            Self::Parsed(reply) => {
+                let _ = reply.send(Err(error));
+            }
+            Self::Raw(reply) => {
+                let _ = reply.send(Err(error));
+            }
+        }
+    }
+
+    fn answer(self, parsed: Value, raw: String) {
+        match self {
+            Self::Parsed(reply) => {
+                let _ = reply.send(Ok(parsed));
+            }
+            Self::Raw(reply) => {
+                let _ = reply.send(Ok(raw));
+            }
+        }
+    }
+}
+
 pub(crate) struct ArmDispatch {
     published: oneshot::Receiver<()>,
-    answer: oneshot::Receiver<Result<Value, JournalError>>,
+    answer: oneshot::Receiver<Result<String, JournalError>>,
 }
 
 impl ArmDispatch {
@@ -183,7 +222,8 @@ impl ArmDispatch {
         (&mut self.published).await.is_ok()
     }
 
-    pub(crate) async fn answer(self) -> Result<Value, JournalError> {
+    /// The outcome frame exactly as the driver published it.
+    pub(crate) async fn answer(self) -> Result<String, JournalError> {
         self.answer.await.map_err(|_| JournalError::Stopped)?
     }
 }
@@ -373,7 +413,7 @@ impl Journal {
             timeout,
             bypass_latch: true,
             remote_scope: Vec::new(),
-            reply,
+            reply: Reply::Parsed(reply),
             arm: None,
         });
         async move {
@@ -401,7 +441,7 @@ impl Journal {
             timeout,
             bypass_latch,
             remote_scope,
-            reply,
+            reply: Reply::Raw(reply),
             arm: Some(ArmAdmission {
                 lane,
                 cancel,
@@ -434,7 +474,7 @@ impl Journal {
                 timeout,
                 bypass_latch,
                 remote_scope,
-                reply,
+                reply: Reply::Parsed(reply),
                 arm: None,
             })
             .map_err(|_| JournalError::Stopped)?;
@@ -492,7 +532,7 @@ struct Pending {
     _remote_scope: Vec<cerulion_core::transport::egress_scope::RemoteTopicLease>,
     deadline: Instant,
     timeout: Duration,
-    reply: oneshot::Sender<Result<Value, JournalError>>,
+    reply: Reply,
 }
 
 struct StatePort {
@@ -851,7 +891,7 @@ impl Ports {
         }) {
             Gate::Publish => {}
             Gate::Refuse => {
-                let _ = request.reply.send(Err(JournalError::Estopped));
+                request.reply.refuse(JournalError::Estopped);
                 return;
             }
             Gate::Drop => return,
@@ -866,7 +906,7 @@ impl Ports {
                 ArmGate::Stale => Some(JournalError::SourceStale),
             };
             if let Some(error) = refused {
-                let _ = request.reply.send(Err(error));
+                request.reply.refuse(error);
                 return;
             }
         }
@@ -895,7 +935,7 @@ impl Ports {
                 );
             }
             Err(e) => {
-                let _ = request.reply.send(Err(e));
+                request.reply.refuse(e);
             }
         }
     }
@@ -930,7 +970,7 @@ impl Ports {
             };
             match self.pending.remove(&call_id) {
                 Some(pending) => {
-                    let _ = pending.reply.send(Ok(answer));
+                    pending.reply.answer(answer, frame.text);
                 }
                 None => tracing::debug!(call_id, "dropped an answer to no pending call"),
             }
@@ -948,10 +988,10 @@ impl Ports {
             .collect();
         for call_id in lapsed {
             if let Some(pending) = self.pending.remove(&call_id) {
-                let _ = pending.reply.send(Err(JournalError::Timeout {
+                pending.reply.refuse(JournalError::Timeout {
                     topic: self.results_topic.clone(),
                     timeout_ms: u64::try_from(pending.timeout.as_millis()).unwrap_or(u64::MAX),
-                }));
+                });
             }
         }
     }
@@ -1703,7 +1743,10 @@ mod tests {
             .await
             .expect("live outcome answered")
             .expect("live outcome ok");
-        assert_eq!(answer["from"], "live");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&answer).unwrap()["from"],
+            "live"
+        );
 
         // 4. Swap bag_play for cerulion_replay_x (topics default to 2 publisher
         //    slots) and verify the same exclusion on observations and outcomes.
@@ -1767,7 +1810,10 @@ mod tests {
             .await
             .expect("live outcome 2 answered")
             .expect("live outcome 2 ok");
-        assert_eq!(answer_2["from"], "live");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&answer_2).unwrap()["from"],
+            "live"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

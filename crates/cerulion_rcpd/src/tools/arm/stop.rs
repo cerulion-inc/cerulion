@@ -87,9 +87,7 @@ impl ToolHost {
             .answer()
             .await
             .map_err(|error| error.to_string())
-            .and_then(|value| {
-                Outcome::parse(&value.to_string()).map_err(|error| error.to_string())
-            });
+            .and_then(|value| Outcome::parse(&value).map_err(|error| error.to_string()));
         let answer = answer.and_then(|outcome| {
             if outcome.outcome != OutcomeKind::Completed
                 || !outcome.stop.latched
@@ -278,7 +276,7 @@ impl ToolHost {
             let mut dispatch = dispatch.ok_or_else(refuse_overtaken)?;
             let published = dispatch.published().await;
             let answer = match dispatch.answer().await {
-                Ok(value) => Outcome::parse(&value.to_string()).map_err(|error| error.to_string()),
+                Ok(raw) => Outcome::parse(&raw).map_err(|error| error.to_string()),
                 Err(error) if published => Err(error.to_string()),
                 Err(error) => return Err(call.dispatch_failure(error)),
             };
