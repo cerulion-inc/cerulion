@@ -51,7 +51,7 @@
 //!
 //! `run_bagd` attaches its data-only TAPS and opens its flashback RESPONDER
 //! inside `Recorder::setup`, so anything published before setup returns is at
-//! risk: a tap requests no late-joiner history, and iceoryx2 keeps none for a
+//! risk: a tap cannot count on retained frames, and iceoryx2 keeps none for a
 //! control subscriber that attaches later. A loaded runner widens that window;
 //! nothing narrows it.
 //!

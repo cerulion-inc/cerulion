@@ -1,7 +1,7 @@
 # examples: agent notes
 
 CLI workspaces: `basic_timer`, `obstacle_avoidance`, `camera_pipeline`, `perception`,
-`v4l2_camera`, `realsense`, `aspire_arm`, `go2`; each has its own manifest/lockfile.
+`v4l2_camera`, `realsense`, `aspire_arm`, `go2`, `rcp_so101`; each has its own manifest/lockfile.
 `moveit_hero` is the `rmw_cerulion` Docker gate.
 
 ## Shipped surface (gate: `check_public_surface.sh`)

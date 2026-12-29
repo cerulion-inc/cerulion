@@ -230,9 +230,8 @@ pub fn unique_ready_file(base: &str) -> PathBuf {
 /// data-only TAPS attach and where the flashback RESPONDER's control subscriber
 /// is created — so before it appears:
 ///
-///   * a frame published on a tapped topic lands in no queue at all (a
-///     `DataOnlySubscriber` requests no late-joiner history, so it is not late,
-///     it is GONE), and
+///   * a frame can precede its tap. Continuous taps request zero history and
+///     window-only taps cannot rely on a publisher retaining it, and
 ///   * a capture request published on `/__cerulion/flashback` reaches no
 ///     subscriber (iceoryx2 pub/sub keeps none for a port that attaches later),
 ///     so the verdict a test then waits for can never come.

@@ -541,7 +541,16 @@ and `--rcp-drain-ms` (`cerulion-remoted --help` gives each default).
 
 The ops e-stop that `cerulion-remoted` holds is one latch for the ops act
 verbs, the ops verb `restart` and the rcp plane. An `estop` call from a desk engages it before the
-call reaches rcpd, then rcpd engages its own latch as for any `estop`. The
+call reaches rcpd, then rcpd engages its own latch as for any `estop`; if the
+desk's stream cannot confirm that rcpd received the `estop`, `cerulion-remoted` starts
+the retrying ops delivery to rcpd under the same engager generation and with the
+`reason` of the same `estop` whose identity the delivery uses (when several
+`estop` calls share one delivery, that is the `estop` that started it; sanitized
+and bounded to 200 characters, or the default ops reason when absent or not a
+string). That fallback delivers the `estop` at
+least once: when `cerulion-remoted` cannot confirm that rcpd received it, it sends
+the `estop` again with the same generation, so the graph may see the same stop
+twice, and a newer `clear-estop` still fences that repeat. The
 ops plane's `engage-estop` engages the same latch, then sends an `estop` to
 rcpd until rcpd answers, so rcpd engages its own latch too. While the ops latch is engaged:
 
@@ -646,11 +655,14 @@ directly, over stdio or its own HTTP listener, see only rcpd's latch.
 
 When rcpd restarts, it forgets every MCP session. The next request on a desk's
 session is answered with error `-32603` (`rcpd lost this MCP session (it
-restarted); restart this MCP server`). The robot then sends nothing more to
-rcpd on that session and reads it on until the MCP client ends it, or for
-`--rcp-drain-ms`: an `estop` still engages the ops e-stop and is answered
-`-32603` with a message that says it did not reach rcpd and the ops e-stop is
-engaged, every other request gets the same session-lost error, and
+restarted); restart this MCP server`), or if that request is an `estop`, with
+error `-32603` saying it did not reach rcpd on this stream, the ops e-stop is
+engaged, and delivery to rcpd is pending while `cerulion-remoted` starts the
+retrying ops delivery. The robot then sends nothing more to rcpd on that
+session and reads it on until the MCP client ends it, or for
+`--rcp-drain-ms`: any later `estop` still engages the ops e-stop, starts the
+retrying ops delivery, and is answered `-32603` saying delivery to rcpd is
+pending, every other request gets the same session-lost error, and
 notifications are dropped. Restarting the MCP server in the MCP client opens a
 new session; when the robot ends the session first, `cerulion rcp` exits with
 status 1.
