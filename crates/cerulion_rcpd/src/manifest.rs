@@ -505,10 +505,14 @@ impl RcpManifest {
     /// Agent mode returns false after reading the manifest and does not
     /// resolve the graph.
     pub fn operator_clear_without_body(path: &Path) -> bool {
-        let Ok((_, manifest)) = Self::read(path) else {
+        let Ok((text, mut manifest)) = Self::read(path) else {
             return false;
         };
         if manifest.limits.estop_clear != EstopClear::Operator {
+            return false;
+        }
+        // An invalid driver, tool or state section stays the refusal.
+        if manifest.resolve_driver(&text, Rcp::V2).is_err() || manifest.check_surface().is_err() {
             return false;
         }
         let base = path.parent().unwrap_or_else(|| Path::new(""));
