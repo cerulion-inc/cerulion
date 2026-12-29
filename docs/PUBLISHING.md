@@ -17,9 +17,10 @@ dev-dependencies are stripped by `cargo package`):
 | Crate | Internal normal/build deps |
 |---|---|
 | `cerulion_macros` | (none; external only: proc-macro2, quote, syn) |
+| `cerulion_codegen` | (none; external only: serde, serde_json, serde_yaml, thiserror, tracing) |
 | `cerulion_node_abi` | (none) |
-| `cerulion_core` | `cerulion_macros`, `cerulion_node_abi`, `cerulion_pairing` |
-| `native_ros2_messages` | `cerulion_core` (as dep **and** build-dep) |
+| `cerulion_core` | `cerulion_codegen`, `cerulion_macros`, `cerulion_node_abi`, `cerulion_pairing` |
+| `native_ros2_messages` | `cerulion_core` (dep), `cerulion_codegen` (build-dep) |
 | `cerulion` | `cerulion_core`, `cerulion_macros`, `native_ros2_messages` |
 | `cerulion_dds` | (none; published DDS forks are external dependencies) |
 | `cerulion_discovery` | (none) |
@@ -41,7 +42,7 @@ dev-dependencies are stripped by `cargo package`):
 
 Publish in this order:
 
-1. **`cerulion_node_abi`**, **`cerulion_macros`**, **`cerulion_pairing`**, **`cerulion_discovery`**,
+1. **`cerulion_node_abi`**, **`cerulion_macros`**, **`cerulion_codegen`**, **`cerulion_pairing`**, **`cerulion_discovery`**,
    **`cerulion_dds`**, **`cerulion_hygiene`**, **`cerulion_link`** and
    **`cerulion_telemetry`** (no internal dependency; independent of one another)
 2. **`cerulion_core`** and **`cerulion_mdns`**
@@ -151,8 +152,8 @@ Run from the workspace root, in order:
 - [ ] Test fixtures (`crates/test_fixtures/*`) and `crates/cerulion_core/fuzz` all carry
       `publish = false`: they must never reach crates.io.
 - [ ] The shipped programs: every release archive, the Debian package and the
-      Homebrew formula carry `cerulion`, `cerulion-netd`, `cerulion-connectd`
-      and `cerulion-remoted`, and from 2.1.0 the agent harness tree `harness/`
+      Homebrew formula carry `cerulion`, `cerulion-netd`, `cerulion-connectd`,
+      `cerulion-remoted` and `cerulion-rcpd`, and from 2.1.0 the agent harness tree `harness/`
       beside them, staged from the tagged tree by `tools/scripts/stage_harness.sh`,
       which leaves out its development files (its tests, its git ignore file and
       its coding-agent instruction files) and removes group and other write. `./tools/scripts/install.sh --self-test`,
@@ -163,7 +164,7 @@ Run from the workspace root, in order:
       harness tree byte for byte against what the tag's script stages, and
       that the installed CLI verifies the harness beside it.
 - [ ] crates.io ownership: confirm publishing account / `cargo owner` team
-      access for all twenty-two publishable crates listed above.
+      access for all twenty-three publishable crates listed above.
 - [ ] After each `cargo publish`, wait for the crates.io index to pick up
       the new version before publishing the next crate in the order.
 
@@ -243,7 +244,7 @@ and runs in the `Lint` job.
 
 ## First publication: new-crate rate limit and partial publishes
 
-Eighteen of the twenty-two publishable crates exist on crates.io; `cerulion_telemetry`,
+Eighteen of the twenty-three publishable crates exist on crates.io; `cerulion_codegen`, `cerulion_telemetry`,
 `cerulion_android`, `cerulion_msgio` and `cerulion_node_abi` are new and are published for the first time with the
 release that adds them. The umbrella `cerulion` crate's name already exists on crates.io (at
 `0.0.2`), so it is not a new crate name. The `0.1.0` release
@@ -338,9 +339,13 @@ installer self-test.
 
 After every binary is activated and verified, `install.sh` links the
 programs (`cerulion`, `cerulion-netd`, `cerulion-connectd` and, when the
-archive carries it, `cerulion-remoted`) into `~/.local/bin` (and into `/usr/local/bin` when that directory is
+archive carries them, `cerulion-remoted` and `cerulion-rcpd`) into `~/.local/bin` (and into `/usr/local/bin` when that directory is
 on the PATH, writable without sudo, reachable by every account from the install
-directory, and neither `~/.local/bin` nor another `cerulion` is on the PATH), never replacing
+directory, neither `~/.local/bin` nor another `cerulion` is on the PATH, and no
+other account can change that directory, the install directory, the directories
+above them or the programs; on refusal it removes any existing `/usr/local/bin`
+links that directly belong to this install when `/usr/local/bin` itself is safe
+to unlink in), never replacing
 a name that is not already its own link, then writes the PATH setup
 that makes the install one command: `<cerulion home>/env` and a fish twin, each
 prepending the install directory, and Cargo's `bin` when that run provisioned
@@ -361,9 +366,11 @@ home alone.
 The self-test covers the first write, the second run, both opt-outs, a
 symlinked profile, an unset `HOME`, fish, a shell that already searches
 `~/.local/bin`, a foreign `cerulion` there, the system bin directory and its
-three guards, an archive without `cerulion-remoted` (no file and no link for
+guards (writable or foreign-owned directories and programs, symlinked paths and
+symlinked programs, macOS ACLs, old-link removal on refusal, and ignoring an
+inherited reach-root variable), an archive without `cerulion-remoted` (no file and no link for
 it, a downgrade that removes both, a failed downgrade that restores the
-file, and an interrupted one that restores the file and the link), and `--uninstall` including a refused directory and a second copy.
+file, and an interrupted one that restores the file and the link), and `--uninstall` including a refused directory, a second copy, and uninstall through a symlink even after the install directory is removed.
 
 ## The Homebrew formula
 
@@ -403,7 +410,7 @@ with contents read and write and pull requests read and write. The job keeps
 the branch push and the pull request are the token's two jobs, and the tap's
 `main` keeps its protection.
 
-The rendered formula installs the four binaries and the agent harness tree
+The rendered formula installs the five binaries and the agent harness tree
 beside them, plus the ROS 2 Jazzy rmw and the heap hook on Linux, generates
 shell completions, and carries the release's
 own `install_rust.sh` in `libexec` behind a `cerulion-install-rust` command,

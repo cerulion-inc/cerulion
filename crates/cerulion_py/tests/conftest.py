@@ -5,9 +5,8 @@ import struct
 import subprocess
 import sys
 
-import pytest
-
 import cerulion
+import pytest
 
 FIXTURE_ENV = "CERULION_PY_FIXTURE"
 DEFAULT_FIXTURE = os.path.abspath(
@@ -132,11 +131,17 @@ def wait_ready(proc, timeout=15):
 
 
 def finish_proc(proc, timeout=30):
-    """Wait for the fixture to exit cleanly; forward stderr on failure."""
+    """Close the fixture input, reap the child, and report any failure."""
+    if proc.stdin is not None:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
     try:
         proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         proc.kill()
+        proc.wait()
         pytest.fail(f"fixture did not exit within {timeout}s: {proc.stderr.read()}")
     if proc.returncode != 0:
         pytest.fail(
@@ -166,3 +171,45 @@ def fixture_bin():
         f"cerulion_py_fixture not found at {DEFAULT_FIXTURE} and {FIXTURE_ENV} unset. "
         "Build it with: cargo build --release -p cerulion_py_fixtures"
     )
+
+
+class VoidTry(Exception):
+    """A pause hit the test itself, so this try proves nothing either way."""
+
+
+def fastest_of(measure, limit, tries=3):
+    """Return the fastest seconds of up to ``tries`` runs of ``measure``.
+
+    Stops at the first run under ``limit``. A machine that stops for a while
+    slows one run; a product that is really slow misses ``limit`` in every
+    run. ``measure`` returns seconds, makes its own lower-bound and result
+    assertions on every run, and builds fresh inputs each time. It raises
+    `VoidTry` when the pause hit the test rather than the product."""
+    best = None
+    last_void = None
+    for _ in range(tries):
+        try:
+            elapsed = measure()
+        except VoidTry as void:
+            last_void = void
+            continue
+        best = elapsed if best is None else min(best, elapsed)
+        if best < limit:
+            break
+    if best is None:
+        pytest.fail(f"every one of {tries} tries was void: {last_void}")
+    return best
+
+
+def retry_void(attempt, tries=3):
+    """Run ``attempt`` until it does not raise `VoidTry`; return its result.
+
+    For a check with no clock to take the fastest of: only a try that
+    raised `VoidTry` repeats, and every other failure ends the test."""
+    last_void = None
+    for _ in range(tries):
+        try:
+            return attempt()
+        except VoidTry as void:
+            last_void = void
+    pytest.fail(f"every one of {tries} tries was void: {last_void}")

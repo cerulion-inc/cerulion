@@ -132,6 +132,35 @@ pub fn make_epoch_with_devices(
         version: FORMAT_VERSION,
         robot,
         epoch,
+        min_robot_epoch: 0,
+        pruned_before_ns: 0,
+        device_pruned_before_ns: 0,
+        revoked_accounts,
+        revoked_devices,
+        issued_at_ns: issued,
+        issuer_key: issuer_pk,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn make_epoch_v3(
+    robot: RobotId,
+    epoch: u64,
+    min_robot_epoch: u32,
+    pruned_before_ns: u64,
+    device_pruned_before_ns: u64,
+    revoked_accounts: Vec<AccountId>,
+    revoked_devices: Vec<PublicKey>,
+    issuer_pk: PublicKey,
+    issued: u64,
+) -> AccessListEpoch {
+    AccessListEpoch {
+        version: EPOCH_FORMAT_VERSION_V3,
+        robot,
+        epoch,
+        min_robot_epoch,
+        pruned_before_ns,
+        device_pruned_before_ns,
         revoked_accounts,
         revoked_devices,
         issued_at_ns: issued,

@@ -7309,10 +7309,12 @@ pub fn graph_run(
             // time-based triggers (period/deadline) will not fire. Warn loudly.
             // This run's pause page, when the clock below is the pausable one.
             // Declared before the clock so it outlives the runtime that reads it.
+            // Wrapped in `PausePageNameGuard` so graceful teardown unlinks the
+            // `/cer_pau_<hex>` name even though `TransportManager::init` retains
+            // `PausableClock` (and its cloned `Arc<MappedPausePage>`) inside a
+            // process-global `OnceLock` that never drops.
             #[cfg(unix)]
-            let mut pause_page: Option<
-                Arc<cerulion_core::pause_page::MappedPausePage>,
-            > = None;
+            let mut pause_page = PausePageNameGuard::empty();
             let clock: Arc<dyn cerulion_core::clock::Clock> = match time_source {
                 TimeSource::External => {
                     tracing::warn!(
@@ -7334,7 +7336,7 @@ pub fn graph_run(
                 ) {
                     Some(page) => {
                         let clock = Arc::new(cerulion_core::PausableClock::new(Arc::clone(&page)));
-                        pause_page = Some(page);
+                        pause_page.set(page);
                         clock
                     }
                     None => Arc::new(cerulion_core::RealClock),
@@ -7392,15 +7394,21 @@ pub fn graph_run(
             // degraded park (see the fn doc — the sleep-recheck tier is not
             // a C-state mitigation; cap + park is the harmless pairing).
             let policy_park = mw_policy.monitor_wait();
-            let mut runtime =
-                cerulion_core::GraphRuntime::build_live_with_schema_hashes_and_policy(
-                    config,
-                    factories,
-                    &transport,
-                    clock,
-                    Some(&schema_hashes),
-                    mw_policy,
-                )?;
+            #[cfg(unix)]
+            let flashback_tap_budget =
+                resolve_window_only_flashback_tap_budget(!no_rings && !flashback_switched_off());
+            #[cfg(not(unix))]
+            let flashback_tap_budget: Option<u64> = None;
+            let mut runtime = cerulion_core::GraphRuntime::build_live_free_run(
+                config,
+                factories,
+                &transport,
+                clock,
+                Some(&schema_hashes),
+                mw_policy,
+                cerulion_core::graph::runtime::CrossProcessWiring::none()
+                    .with_flashback_tap_budget(flashback_tap_budget),
+            )?;
             // This single process owns the run: it reports what its one build
             // left out of the nodes' environment.
             runtime.node_env_left_out().warn();
@@ -8199,7 +8207,8 @@ pub fn graph_run_worker(
     .with_sibling_topics(&plan.sibling_topics)
     .with_sibling_consumed_topics(&plan.sibling_consumed_topics)
     .with_paced_topic_warnings(&plan.paced_topic_warnings)
-    .with_sync_window_period_warnings(&plan.sync_window_period_warnings);
+    .with_sync_window_period_warnings(&plan.sync_window_period_warnings)
+    .with_flashback_tap_budget(plan.flashback_tap_budget_bytes);
 
     // (6) resolve the subgraph's node cdylibs. The plan's subgraph already holds
     // ONLY this worker's nodes, so this shares `graph_run`'s loader filtered to
@@ -11797,13 +11806,20 @@ fn graph_run_supervisor(
         .map(|v| v.iter().map(|r| r.topic.clone()).collect());
     #[cfg(not(unix))]
     let recorded_set: Option<std::collections::HashSet<String>> = None;
-    let runtime = cerulion_core::GraphRuntime::build_with_schema_hashes_provisioning_and_recorded(
+    #[cfg(unix)]
+    let flashback_tap_budget = resolve_window_only_flashback_tap_budget(
+        record.is_none() && !no_rings && !flashback_switched_off(),
+    );
+    #[cfg(not(unix))]
+    let flashback_tap_budget: Option<u64> = None;
+    let runtime = cerulion_core::GraphRuntime::build_with_schema_hashes_wiring_and_recorded(
         config.clone(),
         planning_factories,
         &planning_transport,
         planning_clock.clone(),
         Some(&schema_hashes),
-        None,
+        cerulion_core::graph::runtime::CrossProcessWiring::none()
+            .with_flashback_tap_budget(flashback_tap_budget),
         recorded_set.as_ref(),
         // PLANNING ONLY: this runtime is read (`levels`, the tightest timing,
         // the provisioning harvests below) and shut down before any worker
@@ -12283,6 +12299,11 @@ fn graph_run_supervisor(
     // all groups' consumers (cross-group snapshot/depth/count requirements the
     // split otherwise loses).
     stamp_topic_requirements(&mut plan, &topic_requirements);
+    // Stamp the resolved window-only Flashback tap budget ONCE from the
+    // supervisor's decision (`record.is_none() && !no_rings && !flashback_switched_off()`),
+    // independent of checkpoint arming (`state_arm_tag`): `--no-rings` disables
+    // the window recorder even when checkpoints fit and arm.
+    stamp_flashback_tap_budget(&mut plan, flashback_tap_budget);
     // Stamp every worker's recording-ring TAG (the pure
     // planner leaves `recording_ring` None). Each worker creates its ring under
     // this tag BEFORE touching READY, so all-READY ⇒ all rings exist
@@ -17994,9 +18015,8 @@ pub fn render_recorder_json(
         // which every single-frame take is a read record, all six also every
         // bag this binary writes.
         // A replaying binary that supports a LOWER version
-        // refuses this bag with a clear "recorded by a newer Cerulion, upgrade
-        // to replay" message (rather than mis-decoding it). An absent field =
-        // v1 (back-compat).
+        // refuses this bag (exit 2) rather than mis-decoding it. An absent
+        // field = v1 (back-compat).
         "trace_format": crate::replay_engine::stamp_trace_format(
             coordination,
             // THIS binary's claims, with whether THIS run folds identical runs
@@ -19366,6 +19386,15 @@ fn flashback_switched_off() -> bool {
         ),
         cerulion_core::flashback::PlaneSwitch::Off
     )
+}
+
+#[cfg(unix)]
+fn resolve_window_only_flashback_tap_budget(enabled: bool) -> Option<u64> {
+    if !enabled {
+        return None;
+    }
+    let raw = std::env::var(cerulion_core::flashback::FLASHBACK_TAP_BUDGET_MB_ENV).ok();
+    Some(cerulion_core::flashback::resolve_tap_budget_bytes(raw.as_deref()).0)
 }
 
 /// The run-context artifacts an always-on recorder can be handed.
@@ -22405,6 +22434,19 @@ fn stamp_state_arm_tag(plan: &mut crate::multiprocess::DeploymentPlan, tag: Opti
     }
 }
 
+/// Stamp the supervisor's resolved window-only Flashback tap budget into every
+/// worker plan so workers share the exact provisioning decision (separate from
+/// [`stamp_state_arm_tag`], because `--no-rings` disables the window recorder
+/// even when checkpoints are armed).
+fn stamp_flashback_tap_budget(
+    plan: &mut crate::multiprocess::DeploymentPlan,
+    budget_bytes: Option<u64>,
+) {
+    for w in &mut plan.workers {
+        w.flashback_tap_budget_bytes = budget_bytes;
+    }
+}
+
 /// Stamp the run DIRECTORY into every worker plan, so each
 /// rank can flock its own `worker-<rank>.lock` before READY.
 ///
@@ -22422,6 +22464,41 @@ fn stamp_run_dir(plan: &mut crate::multiprocess::DeploymentPlan, run_dir: Option
 fn stamp_pause_tag(plan: &mut crate::multiprocess::DeploymentPlan, tag: Option<&str>) {
     for w in &mut plan.workers {
         w.pause_tag = tag.map(str::to_string);
+    }
+}
+
+/// Unlinks the owned `/cer_pau_<hex>` SHM name when dropped.
+///
+/// `graph_run`'s single-process live arm hands a `PausableClock` holding a
+/// cloned `Arc<MappedPausePage>` to `TransportManager::init`, which stores it
+/// in a process-global `OnceLock` that never drops on exit. Relying on
+/// `MappedPausePage::drop` alone would leak `/cer_pau_<hex>` on every graceful
+/// exit; this guard unlinks the name deterministically when the run scope ends
+/// while leaving any retained mapping valid.
+#[cfg(unix)]
+struct PausePageNameGuard(Option<Arc<cerulion_core::pause_page::MappedPausePage>>);
+
+#[cfg(unix)]
+impl PausePageNameGuard {
+    fn empty() -> Self {
+        Self(None)
+    }
+
+    fn set(&mut self, page: Arc<cerulion_core::pause_page::MappedPausePage>) {
+        self.0 = Some(page);
+    }
+
+    fn as_ref(&self) -> Option<&Arc<cerulion_core::pause_page::MappedPausePage>> {
+        self.0.as_ref()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PausePageNameGuard {
+    fn drop(&mut self) {
+        if let Some(page) = &self.0 {
+            page.unlink_name();
+        }
     }
 }
 
@@ -46433,6 +46510,7 @@ mod worker_tests {
             recording_ring: None,
             trace_ring: None,
             state_arm_tag: None,
+            flashback_tap_budget_bytes: None,
             run_dir: None,
             wedge_page: None,
             pause_tag: None,
@@ -47761,6 +47839,7 @@ mod supervisor_tests {
             recording_ring: None,
             trace_ring: None,
             state_arm_tag: None,
+            flashback_tap_budget_bytes: None,
             run_dir: None,
             wedge_page: None,
             pause_tag: None,
@@ -48101,6 +48180,48 @@ mod supervisor_tests {
         assert!(empty.workers.is_empty());
     }
 
+    #[test]
+    fn stamp_flashback_tap_budget_is_independent_of_state_arm_tag_and_additive() {
+        let mut plan = bare_plan();
+        for w in &plan.workers {
+            assert_eq!(w.flashback_tap_budget_bytes, None);
+        }
+
+        // `--no-rings` shape: checkpoints can be armed (`state_arm_tag = Some`),
+        // while the supervisor resolved no window-only tap budget (`None`).
+        // Workers must keep `flashback_tap_budget_bytes = None` so they match
+        // supervisor pre-creation instead of inferring a budget from the arm tag.
+        stamp_state_arm_tag(&mut plan, Some("cer_run_no_rings"));
+        stamp_flashback_tap_budget(&mut plan, None);
+        for w in &plan.workers {
+            assert_eq!(w.state_arm_tag.as_deref(), Some("cer_run_no_rings"));
+            assert_eq!(w.flashback_tap_budget_bytes, None);
+        }
+
+        // Window-only Flashback shape: stamps one shared byte budget into every worker.
+        let budget = 64 * 1024 * 1024;
+        stamp_flashback_tap_budget(&mut plan, Some(budget));
+        for w in &plan.workers {
+            assert_eq!(w.flashback_tap_budget_bytes, Some(budget));
+        }
+
+        // Additive serde contract: round-trips when stamped, and an older plan
+        // JSON without the key deserializes to `None`.
+        let encoded = serde_json::to_string(&plan.workers[0]).expect("serialize");
+        let decoded: crate::multiprocess::WorkerPlan =
+            serde_json::from_str(&encoded).expect("deserialize stamped");
+        assert_eq!(decoded.flashback_tap_budget_bytes, Some(budget));
+
+        let mut value: serde_json::Value = serde_json::from_str(&encoded).expect("json value");
+        value
+            .as_object_mut()
+            .expect("object")
+            .remove("flashback_tap_budget_bytes");
+        let legacy: crate::multiprocess::WorkerPlan =
+            serde_json::from_value(value).expect("deserialize without field");
+        assert_eq!(legacy.flashback_tap_budget_bytes, None);
+    }
+
     /// The new plan field is ADDITIVE in both directions — an OLD
     /// plan file (written before it existed) still deserializes, as an un-armed
     /// worker, and a stamped one round-trips.
@@ -48195,6 +48316,34 @@ mod supervisor_tests {
         assert!(
             MappedPausePage::open_unowned(&tag).is_err(),
             "the owner removes the page"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pause_page_name_guard_unlinks_name_even_when_pausable_clock_retains_arc() {
+        use cerulion_core::clock::Clock;
+        use cerulion_core::pause_page::{pause_tag_for_run, MappedPausePage};
+        let run_id: u128 =
+            0x5ef3_0000_0000_0000_0000_0000_0000_0000 | u128::from(std::process::id());
+        let tag = pause_tag_for_run(run_id);
+
+        let page = create_run_pause_page(run_id, "g", false, true).expect("page");
+        // Simulates `TransportManager::init`'s `OnceLock` retaining a
+        // `PausableClock` (and thus an `Arc<MappedPausePage>`) past run exit.
+        let retained_clock = cerulion_core::PausableClock::new(Arc::clone(&page));
+        let mut guard = PausePageNameGuard::empty();
+        guard.set(page);
+        assert!(MappedPausePage::open_unowned(&tag).is_ok());
+
+        drop(guard);
+
+        let err = MappedPausePage::open_unowned(&tag)
+            .expect_err("guard drop must unlink /cer_pau_ even with a retained PausableClock");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}");
+        assert!(
+            retained_clock.now_ns() > 0,
+            "retained PausableClock mapping remains valid after name unlink"
         );
     }
 

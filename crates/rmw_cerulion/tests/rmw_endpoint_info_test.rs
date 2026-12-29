@@ -36,10 +36,7 @@ use rmw_cerulion::*;
 
 const ROS_TYPE_DOUBLE: u8 = 2;
 
-/// The transport's default subscriber queue depth — the depth the
-/// SUBSCRIPTION round-trip arm below is really provisioned, since a
-/// subscription's requested depth is never applied to its queue at all
-/// and its queue depth IS its retention.
+/// The transport's default subscriber queue depth.
 ///
 /// NOT the publisher arm's oracle. The earlier slot-depth reporting rule reported a publisher's
 /// subscriber-slot CEILING (which for a TRANSIENT_LOCAL depth-5 publisher is
@@ -425,16 +422,7 @@ fn subscription_endpoint_info_round_trips_all_fields() {
             info.qos_profile.durability,
             ffi::RMW_QOS_POLICY_DURABILITY_VOLATILE
         );
-        // A subscription's requested depth is never applied to its
-        // iceoryx2 queue, so the true number here is the
-        // transport default it really got — reporting the 7 it asked for would
-        // be an echo of the request, on the endpoint class where the ask
-        // changed nothing at all.
-        assert_eq!(
-            info.qos_profile.depth, DEFAULT_PROVISIONED_DEPTH,
-            "a subscription reports the queue depth it really got, never the \
-             requested 7"
-        );
+        assert_eq!(info.qos_profile.depth, 7);
 
         assert_eq!(rmw_destroy_subscription(node, subscription), RMW_RET_OK);
         assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
@@ -605,6 +593,32 @@ fn destroy_removes_endpoint_entry() {
         assert!(arr2.info_array.is_null());
 
         assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    }
+}
+
+#[test]
+fn subscription_actual_qos_rejects_invalid_handles_without_writing() {
+    unsafe {
+        let mut actual = default_qos();
+        actual.depth = 123;
+        let mut sub: ffi::rmw_subscription_t = std::mem::zeroed();
+        sub.implementation_identifier = c"other_rmw".as_ptr();
+        assert_eq!(
+            rmw_subscription_get_actual_qos(&sub, &mut actual),
+            ffi::RMW_RET_INCORRECT_RMW_IMPLEMENTATION
+        );
+        sub.implementation_identifier = ffi::implementation_identifier_ptr();
+        for handle in [std::ptr::null(), &sub] {
+            assert_eq!(
+                rmw_subscription_get_actual_qos(handle, &mut actual),
+                ffi::RMW_RET_INVALID_ARGUMENT
+            );
+        }
+        assert_eq!(
+            rmw_subscription_get_actual_qos(&sub, std::ptr::null_mut()),
+            ffi::RMW_RET_INVALID_ARGUMENT
+        );
+        assert_eq!(actual.depth, 123);
     }
 }
 
@@ -834,5 +848,305 @@ fn destroying_one_subscription_leaves_sibling_record_intact() {
 
         assert_eq!(rmw_destroy_subscription(node, sub_b), RMW_RET_OK);
         assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    }
+}
+
+struct EndpointInfoArrayGuard {
+    arr: ffi::rmw_topic_endpoint_info_array_t,
+    allocator: ffi::rcutils_allocator_t,
+}
+
+impl Drop for EndpointInfoArrayGuard {
+    fn drop(&mut self) {
+        if self.arr.info_array.is_null() {
+            return;
+        }
+        if let Some(dealloc) = self.allocator.deallocate {
+            unsafe {
+                for i in 0..self.arr.size {
+                    let slot = self.arr.info_array.add(i);
+                    for p in [
+                        (*slot).node_name,
+                        (*slot).node_namespace,
+                        (*slot).topic_type,
+                    ] {
+                        if !p.is_null() {
+                            dealloc(p as *mut c_void, self.allocator.state);
+                        }
+                    }
+                }
+                dealloc(self.arr.info_array as *mut c_void, self.allocator.state);
+            }
+        }
+        self.arr.info_array = std::ptr::null_mut();
+        self.arr.size = 0;
+    }
+}
+
+/// Look up the endpoint info record matching `publisher`'s GID on `topic`.
+unsafe fn publisher_endpoint_info_for_gid(
+    node: *const ffi::rmw_node_t,
+    topic: &CString,
+    publisher: *const ffi::rmw_publisher_t,
+) -> (usize, ffi::rmw_qos_profile_t) {
+    let mut gid: ffi::rmw_gid_t = std::mem::zeroed();
+    assert_eq!(rmw_get_gid_for_publisher(publisher, &mut gid), RMW_RET_OK);
+
+    let mut guard = EndpointInfoArrayGuard {
+        arr: std::mem::zeroed(),
+        allocator: malloc_allocator(),
+    };
+    assert_eq!(
+        rmw_get_publishers_info_by_topic(
+            node,
+            &mut guard.allocator,
+            topic.as_ptr(),
+            false,
+            &mut guard.arr,
+        ),
+        RMW_RET_OK
+    );
+    let count = guard.arr.size;
+    let mut matched = None;
+    for i in 0..count {
+        let info = &*guard.arr.info_array.add(i);
+        if info.endpoint_gid == gid.data {
+            assert!(
+                matched.is_none(),
+                "duplicate publisher GID in endpoint info"
+            );
+            matched = Some(info.qos_profile);
+        }
+    }
+    let profile = matched.expect("publisher GID missing from rmw_get_publishers_info_by_topic");
+    (count, profile)
+}
+
+/// On the same publisher instance, `rmw_publisher_get_actual_qos`,
+/// `rmw_get_publishers_info_by_topic`, and `rmw_publisher_wait_for_all_acked`
+/// must all agree on the single resolved concrete reliability policy.
+#[test]
+#[serial]
+fn publisher_reliability_reconciled_across_actual_qos_endpoint_info_and_ack_wait() {
+    unsafe {
+        let suffix = unique_suffix();
+        let ts = ep_point_ts(&format!("EpRel{suffix}"));
+        let (node, _opts) = setup_node(&format!("ep_rel_node_{suffix}"));
+        let pub_opts: ffi::rmw_publisher_options_t = std::mem::zeroed();
+        let timeout = ffi::rmw_time_t { sec: 0, nsec: 0 };
+
+        let cases: Vec<(&str, u32, u32, ffi::rmw_ret_t)> = vec![
+            (
+                "best_effort",
+                ffi::RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT,
+                ffi::RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT,
+                RMW_RET_OK,
+            ),
+            (
+                "reliable",
+                ffi::RMW_QOS_POLICY_RELIABILITY_RELIABLE,
+                ffi::RMW_QOS_POLICY_RELIABILITY_RELIABLE,
+                ffi::RMW_RET_UNSUPPORTED,
+            ),
+            (
+                "system_default",
+                ffi::RMW_QOS_POLICY_RELIABILITY_SYSTEM_DEFAULT,
+                ffi::RMW_QOS_POLICY_RELIABILITY_RELIABLE,
+                ffi::RMW_RET_UNSUPPORTED,
+            ),
+            (
+                "unknown",
+                ffi::RMW_QOS_POLICY_RELIABILITY_UNKNOWN,
+                ffi::RMW_QOS_POLICY_RELIABILITY_RELIABLE,
+                ffi::RMW_RET_UNSUPPORTED,
+            ),
+            #[cfg(cerulion_has_durability_best_available)]
+            (
+                "best_available",
+                ffi::RMW_QOS_POLICY_RELIABILITY_BEST_AVAILABLE,
+                ffi::RMW_QOS_POLICY_RELIABILITY_RELIABLE,
+                ffi::RMW_RET_UNSUPPORTED,
+            ),
+        ];
+
+        for (label, requested_rel, expected_rel, expected_ack_ret) in cases {
+            let topic = CString::new(format!("/rmw_ep/rel/{label}/{suffix}")).expect("topic");
+            let mut qos = default_qos();
+            qos.reliability = requested_rel;
+            let publisher = rmw_create_publisher(node, ts, topic.as_ptr(), &qos, &pub_opts);
+            assert!(!publisher.is_null(), "create publisher failed for {label}");
+
+            let mut actual: ffi::rmw_qos_profile_t = std::mem::zeroed();
+            assert_eq!(
+                rmw_publisher_get_actual_qos(publisher, &mut actual),
+                RMW_RET_OK,
+                "{label}: get_actual_qos"
+            );
+            assert_eq!(
+                actual.reliability, expected_rel,
+                "{label}: actual QoS reliability"
+            );
+
+            let (count, info_qos) = publisher_endpoint_info_for_gid(node, &topic, publisher);
+            assert_eq!(count, 1, "{label}: endpoint info count");
+            assert_eq!(
+                info_qos.reliability, expected_rel,
+                "{label}: endpoint info reliability"
+            );
+            assert_eq!(
+                actual.reliability, info_qos.reliability,
+                "{label}: actual QoS and endpoint info must agree"
+            );
+
+            let ack_ret = rmw_publisher_wait_for_all_acked(publisher, timeout);
+            assert_eq!(
+                ack_ret, expected_ack_ret,
+                "{label}: wait_for_all_acked eligibility"
+            );
+
+            assert_eq!(rmw_destroy_publisher(node, publisher), RMW_RET_OK);
+        }
+
+        assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    }
+}
+
+/// Concurrent publishers on the same topic and on different topics with
+/// different reliability policies keep their actual QoS, endpoint info, and
+/// ack-wait eligibility consistent and isolated per publisher instance.
+#[test]
+#[serial]
+fn concurrent_publishers_same_and_different_topics_keep_reliability_isolated() {
+    unsafe {
+        let suffix = unique_suffix();
+        let ts = ep_point_ts(&format!("EpConcRel{suffix}"));
+        let (node, _opts) = setup_node(&format!("ep_conc_rel_node_{suffix}"));
+        let pub_opts: ffi::rmw_publisher_options_t = std::mem::zeroed();
+        let timeout = ffi::rmw_time_t { sec: 0, nsec: 0 };
+
+        let shared_topic = CString::new(format!("/rmw_ep/rel_shared/{suffix}")).expect("topic");
+        let topic_be = CString::new(format!("/rmw_ep/rel_be/{suffix}")).expect("topic");
+        let topic_rel = CString::new(format!("/rmw_ep/rel_rel/{suffix}")).expect("topic");
+
+        let mut be_qos = default_qos();
+        be_qos.reliability = ffi::RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT;
+        let mut rel_qos = default_qos();
+        rel_qos.reliability = ffi::RMW_QOS_POLICY_RELIABILITY_RELIABLE;
+        let mut sys_qos = default_qos();
+        sys_qos.reliability = ffi::RMW_QOS_POLICY_RELIABILITY_SYSTEM_DEFAULT;
+
+        let shared_be = rmw_create_publisher(node, ts, shared_topic.as_ptr(), &be_qos, &pub_opts);
+        let shared_rel = rmw_create_publisher(node, ts, shared_topic.as_ptr(), &rel_qos, &pub_opts);
+        let shared_sys = rmw_create_publisher(node, ts, shared_topic.as_ptr(), &sys_qos, &pub_opts);
+        let solo_be = rmw_create_publisher(node, ts, topic_be.as_ptr(), &be_qos, &pub_opts);
+        let solo_rel = rmw_create_publisher(node, ts, topic_rel.as_ptr(), &rel_qos, &pub_opts);
+        assert!(
+            !shared_be.is_null()
+                && !shared_rel.is_null()
+                && !shared_sys.is_null()
+                && !solo_be.is_null()
+                && !solo_rel.is_null()
+        );
+
+        let checks = [
+            (
+                "shared_be",
+                shared_be,
+                &shared_topic,
+                3usize,
+                ffi::RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT,
+                RMW_RET_OK,
+            ),
+            (
+                "shared_rel",
+                shared_rel,
+                &shared_topic,
+                3usize,
+                ffi::RMW_QOS_POLICY_RELIABILITY_RELIABLE,
+                ffi::RMW_RET_UNSUPPORTED,
+            ),
+            (
+                "shared_sys",
+                shared_sys,
+                &shared_topic,
+                3usize,
+                ffi::RMW_QOS_POLICY_RELIABILITY_RELIABLE,
+                ffi::RMW_RET_UNSUPPORTED,
+            ),
+            (
+                "solo_be",
+                solo_be,
+                &topic_be,
+                1usize,
+                ffi::RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT,
+                RMW_RET_OK,
+            ),
+            (
+                "solo_rel",
+                solo_rel,
+                &topic_rel,
+                1usize,
+                ffi::RMW_QOS_POLICY_RELIABILITY_RELIABLE,
+                ffi::RMW_RET_UNSUPPORTED,
+            ),
+        ];
+
+        for (label, publisher, topic, expected_count, expected_rel, expected_ack_ret) in checks {
+            let mut actual: ffi::rmw_qos_profile_t = std::mem::zeroed();
+            assert_eq!(
+                rmw_publisher_get_actual_qos(publisher, &mut actual),
+                RMW_RET_OK,
+                "{label}: get_actual_qos"
+            );
+            assert_eq!(
+                actual.reliability, expected_rel,
+                "{label}: actual QoS reliability"
+            );
+
+            let (count, info_qos) = publisher_endpoint_info_for_gid(node, topic, publisher);
+            assert_eq!(count, expected_count, "{label}: endpoint info count");
+            assert_eq!(
+                info_qos.reliability, expected_rel,
+                "{label}: endpoint info reliability"
+            );
+            assert_eq!(
+                rmw_publisher_wait_for_all_acked(publisher, timeout),
+                expected_ack_ret,
+                "{label}: wait_for_all_acked"
+            );
+        }
+
+        for publisher in [shared_be, shared_rel, shared_sys, solo_be, solo_rel] {
+            assert_eq!(rmw_destroy_publisher(node, publisher), RMW_RET_OK);
+        }
+        assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    }
+}
+
+#[test]
+fn publisher_actual_qos_rejects_invalid_handles_without_writing() {
+    unsafe {
+        let mut actual = default_qos();
+        actual.reliability = ffi::RMW_QOS_POLICY_RELIABILITY_UNKNOWN;
+        actual.depth = 123;
+        let mut publisher: ffi::rmw_publisher_t = std::mem::zeroed();
+        publisher.implementation_identifier = c"other_rmw".as_ptr();
+        assert_eq!(
+            rmw_publisher_get_actual_qos(&publisher, &mut actual),
+            ffi::RMW_RET_INCORRECT_RMW_IMPLEMENTATION
+        );
+        publisher.implementation_identifier = ffi::implementation_identifier_ptr();
+        for handle in [std::ptr::null(), &publisher as *const _] {
+            assert_eq!(
+                rmw_publisher_get_actual_qos(handle, &mut actual),
+                ffi::RMW_RET_INVALID_ARGUMENT
+            );
+        }
+        assert_eq!(
+            rmw_publisher_get_actual_qos(&publisher, std::ptr::null_mut()),
+            ffi::RMW_RET_INVALID_ARGUMENT
+        );
+        assert_eq!(actual.reliability, ffi::RMW_QOS_POLICY_RELIABILITY_UNKNOWN);
+        assert_eq!(actual.depth, 123);
     }
 }

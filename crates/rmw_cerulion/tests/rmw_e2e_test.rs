@@ -148,6 +148,65 @@ fn default_qos() -> ffi::rmw_qos_profile_t {
     }
 }
 
+#[cfg(cerulion_has_message_lost_event)]
+#[test]
+#[serial]
+fn subscription_message_lost_reports_why_it_is_unsupported() {
+    unsafe {
+        let suffix = unique_suffix();
+        let (context, node, mut options) = setup_node(&format!("loss_event_{suffix}"));
+        let topic = CString::new(format!("/rmw_e2e/loss/{suffix}")).expect("topic");
+        let subscription = rmw_create_subscription(
+            node,
+            point_ts(&format!("LossEvent{suffix}")),
+            topic.as_ptr(),
+            &default_qos(),
+            &ffi::rmw_subscription_options_t::default(),
+        );
+        assert!(!subscription.is_null());
+
+        let mut matched = usize::MAX;
+        assert_eq!(
+            rmw_subscription_count_matched_publishers(subscription, &mut matched),
+            RMW_RET_OK
+        );
+        assert_eq!(matched, 0);
+
+        let mut event = ffi::rmw_event_t::default();
+        let asks = ffi::rcl_error_asks();
+        assert!(!rmw_event_type_is_supported(ffi::RMW_EVENT_MESSAGE_LOST));
+        assert_eq!(ffi::rcl_error_asks(), asks);
+        assert_eq!(
+            rmw_subscription_event_init(&mut event, subscription, ffi::RMW_EVENT_MESSAGE_LOST),
+            ffi::RMW_RET_UNSUPPORTED
+        );
+        assert_eq!(ffi::rcl_error_asks(), asks + 1);
+        assert_eq!(
+            ffi::last_rcl_error_text().as_deref(),
+            Some("rmw_cerulion does not support the MESSAGE_LOST subscription event")
+        );
+        assert!(event.implementation_identifier.is_null() && event.data.is_null());
+        assert_eq!(event.event_type, ffi::rmw_event_t::default().event_type);
+
+        assert_eq!(
+            rmw_subscription_event_init(
+                &mut event,
+                subscription,
+                ffi::RMW_EVENT_LIVELINESS_CHANGED
+            ),
+            ffi::RMW_RET_UNSUPPORTED
+        );
+        assert_eq!(ffi::rcl_error_asks(), asks + 1);
+
+        assert_eq!(rmw_destroy_subscription(node, subscription), RMW_RET_OK);
+        assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+        assert_eq!(rmw_shutdown(context), RMW_RET_OK);
+        assert_eq!(rmw_context_fini(context), RMW_RET_OK);
+        drop(Box::from_raw(context));
+        assert_eq!(rmw_init_options_fini(&mut *options), RMW_RET_OK);
+    }
+}
+
 // =====================================================================
 // Pub/sub through the C ABI over real iceoryx2
 // =====================================================================
@@ -2179,7 +2238,13 @@ fn c_abi_loaned_take_round_trip_and_return() {
         let pub_opts: ffi::rmw_publisher_options_t = std::mem::zeroed();
         let sub_opts: ffi::rmw_subscription_options_t = std::mem::zeroed();
 
+        let prev_loan_env = std::env::var_os("ROS_DISABLE_LOANED_MESSAGES");
+        std::env::set_var("ROS_DISABLE_LOANED_MESSAGES", "0");
         let subscription = rmw_create_subscription(node, ts, topic.as_ptr(), &qos, &sub_opts);
+        match prev_loan_env {
+            Some(v) => std::env::set_var("ROS_DISABLE_LOANED_MESSAGES", v),
+            None => std::env::remove_var("ROS_DISABLE_LOANED_MESSAGES"),
+        }
         assert!(!subscription.is_null());
         assert!(
             (*subscription).can_loan_messages,

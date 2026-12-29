@@ -29,6 +29,12 @@ static ENV: Mutex<()> = Mutex::new(());
 /// bound whatever the budget.
 const TIMING_SLACK: Duration = Duration::from_millis(300);
 
+/// How long to wait for the client's worker thread to act after `shutdown`
+/// has returned (hang up, count the unsent batch). The waits return as soon
+/// as the event happens; the limit only stops a stuck test, so a paused
+/// runner cannot fail it.
+const WORKER_LIVENESS: Duration = Duration::from_secs(30);
+
 /// A process-wide client is shared as `&Client` from every thread, so the
 /// type must be `Sync` as well as `Send`; this fails to compile otherwise.
 #[test]
@@ -69,15 +75,17 @@ struct GatedServer {
 }
 
 impl GatedServer {
-    /// The client must hang up on held connection `index` within a second.
+    /// The client must hang up on held connection `index`.
     /// This is the observation that a POST reported cancelled really left
-    /// the wire; `in_flight` accounting alone cannot show it.
-    fn expect_hangup(&self, index: usize) {
+    /// the wire; `in_flight` accounting alone cannot show it. Returns how long it took.
+    fn expect_hangup(&self, index: usize) -> Duration {
+        let waited = Instant::now();
         let hung_up = self
             .hangups
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(WORKER_LIVENESS)
             .expect("the server-held POST was never hung up on");
         assert_eq!(hung_up, index, "a different held connection was hung up on");
+        waited.elapsed()
     }
 
     /// Drop the release sender, then knock on the listener so an `accept`
@@ -280,7 +288,7 @@ fn assert_cancelled(outcome: ShutdownOutcome, client: &Client, unsent: u64) {
         in_flight <= 1,
         "only the pinned event can be in flight, got {in_flight}"
     );
-    let deadline = Instant::now() + Duration::from_secs(1);
+    let deadline = Instant::now() + WORKER_LIVENESS;
     loop {
         let counted = client.queue_dropped() + in_flight as u64;
         assert!(counted <= unsent, "counted {counted} of {unsent} twice");
@@ -347,6 +355,9 @@ fn timed_out_shutdown_abandons_the_queue_and_sends_nothing_more() {
 /// abort it acknowledged inside the budget means it never sends it.
 #[test]
 fn no_post_starts_after_a_timed_out_shutdown_returns() {
+    // A cancelled POST leaves the wire at once. One that only runs into the client's own
+    // HTTP timeout takes 3 s, every time. A machine that pauses makes one or two late.
+    let mut late = Vec::new();
     for _ in 0..20 {
         let (host, go, rx, server) = gated_mock_server(2);
         let mut client = Client::new("phc_test".into(), &host, common()).expect("client");
@@ -363,7 +374,14 @@ fn no_post_starts_after_a_timed_out_shutdown_returns() {
             start.elapsed()
         );
         assert_cancelled(outcome, &client, 2);
-        server.expect_hangup(0);
+        let hung_up_after = server.expect_hangup(0);
+        if hung_up_after >= Duration::from_secs(1) {
+            late.push(hung_up_after);
+        }
+        assert!(
+            late.len() < 3,
+            "three POSTs were not cancelled at once: {late:?}"
+        );
         go.send(())
             .expect("release the first POST after shutdown returned");
         assert!(

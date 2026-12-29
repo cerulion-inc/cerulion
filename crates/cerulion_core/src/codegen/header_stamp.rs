@@ -11,7 +11,7 @@
 //! and the frame walker use, so the offsets agree with what producers write.
 
 use super::layout::{LayoutError, LayoutResolver};
-use super::schema::FieldType;
+use super::FieldType;
 use crate::scheduler::sync_stamp::HeaderStampLocation;
 
 /// Why a schema has no usable `header.stamp`.
@@ -451,7 +451,7 @@ mod tests {
     /// and `N = usize::MAX / 4`, so `8 * N` overflows.
     #[test]
     fn a_known_schema_without_a_layout_is_refused_with_its_layout_error() {
-        use crate::codegen::schema::FieldDef;
+        use crate::codegen::FieldDef;
 
         let mut leaf = MessageSchema::new_in_package("Leaf", "demo");
         leaf.add_field(FieldDef::new("v", FieldType::F64));

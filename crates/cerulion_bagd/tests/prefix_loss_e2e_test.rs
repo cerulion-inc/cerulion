@@ -33,6 +33,7 @@ use cerulion_bagd::{
 };
 use cerulion_core::transport::TransportManager;
 use cerulion_core::wire::WireHeader;
+use tracing_subscriber::layer::{Layer, SubscriberExt};
 
 use common::*;
 
@@ -368,6 +369,18 @@ fn a_truncated_recording_says_so_on_its_terminal_line() {
 // CONTROLS — the marker claims only what the wire proves
 // ===========================================================================
 
+// The ready-file event runs after the arm-time scan and before the live scanner starts.
+struct AtRecorderReady<F>(F);
+
+impl<S: tracing::Subscriber, F: Fn() + 'static> Layer<S> for AtRecorderReady<F> {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        let metadata = event.metadata();
+        if metadata.target() == "cerulion_bagd" && metadata.fields().field("ready_file").is_some() {
+            (self.0)();
+        }
+    }
+}
+
 /// CONTROL (a): a producer the RESCAN picked up mid-run gets no claim.
 ///
 /// Its first recorded sequence is nonzero for a reason that is not loss the
@@ -385,70 +398,100 @@ fn a_producer_discovery_picked_up_makes_no_prefix_claim() {
     let mgr = make_manager(16);
     let declared = unique_topic("declared");
     let late = unique_topic("late");
-    let out = unique_out("late");
-    let ready = unique_out("late_ready");
+    let dir = tempfile::tempdir().expect("recording directory");
+    let out = dir.path().join("late.mcap");
+    let ready = dir.path().join("ready");
 
-    // A silent DECLARED attach tap holds bag creation open (the deterministic
-    // way to reach a discovery pickup - see its own late-producer arm).
+    // Keep the declared schema pending until discovery attaches the late tap.
     let mut declared_pub = publisher_with_provisioning(&mgr, &declared, 8, 16, 4096);
 
     let shutdown = Arc::new(AtomicBool::new(false));
-    let mut cfg = record_cfg(
-        out.clone(),
-        vec![TapSpec::attach(&declared)],
-        ready.clone(),
-        true,
-    );
+    let mut cfg = record_cfg(out.clone(), vec![TapSpec::attach(&declared)], ready, true);
     cfg.discover_live = true;
     cfg.schema_wait = Duration::from_millis(4_000);
     cfg.discovery_settle = DISCOVERY_RESCAN_INTERVAL * 4;
-    let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
-    assert!(wait_for_file(&ready, Duration::from_secs(10)), "bagd ready");
+    let (publisher_tx, publisher_rx) = std::sync::mpsc::channel();
+    let recorder_mgr = mgr.clone();
+    let recorder_shutdown = shutdown.clone();
+    let late_topic = late.clone();
+    let handle = std::thread::spawn(move || {
+        let producer_mgr = recorder_mgr.clone();
+        let subscriber = tracing_subscriber::registry().with(AtRecorderReady(move || {
+            let mut late_pub = publisher_with_provisioning(&producer_mgr, &late_topic, 8, 16, 4096);
+            for i in 0..6 {
+                assert_eq!(
+                    late_pub
+                        .publish_raw(&oracle_frame("t", i))
+                        .expect("publish prefix"),
+                    0,
+                    "the recorder must not receive a frame before it attaches"
+                );
+            }
+            publisher_tx
+                .send(late_pub)
+                .expect("test is waiting for the publisher");
+        }));
+        tracing::subscriber::with_default(subscriber, || {
+            run_bagd(recorder_mgr, cfg, recorder_shutdown)
+        })
+    });
 
-    // A producer that appears AFTER the recorder armed and streams BEFORE any
-    // discovery can find it, so its first recorded frame is nonzero. Published
-    // back-to-back deliberately: nothing is draining them yet, and the tighter
-    // this burst is, the smaller the window in which an enumeration could land
-    // between the publisher's creation and its frame 0 (~µs against the 250 ms
-    // enumeration cadence). Should one ever land there, the `first recorded sequence
-    // > 0` precondition below fails LOUDLY rather than inverting a verdict.
-    let mut late_pub = publisher_with_provisioning(&mgr, &late, 8, 16, 4096);
-    for i in 0..6u32 {
-        late_pub
-            .publish_raw(&oracle_frame("t", i))
-            .expect("publish");
+    let timeout = Duration::from_secs(10);
+    let mut publisher = publisher_rx.recv_timeout(timeout);
+    let deliveries = publisher.as_mut().ok().and_then(|late_pub| {
+        let connected = await_condition(timeout, || {
+            matches!(late_pub.connected_subscribers(), Ok(1))
+        });
+        connected.then(|| {
+            let declared = declared_pub.publish_raw(&oracle_frame("d", 0));
+            let suffix: Vec<_> = (6..12)
+                .map(|i| late_pub.publish_raw(&oracle_frame("t", i)))
+                .collect();
+            (declared, suffix)
+        })
+    });
+    shutdown.store(true, Ordering::Relaxed);
+    let summary = join_bagd(handle, &shutdown, "late discovery").expect("clean finalize");
+    publisher.expect("the recorder reached the ready event");
+    let (declared_delivery, suffix_deliveries) =
+        deliveries.expect("late publisher connected to the discovery tap");
+    assert_eq!(declared_delivery.expect("publish declared frame zero"), 1);
+    for delivery in suffix_deliveries {
+        assert_eq!(delivery.expect("publish late frame"), 1);
     }
-    // Now let the declared tap speak, so the bag can be created and finalized.
-    declared_pub
-        .publish_raw(&oracle_frame("d", 0))
-        .expect("publish");
-    std::thread::sleep(DISCOVERY_RESCAN_INTERVAL * 4);
-    for i in 6..12u32 {
-        late_pub
-            .publish_raw(&oracle_frame("t", i))
-            .expect("publish");
-        settle();
-    }
-    std::thread::sleep(Duration::from_millis(300));
-    let summary = finish(handle, &shutdown);
 
     let coverage = read_coverage(&out);
     let entry = coverage
         .tapped
         .get(&late)
         .expect("the discovered topic is in the manifest");
+    assert!(coverage.armed_before_producers);
     assert_eq!(entry.source, TapSource::Discovered);
     assert!(
         entry.attached_late,
         "precondition: this arm is only meaningful for a tap that attached mid-run"
     );
-    let frames = frames_for(&out, &late);
+    let bytes = std::fs::read(&out).expect("read finalized bag");
+    let mut late_frames = Vec::new();
+    let mut declared_frames = Vec::new();
+    for item in mcap::MessageStream::new(&bytes).expect("MCAP stream") {
+        let message = item.expect("MCAP message");
+        if message.channel.topic == late {
+            late_frames.push(message.data.into_owned());
+        } else if message.channel.topic == declared {
+            declared_frames.push(message.data.into_owned());
+        }
+    }
+    assert_eq!(frames_for(&out, &late), late_frames);
+    let first_sequence = late_frames.first().map(|frame| sequence_of(frame));
     assert!(
-        !frames.is_empty() && sequence_of(&frames[0]) > 0,
+        first_sequence.is_some_and(|seq| seq > 0),
         "precondition: the discovered topic's recording really does begin mid-stream \
-         (first recorded sequence {:?})",
-        frames.first().map(|f| sequence_of(f))
+         (first recorded sequence {first_sequence:?})"
     );
+    let expected_suffix: Vec<_> = (6..12).map(|i| oracle_frame("t", i)).collect();
+    assert_eq!(late_frames, expected_suffix);
+    assert_eq!(declared_frames, [oracle_frame("d", 0)]);
     assert_eq!(
         entry.prefix_lost, None,
         "a tap that attached after its producer registered proves NO loss — coverage \
@@ -468,9 +511,6 @@ fn a_producer_discovery_picked_up_makes_no_prefix_claim() {
         summary.record_coverage, coverage,
         "summary == bag attachment"
     );
-
-    cleanup(&out);
-    let _ = std::fs::remove_file(&ready);
 }
 
 /// CONTROL (b), the ANTI-TAUTOLOGY arm: a recording that began at its

@@ -55,6 +55,13 @@ const HASH: u64 = 0x0981_0981_0981_0981;
 /// reach the verdict does not spend the shipped five seconds.
 const TEST_GRACE: Duration = Duration::from_millis(1_500);
 
+/// The grace for an arm whose run must stay alive while the recorder watches
+/// it. A runner that stalls for a few seconds stops the run's republisher for
+/// as long, so the injected [`TEST_GRACE`] would call a healthy run vanished.
+/// The arms that use this never wait out the grace (they end on an
+/// announcement or a signal), so the long value costs nothing.
+const SURVIVE_GRACE: Duration = Duration::from_secs(30);
+
 /// A hand-built run record.
 fn run_record(run_id: u128, graph: &str) -> RunRecord {
     RunRecord {
@@ -91,6 +98,15 @@ fn bind(run_id: u128) -> RunBinding {
     RunBinding {
         run_id,
         vanish_grace: Some(TEST_GRACE),
+    }
+}
+
+/// A binding to a run that must NOT be called vanished while it is alive, however
+/// long a stalled runner delays its republish. See [`SURVIVE_GRACE`].
+fn bind_surviving(run_id: u128) -> RunBinding {
+    RunBinding {
+        run_id,
+        vanish_grace: Some(SURVIVE_GRACE),
     }
 }
 
@@ -391,7 +407,7 @@ fn a_recorder_bound_to_a_gracefully_ended_run_reports_graceful() {
         out.clone(),
         vec![TapSpec::attach(&topic)],
         ready.clone(),
-        Some(bind(run_id)),
+        Some(bind_surviving(run_id)),
     );
     let recorder = {
         let (mgr, shutdown) = (Arc::clone(&mgr), Arc::clone(&shutdown));
@@ -739,7 +755,7 @@ fn a_bound_recorder_signalled_before_its_run_claims_nothing_about_that_run() {
         out.clone(),
         vec![TapSpec::attach(&topic)],
         ready.clone(),
-        Some(bind(run_id)),
+        Some(bind_surviving(run_id)),
     );
     let recorder = {
         let (mgr, shutdown) = (Arc::clone(&mgr), Arc::clone(&shutdown));
@@ -1630,6 +1646,7 @@ fn a_stalled_capture_writer_cannot_hold_shutdown_open_when_the_run_vanishes() {
     ));
     // The capture writer will block before writing anything, and stay blocked.
     let gate = Arc::new(cerulion_bagd::WriterStallGate::default());
+    let _guard = StallAndShutdownGuard::new(Arc::clone(&gate), Arc::clone(&shutdown));
     gate.engaged.store(true, Ordering::Release);
     cfg.fault_inject_capture_stall_gate = Some(Arc::clone(&gate));
 
@@ -1761,6 +1778,7 @@ fn a_run_vanished_capture_accepted_after_the_loop_exits_is_written_not_merely_pr
         cerulion_core::flashback::switch::TriggerPosture::default(),
     ));
     let gate = Arc::new(cerulion_bagd::WriterStallGate::default());
+    let _guard = StallAndShutdownGuard::new(Arc::clone(&gate), Arc::clone(&shutdown));
     gate.engaged.store(true, Ordering::Release);
     cfg.fault_inject_capture_stall_gate = Some(Arc::clone(&gate));
 

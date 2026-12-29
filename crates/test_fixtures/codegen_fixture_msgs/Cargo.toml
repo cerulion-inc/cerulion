@@ -20,7 +20,7 @@ test-helpers = []
 cerulion_core = { path = "../../cerulion_core" }
 
 [build-dependencies]
-cerulion_core = { path = "../../cerulion_core" }
+cerulion_codegen = { path = "../../cerulion_codegen" }
 
 # The build-script-generated code in OUT_DIR, which `src/lib.rs` includes, names `::cerulion_core` paths; machete reads only the sources.
 [package.metadata.cargo-machete]

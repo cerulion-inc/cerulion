@@ -565,6 +565,12 @@ fn the_slot_protocol_keeps_identity_in_the_ownership_word_and_exchanges_on_it() 
          and orders nothing. (`finish_release` uses `.swap(..)` under the ownership \
          exchange, which is a write, not a read.)"
     );
+    let step_reads = src.matches(".anchor_step.load(").count();
+    assert_eq!(
+        step_reads, 1,
+        "expected EXACTLY 1 read of a slot's `anchor_step` (in `claim_view`, after the \
+         `owner` Acquire load) but found {step_reads}"
+    );
 
     // Every ordered read of the ownership word really is Acquire — a Relaxed one
     // re-opens the byte hazard rule 1b closes.
@@ -591,10 +597,12 @@ fn the_slot_protocol_keeps_identity_in_the_ownership_word_and_exchanges_on_it() 
     let bytes_at = view
         .find("s.reserved_bytes.load(")
         .expect("claim_view must read the reserved bytes");
+    let step_at = view
+        .find("s.anchor_step.load(")
+        .expect("claim_view must read the anchor step");
     assert!(
-        owner_at < bytes_at,
-        "the Acquire load of `owner` must come BEFORE the `reserved_bytes` read — it \
-         is what makes that read ordered at all"
+        owner_at < bytes_at && owner_at < step_at,
+        "the Acquire load of `owner` must come BEFORE `reserved_bytes` and `anchor_step` reads"
     );
 
     // RULE 2: one observation, and the exchange uses it.

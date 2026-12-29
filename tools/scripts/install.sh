@@ -164,13 +164,8 @@ stable_channel_cleanup() {
 }
 
 stable_channel_abort() {
-    if [ -n "${foreground_child_pid:-}" ]; then
-        terminate_process_tree "$foreground_child_pid"
-        wait "$foreground_child_pid" 2>/dev/null || :
-        foreground_child_pid=""
-    else
-        reap_foreground_children
-    fi
+    trap '' HUP INT TERM
+    cancel_foreground
     stable_channel_cleanup
     exit 1
 }
@@ -373,10 +368,12 @@ lock_claim_is_current() {
 }
 
 run_foreground() {
+    foreground_starting=1
     "$@" &
     run_foreground_pid=$!
     if [ "${CERULION_SELF_TEST_SKIP_CHILD_PID:-0}" -eq 0 ]; then
         foreground_child_pid=$run_foreground_pid
+        foreground_starting=0
     fi
     while kill -0 "$run_foreground_pid" 2>/dev/null; do
         sleep 0.1
@@ -387,20 +384,28 @@ run_foreground() {
         foreground_status=$?
     fi
     foreground_child_pid=""
+    foreground_starting=0
     return "$foreground_status"
 }
 
 terminate_process_tree() {
     process_tree_root=$1
-    process_tree_descendants=$(
+    process_tree_pids=$(
         # Every generation, captured before anything is signalled and listed
         # deepest first: the archive's Rust setup runs its own helpers, so the
         # tree under one foreground child is several levels deep, and killing a
         # parent first reparents its descendants where a later scan misses them.
-        ps -eo pid=,ppid= 2>/dev/null |
-            awk -v root="$process_tree_root" '
-                { parent[$1] = $2 }
+        # Separate -o options keep BusyBox ps from treating ",ppid=" as a header,
+        # and checking for numeric pid/ppid pairs preserves the recorded-pid
+        # fallback when ps is absent or omits parent pids.
+        ps -e -o pid= -o ppid= 2>/dev/null |
+            awk -v root="$process_tree_root" -v installer="$$" -v recorded="${2:-}" '
+                $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ {
+                    parent[$1] = $2
+                    valid++
+                }
                 END {
+                    if (parent[root] != installer && !(recorded && valid == 0)) exit
                     depth[root] = 0
                     found = 1
                     max_depth = 0
@@ -419,37 +424,41 @@ terminate_process_tree() {
                             if (depth[pid] == level) print pid
                         }
                     }
+                    print root
                 }
             '
     )
-    for process_tree_pid in $process_tree_descendants; do
+    for process_tree_pid in $process_tree_pids; do
         kill -TERM "$process_tree_pid" 2>/dev/null || :
     done
-    kill -TERM "$process_tree_root" 2>/dev/null || :
 }
 
 reap_foreground_children() {
-    reap_attempt=0
-    while [ "$reap_attempt" -lt 10 ]; do
-        reap_attempt=$((reap_attempt + 1))
-        reap_child_pids=$(
-            ps -eo pid=,ppid= 2>/dev/null |
-                awk -v parent="$$" '$2 == parent { print $1 }'
-        )
-        [ -n "$reap_child_pids" ] || return 0
-        for reap_child_pid in $reap_child_pids; do
-            terminate_process_tree "$reap_child_pid"
-            wait "$reap_child_pid" 2>/dev/null || :
-        done
-        sleep 0.1
+    reap_child_pids=$(
+        ps -e -o pid= -o ppid= 2>/dev/null |
+            awk -v parent="$$" '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $2 == parent { print $1 }'
+    )
+    for reap_child_pid in $reap_child_pids; do
+        terminate_process_tree "$reap_child_pid"
+        wait "$reap_child_pid" 2>/dev/null || :
     done
+}
+
+cancel_foreground() {
+    if [ -n "${foreground_child_pid:-}" ]; then
+        terminate_process_tree "$foreground_child_pid" recorded
+        wait "$foreground_child_pid" 2>/dev/null || :
+    elif [ "${foreground_starting:-0}" -eq 1 ]; then
+        # A signal can arrive after the fork but before the pid is saved.
+        reap_foreground_children
+    fi
 }
 
 has_descendant() {
     descendant_root=$1
-    ps -eo pid=,ppid=,stat= 2>/dev/null |
+    ps -e -o pid= -o ppid= -o stat= 2>/dev/null |
         awk -v root="$descendant_root" '
-            {
+            $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ {
                 if ($3 !~ /^Z/) {
                     parent[$1] = $2
                 }
@@ -679,9 +688,9 @@ setup_path_for_shells() {
 # The programs that get a link in a bin directory the shell already searches.
 # The libraries stay beside the real binaries, where the CLI looks for them.
 # A program missing from the install directory gets no link, and this
-# installer's own link to it is removed: archives from releases before
-# cerulion-remoted shipped carry the other three only.
-LINKED_PROGRAMS='cerulion cerulion-netd cerulion-connectd cerulion-remoted'
+# installer's own link to it is removed: archives from earlier releases
+# predate cerulion-remoted or cerulion-rcpd.
+LINKED_PROGRAMS='cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd'
 # The links link_programs removed, one per line; a rolled back install puts
 # each one back (cleanup_install).
 removed_own_links=
@@ -694,8 +703,9 @@ home_bin_dir() {
     printf '%s\n' "$HOME/.local/bin"
 }
 
-# /usr/local/bin is on every default PATH. It is used only when it is writable
-# without sudo, and the variable is a test seam: no self-test arm may link into
+# /usr/local/bin is on every default PATH. link_into_path_dirs decides when it
+# is used (on PATH, writable without sudo, reachable, unshadowed, and safe from
+# other accounts); the variable is a test seam so no self-test arm links into
 # the real directory.
 system_bin_dir() {
     printf '%s\n' "${CERULION_SYSTEM_BIN_DIR:-/usr/local/bin}"
@@ -716,6 +726,21 @@ link_is_ours() {
     [ "$(readlink "$1" 2>/dev/null || :)" = "$2" ] && return 0
     # shellcheck disable=SC3013  # -ef is in POSIX.1-2024 and in dash, bash, ash and ksh
     [ -e "$2" ] && [ "$1" -ef "$2" ]
+}
+
+# 0 when $1 is a symlink whose stored target text is $2 (no inode -ef check,
+# so an administrator-managed indirect selector link is never matched).
+link_target_is_ours() {
+    [ -L "$1" ] || return 1
+    [ "$(readlink "$1" 2>/dev/null || :)" = "$2" ]
+}
+
+# 0 when symlink $1's stored target names program $2 in install dir $3, its
+# absolute spelling $4, or its physical spelling $5.
+system_link_points_to_install() {
+    link_target_is_ours "$1" "$4/$2" ||
+        link_target_is_ours "$1" "$3/$2" ||
+        { [ -n "$5" ] && link_target_is_ours "$1" "$5/$2"; }
 }
 
 # Links each program into $1, pointing at the install directory $2. A name
@@ -770,17 +795,99 @@ link_programs() {
     return "$link_failed"
 }
 
+# Normalizes an absolute path by collapsing empty segments, `.`, and `..`
+# components in POSIX sh without requiring the path to exist.
+normalize_abs_path() {
+    norm_rest=${1#/}
+    norm_out=
+    while [ -n "$norm_rest" ]; do
+        case "$norm_rest" in
+            */*)
+                norm_part=${norm_rest%%/*}
+                norm_rest=${norm_rest#*/}
+                ;;
+            *)
+                norm_part=$norm_rest
+                norm_rest=
+                ;;
+        esac
+        case "$norm_part" in
+            '' | .) ;;
+            ..)
+                norm_out=${norm_out%/*}
+                ;;
+            *)
+                norm_out="$norm_out/$norm_part"
+                ;;
+        esac
+    done
+    printf '%s\n' "${norm_out:-/}"
+}
+
+# Prints the physical path of $1, even when $1 or a suffix of it no longer
+# exists (including when a symlink along the path is now dangling).
+resolve_physical_path() {
+    phys_cur=$1
+    [ -n "$phys_cur" ] || return 1
+    case "$phys_cur" in
+        /*) ;;
+        *) phys_cur="$(pwd)/$phys_cur" ;;
+    esac
+    while [ "$phys_cur" != / ] && [ "${phys_cur%/}" != "$phys_cur" ]; do
+        phys_cur=${phys_cur%/}
+    done
+    phys_suffix=
+    phys_hops=0
+    while :; do
+        if phys_resolved=$(CDPATH='' cd -P -- "$phys_cur" 2>/dev/null && pwd); then
+            if [ "$phys_resolved" = / ]; then
+                normalize_abs_path "${phys_suffix:-/}"
+            else
+                normalize_abs_path "$phys_resolved$phys_suffix"
+            fi
+            return 0
+        fi
+        if [ -L "$phys_cur" ]; then
+            phys_hops=$((phys_hops + 1))
+            [ "$phys_hops" -le 40 ] || return 1
+            phys_target=$(readlink "$phys_cur" 2>/dev/null) || return 1
+            case "$phys_target" in
+                /*) phys_cur=$phys_target ;;
+                *)
+                    phys_parent=${phys_cur%/*}
+                    [ -n "$phys_parent" ] || phys_parent=/
+                    if [ "$phys_parent" = / ]; then
+                        phys_cur="/$phys_target"
+                    else
+                        phys_cur="$phys_parent/$phys_target"
+                    fi
+                    ;;
+            esac
+            while [ "$phys_cur" != / ] && [ "${phys_cur%/}" != "$phys_cur" ]; do
+                phys_cur=${phys_cur%/}
+            done
+            continue
+        fi
+        [ "$phys_cur" != / ] || return 1
+        phys_base=${phys_cur##*/}
+        phys_suffix="/$phys_base$phys_suffix"
+        phys_cur=${phys_cur%/*}
+        [ -n "$phys_cur" ] || phys_cur=/
+    done
+}
+
 # 0 when every directory from $1 up to / lets other accounts through, so a
 # link in a shared bin directory resolves for them too. A root install under
 # /root (mode 0700) fails this.
 dir_reachable_by_all() {
     # The physical path, so a 0700 directory behind a symlink is checked too.
     reach_dir=$(CDPATH='' cd -P -- "$1" 2>/dev/null && pwd) || return 1
-    # The stop is a test seam: a self-test's scratch tree sits under a 0700
-    # temporary directory, so the arm checks from its own root down.
+    # The stop is a self-test seam set only by self_test (never from an
+    # inherited environment variable): a self-test's scratch tree sits under a
+    # 0700 temporary directory, so the arm checks from its own root down.
     reach_stop=/
-    if [ -n "${CERULION_SELF_TEST_REACH_ROOT:-}" ]; then
-        reach_stop=$(CDPATH='' cd -P -- "$CERULION_SELF_TEST_REACH_ROOT" 2>/dev/null && pwd) ||
+    if [ -n "${self_test_reach_root:-}" ]; then
+        reach_stop=$(CDPATH='' cd -P -- "$self_test_reach_root" 2>/dev/null && pwd) ||
             reach_stop=/
     fi
     while [ -n "$reach_dir" ] && [ "$reach_dir" != / ] && [ "$reach_dir" != "$reach_stop" ]; do
@@ -812,14 +919,14 @@ dir_safe_from_others() {
         *) safe_written="$(pwd)/$1" ;;
     esac
     safe_uid=$(id -u)
-    # The same test seam as dir_reachable_by_all: the walk ends below the
+    # The same self-test seam as dir_reachable_by_all: the walk ends below the
     # self-test's scratch root, whose parents are the machine's temporary
     # directories. Both spellings of the root end it.
     safe_stop_written=
     safe_stop_physical=
-    if [ -n "${CERULION_SELF_TEST_REACH_ROOT:-}" ]; then
-        safe_stop_written=${CERULION_SELF_TEST_REACH_ROOT%/}
-        safe_stop_physical=$(CDPATH='' cd -P -- "$CERULION_SELF_TEST_REACH_ROOT" 2>/dev/null && pwd) ||
+    if [ -n "${self_test_reach_root:-}" ]; then
+        safe_stop_written=${self_test_reach_root%/}
+        safe_stop_physical=$(CDPATH='' cd -P -- "$self_test_reach_root" 2>/dev/null && pwd) ||
             safe_stop_physical=
     fi
     for safe_dir in "$safe_written" "$safe_physical"; do
@@ -842,8 +949,9 @@ dir_safe_from_others() {
 # A sticky world-writable directory fails. On Linux a POSIX ACL entry that
 # grants write also sets the group write bit ls prints (the ACL mask). A macOS
 # ACL is separate from the mode, so the entries `ls -le` lists are read too,
-# and one that allows any kind of write fails; where ls has no ACL listing
-# (GNU, busybox) no entry line is printed and the mode decides.
+# and one that allows any kind of write fails; GNU ls rejects `-e` as an
+# invalid option and busybox ls takes it as full-date output, and either way
+# grep sees no entry line and the mode decides.
 path_safe_from_others() {
     unsafe_dir=$1
     # shellcheck disable=SC2012
@@ -862,6 +970,45 @@ path_safe_from_others() {
     return 0
 }
 
+# Removes existing links in shared bin directory $1 that directly point at this
+# install ($2 / $3 / $4), only when $1 itself passes dir_safe_from_others so we
+# never unlink through an attacker-controlled directory or symlink. Uses the
+# verified physical path of $1 for the removal.
+remove_stale_system_links() {
+    stale_system=$1
+    stale_source=$2
+    stale_abs=$3
+    stale_physical=$4
+    if ! dir_safe_from_others "$stale_system"; then
+        printf 'warning: leaving existing Cerulion links in %s alone because another account can change %s; remove them manually\n' \
+            "$stale_system" "$unsafe_dir" >&2
+        return 0
+    fi
+    stale_system_physical=$safe_physical
+    stale_removed=0
+    stale_remove_failed=0
+    for stale_program in $LINKED_PROGRAMS; do
+        stale_link="$stale_system_physical/$stale_program"
+        if system_link_points_to_install "$stale_link" "$stale_program" \
+            "$stale_source" "$stale_abs" "$stale_physical"; then
+            if rm -f "$stale_link" 2>/dev/null; then
+                stale_removed=1
+            else
+                printf 'warning: could not remove existing link %s\n' "$stale_link" >&2
+                stale_remove_failed=1
+            fi
+        fi
+    done
+    if [ "$stale_removed" -eq 1 ]; then
+        printf 'warning: removed existing Cerulion links in %s that pointed at this install\n' \
+            "$stale_system" >&2
+    fi
+    if [ "$stale_remove_failed" -eq 1 ]; then
+        printf 'warning: some existing Cerulion links in %s could not be removed; remove them manually\n' \
+            "$stale_system" >&2
+    fi
+}
+
 # A piped installer cannot change the PATH of the shell that ran it, so the
 # programs are linked into a directory that shell may already search: always
 # ~/.local/bin, and /usr/local/bin as well when ~/.local/bin is not on this
@@ -871,8 +1018,12 @@ path_safe_from_others() {
 # macOS home), when a different cerulion is already on this PATH, which a
 # link earlier on the PATH would hide, and with a warning when another
 # account could change the shared directory, the install directory or a
-# linked program (system_link_safe). The links are made only after every
-# binary is activated, and a failure is a warning.
+# linked program (system_link_safe). When existing links in the shared
+# directory directly belong to this install and are no longer safe (even if
+# creation guards such as ~/.local/bin on PATH skip creating new links), they
+# are removed provided the shared directory itself is safe to unlink in. The
+# links are made only after every binary is activated, and a failure is a
+# warning.
 link_into_path_dirs() {
     path_link_source=$1
     path_link_home=$(home_bin_dir)
@@ -881,30 +1032,67 @@ link_into_path_dirs() {
         link_programs "$path_link_home" "$path_link_source" || :
     fi
     path_link_system=$(system_bin_dir)
-    if [ "$path_link_system" != "$path_link_source" ] &&
-        ! dir_on_path "$path_link_home" &&
+    if [ "$path_link_system" = "$path_link_source" ] ||
+        [ ! -d "$path_link_system" ] || [ ! -w "$path_link_system" ]; then
+        return 0
+    fi
+    path_link_abs=$(CDPATH='' cd -- "$path_link_source" 2>/dev/null && pwd) ||
+        path_link_abs=$path_link_source
+    path_link_physical=$(resolve_physical_path "$path_link_source" 2>/dev/null) ||
+        path_link_physical=
+    has_existing_system_links=0
+    for existing_program in $LINKED_PROGRAMS; do
+        if system_link_points_to_install "$path_link_system/$existing_program" \
+            "$existing_program" "$path_link_source" "$path_link_abs" "$path_link_physical"; then
+            has_existing_system_links=1
+            break
+        fi
+    done
+    if ! dir_on_path "$path_link_home" &&
         dir_on_path "$path_link_system" &&
-        [ -d "$path_link_system" ] && [ -w "$path_link_system" ] &&
         dir_reachable_by_all "$path_link_source"; then
         # shellcheck disable=SC3013  # -ef is in POSIX.1-2024 and in dash, bash, ash and ksh
         if [ -n "$path_link_existing" ] &&
             ! [ "$path_link_existing" -ef "$path_link_source/cerulion" ]; then
-            :
+            if [ "$has_existing_system_links" -eq 1 ] &&
+                ! system_link_safe "$path_link_system" "$path_link_source"; then
+                printf 'warning: existing Cerulion links in %s are unsafe: another account can change %s\n' \
+                    "$path_link_system" "$unsafe_dir" >&2
+                remove_stale_system_links "$path_link_system" "$path_link_source" \
+                    "$path_link_abs" "$path_link_physical"
+            fi
         elif ! system_link_safe "$path_link_system" "$path_link_source"; then
             printf 'warning: not linking the Cerulion programs into %s: another account can change %s; add %s to PATH to run cerulion by name\n' \
                 "$path_link_system" "$unsafe_dir" "$path_link_home" >&2
+            if [ "$has_existing_system_links" -eq 1 ]; then
+                remove_stale_system_links "$path_link_system" "$path_link_source" \
+                    "$path_link_abs" "$path_link_physical"
+            fi
         else
             # The links name the physical install directory, so running one
             # follows no symlink outside the chain system_link_safe checked.
             link_programs "$path_link_system" "$system_safe_root" || :
+        fi
+    elif [ "$has_existing_system_links" -eq 1 ]; then
+        if ! dir_reachable_by_all "$path_link_source"; then
+            printf 'warning: existing Cerulion links in %s point at an install directory other accounts cannot reach\n' \
+                "$path_link_system" >&2
+            remove_stale_system_links "$path_link_system" "$path_link_source" \
+                "$path_link_abs" "$path_link_physical"
+        elif ! system_link_safe "$path_link_system" "$path_link_source"; then
+            printf 'warning: existing Cerulion links in %s are unsafe: another account can change %s\n' \
+                "$path_link_system" "$unsafe_dir" >&2
+            remove_stale_system_links "$path_link_system" "$path_link_source" \
+                "$path_link_abs" "$path_link_physical"
         fi
     fi
 }
 
 # 0 when a link in the shared directory $1 to the programs in $2 runs only
 # what root or this account put there: both directories pass
-# dir_safe_from_others and so does each linked program that exists. Sets
-# system_safe_root to the physical path of $2.
+# dir_safe_from_others, and so does each linked program that exists (including
+# the parent directories of every symlink hop when a program is itself a
+# symlink). Sets system_safe_root to the physical path of $2.
 system_link_safe() {
     dir_safe_from_others "$1" || return 1
     dir_safe_from_others "$2" || return 1
@@ -913,8 +1101,40 @@ system_link_safe() {
     system_safe_root=$safe_physical
     system_safe_uid=$(id -u)
     for system_safe_program in $LINKED_PROGRAMS; do
-        [ -e "$system_safe_root/$system_safe_program" ] || continue
-        path_safe_from_others "$system_safe_root/$system_safe_program" "$system_safe_uid" ||
+        system_safe_path="$system_safe_root/$system_safe_program"
+        [ -e "$system_safe_path" ] || continue
+        if [ -L "$system_safe_path" ]; then
+            safe_link_cur=$system_safe_path
+            safe_link_hops=0
+            while [ -L "$safe_link_cur" ]; do
+                safe_link_hops=$((safe_link_hops + 1))
+                if [ "$safe_link_hops" -gt 40 ]; then
+                    unsafe_dir=$system_safe_path
+                    return 1
+                fi
+                safe_link_target=$(readlink "$safe_link_cur" 2>/dev/null) || {
+                    unsafe_dir=$safe_link_cur
+                    return 1
+                }
+                case "$safe_link_target" in
+                    /*) safe_link_next=$safe_link_target ;;
+                    *) safe_link_next="${safe_link_cur%/*}/$safe_link_target" ;;
+                esac
+                case "$safe_link_next" in
+                    */*) safe_link_dir=${safe_link_next%/*} ;;
+                    *) safe_link_dir=. ;;
+                esac
+                [ -n "$safe_link_dir" ] || safe_link_dir=/
+                dir_safe_from_others "$safe_link_dir" || return 1
+                safe_link_base=${safe_link_next##*/}
+                if [ "$safe_physical" = / ]; then
+                    safe_link_cur="/$safe_link_base"
+                else
+                    safe_link_cur="$safe_physical/$safe_link_base"
+                fi
+            done
+        fi
+        path_safe_from_others "$system_safe_path" "$system_safe_uid" ||
             return 1
     done
     return 0
@@ -941,13 +1161,13 @@ print_next_step() {
         next_cargo_ready=0
     fi
     if [ "$next_ready" -eq 1 ] && [ "$next_cargo_ready" -eq 1 ]; then
-        printf '%s\n' 'cerulion is ready in this terminal; sign in once with cerulion login'
+        printf '%s\n' 'cerulion is ready in this terminal'
         return 0
     fi
     if [ -n "$next_found" ] && [ "$next_ready" -eq 0 ] && dir_on_path "$next_install"; then
         # Sourcing the env file changes nothing when the install directory is
         # already on the PATH, so it is not offered as the fix.
-        printf 'Another cerulion (%s) comes before %s on this PATH; remove it or move %s earlier, then sign in once with cerulion login\n' \
+        printf 'Another cerulion (%s) comes before %s on this PATH; remove it or move %s earlier\n' \
             "$next_found" "$next_install" "$next_install"
         return 0
     fi
@@ -959,13 +1179,13 @@ print_next_step() {
         *) next_command=". $(sh_quote "$next_env")" ;;
     esac
     if [ "$next_ready" -eq 1 ]; then
-        printf 'cerulion is ready in this terminal; run %s to put Cargo on its PATH too (new terminals have both), then sign in once with cerulion login\n' \
+        printf 'cerulion is ready in this terminal; run %s to put Cargo on its PATH too (new terminals have both)\n' \
             "$next_command"
     elif [ -n "$next_found" ]; then
-        printf 'Another cerulion (%s) comes first on this PATH; run %s to put this install first, then sign in once with cerulion login\n' \
+        printf 'Another cerulion (%s) comes first on this PATH; run %s to put this install first\n' \
             "$next_found" "$next_command"
     else
-        printf 'To use cerulion in this terminal, run %s (new terminals already have it), then sign in once with cerulion login\n' \
+        printf 'To use cerulion in this terminal, run %s (new terminals already have it)\n' \
             "$next_command"
     fi
     return 0
@@ -1042,8 +1262,9 @@ $(system_bin_dir)"
     else
         un_link_dirs=$(system_bin_dir)
     fi
-    # The system links name the physical install directory.
-    un_physical=$(CDPATH='' cd -P -- "$un_dir" 2>/dev/null && pwd) || un_physical=
+    # The system links name the physical install directory; recover it even
+    # when the resolved install directory itself was already removed.
+    un_physical=$(resolve_physical_path "$un_dir" 2>/dev/null) || un_physical=
     un_old_ifs=$IFS
     set -f
     IFS='
@@ -1083,7 +1304,7 @@ $(system_bin_dir)"
                 un_keep_marker=1
             }
         fi
-        for un_file in cerulion cerulion-netd cerulion-connectd cerulion-remoted \
+        for un_file in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd \
             librmw_cerulion.so libcerulion_heaphook.so .cerulion-provenance.json; do
             if [ "$un_file" = .cerulion-provenance.json ] && [ "$un_keep_marker" -eq 1 ]; then
                 continue
@@ -1348,8 +1569,9 @@ case "$*" in
                 exit 7
                 ;;
             blocked)
-                : > "${CERULION_SELF_TEST_CHANNEL_MARKER:?}"
+                # The marker comes last: it proves the pid file is on disk.
                 printf '%s\n' "$$" > "${CERULION_SELF_TEST_CHANNEL_PID:?}"
+                : > "${CERULION_SELF_TEST_CHANNEL_MARKER:?}"
                 while :; do
                     sleep 1
                 done
@@ -1466,12 +1688,37 @@ EOF
     run_blocked_channel_case() {
         blocked_channel_case=$1
         blocked_channel_skip_pid=$2
+        blocked_channel_ps_mode=${4:-}
         blocked_channel_dir="$channel_test_dir/$blocked_channel_case"
         blocked_channel_tmpdir="$blocked_channel_dir/tmp"
         blocked_channel_install_dir="$blocked_channel_dir/install"
         blocked_channel_marker="$blocked_channel_dir/started"
         blocked_channel_pid="$blocked_channel_dir/curl.pid"
         mkdir -p "$blocked_channel_tmpdir" "$blocked_channel_install_dir"
+        blocked_channel_path="$channel_test_bin:$channel_test_previous_path"
+        if [ -n "$blocked_channel_ps_mode" ]; then
+            blocked_channel_real_ps=$(PATH=$channel_test_previous_path command -v ps)
+            blocked_channel_ps_bin="$blocked_channel_dir/ps-bin"
+            mkdir -p "$blocked_channel_ps_bin"
+            cat >"$blocked_channel_ps_bin/ps" <<EOF
+#!/bin/sh
+if [ "$blocked_channel_ps_mode" = single-col ]; then
+    "$blocked_channel_real_ps" -e -o pid=
+    exit \$?
+fi
+for ps_arg in "\$@"; do
+    case "\$ps_arg" in
+        *,*)
+            "$blocked_channel_real_ps" -e -o pid=
+            exit \$?
+            ;;
+    esac
+done
+exec "$blocked_channel_real_ps" "\$@"
+EOF
+            chmod 0755 "$blocked_channel_ps_bin/ps"
+            blocked_channel_path="$blocked_channel_ps_bin:$blocked_channel_path"
+        fi
         blocked_channel_output="$blocked_channel_dir/output"
         blocked_channel_error="$blocked_channel_dir/error"
         TMPDIR="$blocked_channel_tmpdir" \
@@ -1480,7 +1727,7 @@ EOF
         CERULION_SELF_TEST_CHANNEL_MARKER="$blocked_channel_marker" \
         CERULION_SELF_TEST_CHANNEL_PID="$blocked_channel_pid" \
         CERULION_SELF_TEST_SKIP_CHILD_PID="$blocked_channel_skip_pid" \
-        PATH="$channel_test_bin:$channel_test_previous_path" \
+        PATH="$blocked_channel_path" \
             "$0" --dir "$blocked_channel_install_dir" \
             --base-url https://example.test/dist --no-modify-path \
             >"$blocked_channel_output" 2>"$blocked_channel_error" &
@@ -1504,6 +1751,8 @@ EOF
             -print -quit | grep -q .; then
             die "self-test: blocked release channel $blocked_channel_case left a temporary body"
         fi
+        [ -s "$blocked_channel_pid" ] ||
+            die "self-test: blocked release channel $blocked_channel_case recorded no curl pid"
         while IFS= read -r blocked_channel_curl_pid; do
             blocked_channel_attempt=0
             while kill -0 "$blocked_channel_curl_pid" 2>/dev/null; do
@@ -1524,6 +1773,9 @@ EOF
     run_blocked_channel_case blocked-skip-pid 1
     run_blocked_channel_case blocked-nested 0 blocked-nested
     run_blocked_channel_case blocked-nested-skip-pid 1 blocked-nested
+    run_blocked_channel_case blocked-busybox-ps 0 blocked busybox
+    run_blocked_channel_case blocked-busybox-ps-skip-pid 1 blocked-nested busybox
+    run_blocked_channel_case blocked-single-col-ps 0 blocked single-col
     PATH=$channel_test_previous_path
     export PATH
     rm -rf "$channel_test_dir"
@@ -1719,7 +1971,7 @@ EOF
     signal_archive_root="$signal_fixture_dir/$signal_archive_stem"
     signal_bin="$owner_test_dir/signal-bin"
     mkdir -p "$signal_source_dir" "$signal_archive_root" "$signal_bin"
-    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
         printf '%s\n' "new-$binary" > "$signal_archive_root/$binary"
     done
     printf '%s\n' 'license' > "$signal_archive_root/LICENSE"
@@ -1773,15 +2025,20 @@ EOF
     chmod +x "$signal_bin/mv"
     chmod +x "$signal_bin/launch"
     signal_previous_path=$PATH
-    for signal in HUP INT TERM; do
-        signal_dir="$owner_test_dir/signal-$signal"
+    # Send both signals with the child pid unrecorded to exercise cancellation
+    # in the launch window without relying on when the installer is scheduled.
+    for signal_case in HUP INT TERM HUP-TERM; do
+        signal=${signal_case%%-*}
+        signal_skip_pid=0
+        [ "$signal" = "$signal_case" ] || signal_skip_pid=1
+        signal_dir="$owner_test_dir/signal-$signal_case"
         signal_install_dir="$signal_dir/install"
         signal_ready="$signal_dir/ready"
         signal_release="$signal_dir/release"
         signal_child_pid="$signal_dir/child.pid"
         mkdir -p "$signal_dir" "$signal_install_dir"
         rm -f "$signal_child_pid"
-        for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+        for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
             printf '%s\n' "old-$binary" > "$signal_install_dir/$binary"
         done
         PATH="$signal_bin:$signal_previous_path"
@@ -1796,7 +2053,8 @@ EOF
                 "install.sh self-test: skipping INT signal arm because perl is unavailable to reset inherited signal dispositions" >&2
             continue
         fi
-        "$signal_bin/launch" "$0" --version v0.1.0 \
+        CERULION_SELF_TEST_SKIP_CHILD_PID="$signal_skip_pid" \
+            "$signal_bin/launch" "$0" --version v0.1.0 \
             --dir "$signal_install_dir" \
             --base-url "file://$signal_fixture_dir" \
             >"$signal_dir/output" 2>"$signal_dir/error" &
@@ -1815,7 +2073,7 @@ EOF
             sleep 1
         done
         [ "$signal_ready_seen" -eq 1 ] ||
-            die "self-test: $signal install did not reach its in-progress state"
+            die "self-test: $signal_case install did not reach its in-progress state"
         # The stub writes its own pid as the first line of the pid file before
         # it creates the ready file, so that line names the held child here.
         # It is read before the signal is sent: the install's rollback moves
@@ -1824,10 +2082,13 @@ EOF
         signal_held_pid=$(sed -n 1p "$signal_child_pid")
         case "$signal_held_pid" in
         '' | *[!0-9]*)
-            die "self-test: $signal install recorded no held child pid"
+            die "self-test: $signal_case install recorded no held child pid"
             ;;
         esac
         kill "-$signal" "$signal_pid"
+        if [ "$signal_case" = HUP-TERM ]; then
+            kill -TERM "$signal_pid" 2>/dev/null || :
+        fi
         # The install acts on the signal by terminating its foreground child,
         # the held stub. Wait for that child to end, up to the same ceiling as
         # the ready wait, instead of releasing the hold after a fixed delay.
@@ -1844,110 +2105,47 @@ EOF
         : > "$signal_release"
         if [ "$signal_acted" -eq 0 ]; then
             wait "$signal_pid" || :
-            printf '%s\n' "--- $signal install output" >&2
+            printf '%s\n' "--- $signal_case install output" >&2
             cat "$signal_dir/output" "$signal_dir/error" >&2 2>/dev/null || :
-            die "self-test: $signal install did not act on the signal within $signal_attempt s"
+            die "self-test: $signal_case install did not act on the signal within $signal_attempt s"
         fi
         if wait "$signal_pid"; then
-            printf '%s\n' "--- $signal install output" >&2
+            printf '%s\n' "--- $signal_case install output" >&2
             cat "$signal_dir/output" "$signal_dir/error" >&2 2>/dev/null || :
-            die "self-test: $signal install unexpectedly succeeded"
+            die "self-test: $signal_case install unexpectedly succeeded"
         else
             signal_status=$?
         fi
-        case "$signal" in
-        HUP) signal_expected_status=129 ;;
-        INT) signal_expected_status=130 ;;
-        TERM) signal_expected_status=143 ;;
+        case "$signal_case:$signal_status" in
+            HUP:129 | INT:130 | TERM:143 | HUP-TERM:129 | HUP-TERM:143) ;;
+            *)
+                printf '%s\n' "--- $signal_case install output" >&2
+                cat "$signal_dir/output" "$signal_dir/error" >&2 2>/dev/null || :
+                die "self-test: $signal_case install returned unexpected status $signal_status"
+                ;;
         esac
-        if [ "$signal_status" -ne "$signal_expected_status" ]; then
-            printf '%s\n' "--- $signal install output" >&2
-            cat "$signal_dir/output" "$signal_dir/error" >&2 2>/dev/null || :
-            die "self-test: $signal install returned status $signal_status, expected $signal_expected_status"
-        fi
         if has_descendant "$signal_pid"; then
-            die "self-test: $signal install left a descendant process running"
+            die "self-test: $signal_case install left a descendant process running"
         fi
         [ -s "$signal_child_pid" ] ||
-            die "self-test: $signal install did not record its foreground child"
+            die "self-test: $signal_case install did not record its foreground child"
         while IFS= read -r signal_child; do
             if is_running_pid "$signal_child"; then
-                die "self-test: $signal install left a descendant process running"
+                die "self-test: $signal_case install left a descendant process running"
             fi
         done < "$signal_child_pid"
         [ ! -e "$signal_install_dir/.cerulion-install.lock" ] ||
-            die "self-test: $signal install stranded its lock"
-        for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+            die "self-test: $signal_case install stranded its lock"
+        for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
             [ "$(cat "$signal_install_dir/$binary")" = "old-$binary" ] ||
-                die "self-test: $signal install did not restore old $binary bytes"
+                die "self-test: $signal_case install did not restore old $binary bytes"
         done
         for leftover_path in "$signal_install_dir"/.cerulion-install.* \
             "$signal_install_dir"/.cerulion-install-lock.*; do
             [ -e "$leftover_path" ] ||
                 continue
-            die "self-test: $signal install left temporary files"
+            die "self-test: $signal_case install left temporary files"
         done
-    done
-    signal_dir="$owner_test_dir/signal-double"
-    signal_install_dir="$signal_dir/install"
-    signal_ready="$signal_dir/ready"
-    signal_release="$signal_dir/release"
-    signal_child_pid="$signal_dir/child.pid"
-    mkdir -p "$signal_dir" "$signal_install_dir"
-    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
-        printf '%s\n' "old-$binary" > "$signal_install_dir/$binary"
-    done
-    PATH="$signal_bin:$signal_previous_path"
-    export PATH
-    export CERULION_SELF_TEST_SIGNAL_READY="$signal_ready"
-    export CERULION_SELF_TEST_SIGNAL_RELEASE="$signal_release"
-    export CERULION_SELF_TEST_SIGNAL_CHILD_PID="$signal_child_pid"
-    "$signal_bin/launch" "$0" --version v0.1.0 \
-        --dir "$signal_install_dir" \
-        --base-url "file://$signal_fixture_dir" \
-        >"$signal_dir/output" 2>"$signal_dir/error" &
-    signal_pid=$!
-    signal_ready_seen=0
-    signal_attempt=0
-    while [ "$signal_attempt" -lt 100 ]; do
-        if [ -e "$signal_ready" ]; then
-            signal_ready_seen=1
-            break
-        fi
-        if ! kill -0 "$signal_pid" 2>/dev/null; then
-            break
-        fi
-        signal_attempt=$((signal_attempt + 1))
-        sleep 1
-    done
-    [ "$signal_ready_seen" -eq 1 ] ||
-        die "self-test: double-signal install did not reach its in-progress state"
-    kill -HUP "$signal_pid"
-    kill -TERM "$signal_pid" 2>/dev/null || :
-    sleep 1
-    : > "$signal_release"
-    wait "$signal_pid" || :
-    if has_descendant "$signal_pid"; then
-        die "self-test: double-signal install left a descendant process running"
-    fi
-    [ -s "$signal_child_pid" ] ||
-        die "self-test: double-signal install did not record its foreground child"
-    while IFS= read -r signal_child; do
-        if is_running_pid "$signal_child"; then
-            die "self-test: double-signal install left a descendant process running"
-        fi
-    done < "$signal_child_pid"
-    [ ! -e "$signal_install_dir/.cerulion-install.lock" ] ||
-        die "self-test: double-signal install stranded its lock"
-    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
-        [ "$(cat "$signal_install_dir/$binary")" = "old-$binary" ] ||
-            die "self-test: double-signal install did not restore old $binary bytes"
-    done
-    for leftover_path in "$signal_install_dir"/.cerulion-install.* \
-        "$signal_install_dir"/.cerulion-install-lock.*; do
-        [ -e "$leftover_path" ] ||
-            continue
-        die "self-test: double-signal install left temporary files"
     done
     PATH=$signal_previous_path
     export PATH
@@ -1976,7 +2174,7 @@ EOF
         grep -F 'warning: WSL2 is unverified and unsupported; proceeding with the Linux artifact' \
             "$wsl_case_error" >/dev/null ||
             die "self-test: WSL $wsl_case warning was not emitted"
-        for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+        for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
             [ "$(cat "$wsl_case_install_dir/$binary")" = "new-$binary" ] ||
                 die "self-test: WSL $wsl_case warning arm did not install $binary"
         done
@@ -2016,7 +2214,7 @@ EOF
             cat "$toolchain_case_error" >&2
             die "self-test: C toolchain $toolchain_case arm failed to install"
         fi
-        for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+        for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
             [ "$(cat "$toolchain_case_install_dir/$binary")" = "new-$binary" ] ||
                 die "self-test: C toolchain $toolchain_case arm did not install $binary"
         done
@@ -2065,7 +2263,7 @@ EOF
     upgrade_output="$owner_test_dir/upgrade-output"
     upgrade_error="$owner_test_dir/upgrade-error"
     mkdir -p "$upgrade_install_dir"
-    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
         printf '%s\n' "old-$binary" > "$upgrade_install_dir/$binary"
     done
     if ! "$0" --version v0.1.0 \
@@ -2074,7 +2272,7 @@ EOF
         >"$upgrade_output" 2>"$upgrade_error"; then
         die "self-test: existing installation upgrade failed"
     fi
-    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
         [ "$(cat "$upgrade_install_dir/$binary")" = "new-$binary" ] ||
             die "self-test: upgrade did not install new $binary bytes"
     done
@@ -2188,7 +2386,7 @@ EOF
         marker_case_release="$marker_case_dir/release"
         marker_case_child_pid="$marker_case_dir/child.pid"
         mkdir -p "$marker_case_install" "$marker_case_home"
-        for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+        for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
             printf '%s\n' "old-$binary" > "$marker_case_install/$binary"
         done
         if [ -n "$marker_case_previous" ]; then
@@ -2256,7 +2454,7 @@ EOF
     }
     # Every binary carries its previous bytes again after a rolled back run.
     assert_marker_case_rolled_back() {
-        for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+        for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
             [ "$(cat "$marker_case_install/$binary")" = "old-$binary" ] ||
                 die "self-test: marker $marker_case install did not restore old $binary bytes"
         done
@@ -2397,7 +2595,7 @@ EOF
     rmw_output="$owner_test_dir/rmw-output"
     rmw_error="$owner_test_dir/rmw-error"
     mkdir -p "$rmw_source_dir" "$rmw_archive_root" "$rmw_install_dir"
-    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted \
+    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd \
         librmw_cerulion.so libcerulion_heaphook.so; do
         printf '%s\n' "new-$binary" > "$rmw_archive_root/$binary"
     done
@@ -2415,7 +2613,7 @@ EOF
         cat "$rmw_error" >&2
         die "self-test: install of an archive carrying the rmw library failed"
     fi
-    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted \
+    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd \
         librmw_cerulion.so libcerulion_heaphook.so; do
         [ "$(cat "$rmw_install_dir/$binary")" = "new-$binary" ] ||
             die "self-test: rmw archive install did not place new $binary bytes"
@@ -2448,7 +2646,7 @@ EOF
         harness_fixture="$harness_root/fixture-$1"
         harness_stage="$harness_fixture/$signal_archive_stem"
         mkdir -p "$harness_fixture/v0.1.0" "$harness_stage"
-        for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+        for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
             printf '%s\n' "$1-$binary" > "$harness_stage/$binary"
         done
         printf '%s\n' 'license' > "$harness_stage/LICENSE"
@@ -2529,7 +2727,7 @@ RUST_EOF
         if [ -e "$1/harness/harness" ]; then
             die "self-test: $3: the harness tree was moved inside another"
         fi
-        for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+        for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
             [ "$(cat "$1/$binary")" = "$2-$binary" ] ||
                 die "self-test: $3: $binary does not hold the $2 bytes"
         done
@@ -3070,7 +3268,7 @@ EOF
         die "self-test: directory lock claim did not exercise the race"
     [ -d "$directory_lock_install_dir/.cerulion-install.lock" ] ||
         die "self-test: directory lock race did not create its directory"
-    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
         [ ! -e "$directory_lock_install_dir/$binary" ] ||
             die "self-test: directory lock race installed $binary"
     done
@@ -3125,7 +3323,7 @@ EOF
         die "self-test: replaced lock claim did not exercise the race"
     [ "$(cat "$replacement_install_dir/.cerulion-install.lock")" = "replacement-owner" ] ||
         die "self-test: replaced lock claim was removed"
-    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
         [ ! -e "$replacement_install_dir/$binary" ] ||
             die "self-test: replaced lock claim installed $binary"
     done
@@ -3138,7 +3336,7 @@ EOF
     partial_output="$owner_test_dir/partial-upgrade-output"
     partial_error="$owner_test_dir/partial-upgrade-error"
     mkdir -p "$partial_install_dir" "$partial_bin"
-    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
         printf '%s\n' "old-$binary" > "$partial_install_dir/$binary"
     done
     partial_real_mv=$(command -v mv)
@@ -3169,7 +3367,7 @@ EOF
         >"$partial_output" 2>"$partial_error"; then
         die "self-test: partial activation failure unexpectedly succeeded"
     fi
-    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
         [ "$(cat "$partial_install_dir/$binary")" = "old-$binary" ] ||
             die "self-test: rollback did not restore old $binary bytes"
     done
@@ -3190,7 +3388,7 @@ EOF
         >"$partial_output.legacy" 2>"$partial_error.legacy"; then
         die "self-test: partial activation failure of the legacy archive unexpectedly succeeded"
     fi
-    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
         [ "$(cat "$partial_install_dir/$binary")" = "old-$binary" ] ||
             die "self-test: legacy rollback did not restore old $binary bytes"
     done
@@ -3206,7 +3404,7 @@ EOF
     directory_output="$owner_test_dir/activation-directory-output"
     directory_error="$owner_test_dir/activation-directory-error"
     mkdir -p "$directory_install_dir" "$directory_bin"
-    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
         printf '%s\n' "old-$binary" > "$directory_install_dir/$binary"
     done
     directory_real_mv=$(command -v mv)
@@ -3240,7 +3438,7 @@ EOF
     fi
     [ -e "$directory_marker" ] ||
         die "self-test: activation directory race did not exercise the race"
-    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
         [ "$(cat "$directory_install_dir/$binary")" = "old-$binary" ] ||
             die "self-test: activation directory race did not restore old $binary bytes"
         if [ -d "$directory_install_dir/$binary" ]; then
@@ -3264,7 +3462,7 @@ EOF
     checksum_output="$owner_test_dir/activation-checksum-output"
     checksum_error="$owner_test_dir/activation-checksum-error"
     mkdir -p "$checksum_install_dir" "$checksum_bin"
-    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
         printf '%s\n' "old-$binary" > "$checksum_install_dir/$binary"
     done
     checksum_real_mv=$(command -v mv)
@@ -3389,6 +3587,9 @@ EOF
         # env rather than a subshell assignment: the installer under test is a
         # separate process, and this keeps the harness from appearing to change
         # the variables the script itself reads.
+        if [ "$path_run_reach_root" != / ]; then
+            set -- --self-test-reach-root "$path_run_reach_root" "$@"
+        fi
         env -u CERULION_HOME -u CERULION_INSTALL_DIR -u CERULION_NO_MODIFY_PATH \
             HOME="$path_run_home" \
             ZDOTDIR="$path_run_home" \
@@ -3396,7 +3597,6 @@ EOF
             PATH="$path_run_path" \
             SHELL="$path_run_shell" \
             CERULION_SYSTEM_BIN_DIR="$path_run_system" \
-            CERULION_SELF_TEST_REACH_ROOT="$path_run_reach_root" \
             "$0" --version v0.1.0 \
             --dir "$path_run_install" \
             --base-url "$path_run_base_url" \
@@ -3450,7 +3650,7 @@ EOF
     grep -Fq "PATH line added to $first_home/.profile" "$first_output" ||
         die "self-test: PATH setup did not report the profile it edited"
     first_last=$(tail -n 1 "$first_output")
-    [ "$first_last" = "To use cerulion in this terminal, run . $(sh_quote "$first_env") (new terminals already have it), then sign in once with cerulion login" ] ||
+    [ "$first_last" = "To use cerulion in this terminal, run . $(sh_quote "$first_env") (new terminals already have it)" ] ||
         die "self-test: an install off this PATH ended with: $first_last"
     for path_program in $LINKED_PROGRAMS; do
         [ -L "$first_home/.local/bin/$path_program" ] ||
@@ -3534,34 +3734,40 @@ EOF
         [ "$(readlink "$legacy_home/.local/bin/$binary")" = "$legacy_install/$binary" ] ||
             die "self-test: the archive without cerulion-remoted did not link $binary"
     done
-    if [ -e "$legacy_install/cerulion-remoted" ] ||
-        [ -e "$legacy_home/.local/bin/cerulion-remoted" ] ||
-        [ -L "$legacy_home/.local/bin/cerulion-remoted" ]; then
-        die "self-test: an archive without cerulion-remoted produced a cerulion-remoted file or link"
-    fi
-    if grep -Fq 'cerulion-remoted' "$path_setup_root/legacy-error"; then
-        die "self-test: an archive without cerulion-remoted warned about it: $(cat "$path_setup_root/legacy-error")"
-    fi
+    for optional_binary in cerulion-remoted cerulion-rcpd; do
+        if [ -e "$legacy_install/$optional_binary" ] ||
+            [ -e "$legacy_home/.local/bin/$optional_binary" ] ||
+            [ -L "$legacy_home/.local/bin/$optional_binary" ]; then
+            die "self-test: an archive without $optional_binary produced a $optional_binary file or link"
+        fi
+        if grep -Fq "$optional_binary" "$path_setup_root/legacy-error"; then
+            die "self-test: an archive without $optional_binary warned about it: $(cat "$path_setup_root/legacy-error")"
+        fi
+    done
 
-    # Installing that archive over a release that carried cerulion-remoted
-    # removes the file and this installer's link to it.
+    # Installing that archive over a release that carried cerulion-remoted and
+    # cerulion-rcpd removes both files and this installer's links to them.
     downgrade_home="$path_setup_root/downgrade-home"
     downgrade_install="$path_setup_root/downgrade-install"
     mkdir -p "$downgrade_home" "$downgrade_install"
     run_path_setup_install "$downgrade_home" "$downgrade_install" \
         "$path_setup_root/downgrade-first-output" "$path_setup_root/downgrade-first-error" ||
         die "self-test: the install before the downgrade failed"
-    [ "$(readlink "$downgrade_home/.local/bin/cerulion-remoted")" = "$downgrade_install/cerulion-remoted" ] ||
-        die "self-test: the install before the downgrade did not link cerulion-remoted"
+    for optional_binary in cerulion-remoted cerulion-rcpd; do
+        [ "$(readlink "$downgrade_home/.local/bin/$optional_binary")" = "$downgrade_install/$optional_binary" ] ||
+            die "self-test: the install before the downgrade did not link $optional_binary"
+    done
     path_run_base_url="file://$legacy_fixture_dir"
     run_path_setup_install "$downgrade_home" "$downgrade_install" \
         "$path_setup_root/downgrade-output" "$path_setup_root/downgrade-error" ||
         die "self-test: the downgrade to an archive without cerulion-remoted failed: $(cat "$path_setup_root/downgrade-error")"
     path_run_base_url="file://$signal_fixture_dir"
-    if [ -e "$downgrade_install/cerulion-remoted" ] ||
-        [ -L "$downgrade_home/.local/bin/cerulion-remoted" ]; then
-        die "self-test: the downgrade left cerulion-remoted or its link in place"
-    fi
+    for optional_binary in cerulion-remoted cerulion-rcpd; do
+        if [ -e "$downgrade_install/$optional_binary" ] ||
+            [ -L "$downgrade_home/.local/bin/$optional_binary" ]; then
+            die "self-test: the downgrade left $optional_binary or its link in place"
+        fi
+    done
     for binary in cerulion cerulion-netd cerulion-connectd; do
         [ "$(readlink "$downgrade_home/.local/bin/$binary")" = "$downgrade_install/$binary" ] ||
             die "self-test: the downgrade changed the $binary link"
@@ -3601,10 +3807,12 @@ EOF
     path_run_base_url="file://$signal_fixture_dir"
     path_run_path=$downgrade_term_previous_path
     unset CERULION_SELF_TEST_REAL_RM CERULION_SELF_TEST_TERM_LINK
-    [ "$(cat "$downgrade_term_install/cerulion-remoted")" = "new-cerulion-remoted" ] ||
-        die "self-test: the interrupted downgrade did not restore cerulion-remoted"
-    [ "$(readlink "$downgrade_term_home/.local/bin/cerulion-remoted")" = "$downgrade_term_install/cerulion-remoted" ] ||
-        die "self-test: the interrupted downgrade did not restore the cerulion-remoted link"
+    for optional_binary in cerulion-remoted cerulion-rcpd; do
+        [ "$(cat "$downgrade_term_install/$optional_binary")" = "new-$optional_binary" ] ||
+            die "self-test: the interrupted downgrade did not restore $optional_binary"
+        [ "$(readlink "$downgrade_term_home/.local/bin/$optional_binary")" = "$downgrade_term_install/$optional_binary" ] ||
+            die "self-test: the interrupted downgrade did not restore the $optional_binary link"
+    done
 
     # A shell that already searches ~/.local/bin runs cerulion straight away,
     # and the installer says so in one line instead of naming the env file.
@@ -3615,7 +3823,7 @@ EOF
     run_path_setup_install "$onpath_home" "$onpath_install" \
         "$path_setup_root/onpath-output" "$path_setup_root/onpath-error" ||
         die "self-test: the install with ~/.local/bin on PATH failed"
-    [ "$(tail -n 1 "$path_setup_root/onpath-output")" = 'cerulion is ready in this terminal; sign in once with cerulion login' ] ||
+    [ "$(tail -n 1 "$path_setup_root/onpath-output")" = 'cerulion is ready in this terminal' ] ||
         die "self-test: an install already on PATH ended with: $(tail -n 1 "$path_setup_root/onpath-output")"
     [ "$(PATH="$path_run_path" command -v cerulion)" = "$onpath_home/.local/bin/cerulion" ] ||
         die "self-test: cerulion does not resolve through the ~/.local/bin link"
@@ -3644,7 +3852,7 @@ EOF
     grep -Fq "leaving $foreign_home/.local/bin/cerulion-netd alone: it links to" \
         "$path_setup_root/foreign-error" ||
         die "self-test: the foreign link was not reported"
-    [ "$(tail -n 1 "$path_setup_root/foreign-output")" = "Another cerulion ($foreign_home/.local/bin/cerulion) comes first on this PATH; run . $(sh_quote "$foreign_home/.cerulion/env") to put this install first, then sign in once with cerulion login" ] ||
+    [ "$(tail -n 1 "$path_setup_root/foreign-output")" = "Another cerulion ($foreign_home/.local/bin/cerulion) comes first on this PATH; run . $(sh_quote "$foreign_home/.cerulion/env") to put this install first" ] ||
         die "self-test: a shadowed install ended with: $(tail -n 1 "$path_setup_root/foreign-output")"
 
     # With ~/.local/bin off this PATH, a writable system bin directory that is
@@ -3743,9 +3951,9 @@ EOF
             chmod 0755 "$file_install/$path_program"
         done
         chmod 0775 "$file_install/cerulion-netd"
+        self_test_reach_root=$path_setup_root
         HOME=$file_home PATH="$unsafe_system:$path_clean" \
             CERULION_SYSTEM_BIN_DIR=$unsafe_system \
-            CERULION_SELF_TEST_REACH_ROOT=$path_setup_root \
             link_into_path_dirs "$file_install" \
             >"$path_setup_root/unsafe-group-file-output" 2>"$path_setup_root/unsafe-group-file-error"
         for path_program in $LINKED_PROGRAMS; do
@@ -3757,6 +3965,191 @@ EOF
             "$path_setup_root/unsafe-group-file-error" ||
             die "self-test: the group-writable program case did not warn: $(cat "$path_setup_root/unsafe-group-file-error")"
     ) || exit 1
+    # A linked program that is itself a symlink to a safe (0755) file inside a
+    # group-writable (0775) directory is refused, including across multiple
+    # symlink hops, and the warning names the unsafe target directory.
+    (
+        prog_link_home="$path_setup_root/unsafe-prog-link-home"
+        prog_link_install="$path_setup_root/unsafe-prog-link-install"
+        prog_link_target_dir="$path_setup_root/unsafe-prog-link-target"
+        prog_link_hop_dir="$path_setup_root/unsafe-prog-link-hop"
+        mkdir -p "$prog_link_home" "$prog_link_install" "$prog_link_target_dir" "$prog_link_hop_dir"
+        chmod 0755 "$prog_link_install" "$prog_link_hop_dir"
+        for path_program in $LINKED_PROGRAMS; do
+            printf '#!/bin/sh\n' > "$prog_link_install/$path_program"
+            chmod 0755 "$prog_link_install/$path_program"
+        done
+        printf '#!/bin/sh\n' > "$prog_link_target_dir/real-cerulion-netd"
+        chmod 0755 "$prog_link_target_dir/real-cerulion-netd"
+        chmod 0775 "$prog_link_target_dir"
+        rm -f "$prog_link_install/cerulion-netd"
+        ln -s "$prog_link_target_dir/real-cerulion-netd" "$prog_link_install/cerulion-netd"
+        self_test_reach_root=$path_setup_root
+        HOME=$prog_link_home PATH="$unsafe_system:$path_clean" \
+            CERULION_SYSTEM_BIN_DIR=$unsafe_system \
+            link_into_path_dirs "$prog_link_install" \
+            >"$path_setup_root/unsafe-prog-link-output" 2>"$path_setup_root/unsafe-prog-link-error"
+        for path_program in $LINKED_PROGRAMS; do
+            if [ -e "$unsafe_system/$path_program" ] || [ -L "$unsafe_system/$path_program" ]; then
+                die "self-test: a symlinked program in a group-writable directory let $path_program be linked"
+            fi
+        done
+        grep -Fq "another account can change $prog_link_target_dir" \
+            "$path_setup_root/unsafe-prog-link-error" ||
+            die "self-test: the symlinked program case did not name $prog_link_target_dir: $(cat "$path_setup_root/unsafe-prog-link-error")"
+        # Multi-hop relative symlink: install -> hop_dir/link -> ../target/real.
+        ln -s "../unsafe-prog-link-target/real-cerulion-netd" "$prog_link_hop_dir/netd-hop"
+        rm -f "$prog_link_install/cerulion-netd"
+        ln -s "$prog_link_hop_dir/netd-hop" "$prog_link_install/cerulion-netd"
+        if system_link_safe "$unsafe_system" "$prog_link_install"; then
+            die "self-test: a multi-hop symlinked program into a group-writable directory was reported safe"
+        fi
+        chmod 0755 "$prog_link_target_dir"
+    ) || exit 1
+    # Refusing system links on a reinstall removes existing links in the system
+    # bin directory that belong to this install and leaves unrelated files and
+    # links untouched.
+    refusal_home="$path_setup_root/refusal-home"
+    refusal_parent="$path_setup_root/refusal-parent"
+    refusal_install="$refusal_parent/install"
+    refusal_system="$path_setup_root/refusal-system-bin"
+    mkdir -p "$refusal_home" "$refusal_install" "$refusal_system"
+    chmod 0755 "$refusal_parent" "$refusal_install" "$refusal_system"
+    printf '#!/bin/sh\necho unrelated\n' > "$refusal_system/unrelated-tool"
+    chmod 0755 "$refusal_system/unrelated-tool"
+    ln -s "$path_setup_root/elsewhere/cerulion-netd" "$refusal_system/cerulion-netd"
+    path_run_system=$refusal_system
+    path_run_path="$refusal_system:$path_clean"
+    run_path_setup_install "$refusal_home" "$refusal_install" \
+        "$path_setup_root/refusal-first-output" "$path_setup_root/refusal-first-error" ||
+        die "self-test: the initial install before refusal cleanup failed"
+    for path_program in cerulion cerulion-connectd cerulion-remoted cerulion-rcpd; do
+        [ -L "$refusal_system/$path_program" ] ||
+            die "self-test: the initial install did not link $path_program into $refusal_system"
+    done
+    chmod 0775 "$refusal_parent"
+    run_path_setup_install "$refusal_home" "$refusal_install" \
+        "$path_setup_root/refusal-second-output" "$path_setup_root/refusal-second-error" ||
+        die "self-test: the reinstall on refusal cleanup failed"
+    for path_program in cerulion cerulion-connectd cerulion-remoted cerulion-rcpd; do
+        if [ -e "$refusal_system/$path_program" ] || [ -L "$refusal_system/$path_program" ]; then
+            die "self-test: refusal left existing system link $path_program in place"
+        fi
+        [ -L "$refusal_home/.local/bin/$path_program" ] ||
+            die "self-test: refusal did not keep ~/.local/bin/$path_program"
+    done
+    [ "$(cat "$refusal_system/unrelated-tool")" = "$(printf '#!/bin/sh\necho unrelated')" ] ||
+        die "self-test: refusal touched an unrelated file in the system bin directory"
+    [ "$(readlink "$refusal_system/cerulion-netd")" = "$path_setup_root/elsewhere/cerulion-netd" ] ||
+        die "self-test: refusal touched an unrelated symlink in the system bin directory"
+    grep -Fq "another account can change $refusal_parent" "$path_setup_root/refusal-second-error" ||
+        die "self-test: refusal did not warn about $refusal_parent: $(cat "$path_setup_root/refusal-second-error")"
+    grep -Fq "removed existing Cerulion links in $refusal_system that pointed at this install" \
+        "$path_setup_root/refusal-second-error" ||
+        die "self-test: refusal did not report removing existing links: $(cat "$path_setup_root/refusal-second-error")"
+    chmod 0755 "$refusal_parent"
+    # Even when ~/.local/bin IS on PATH (so creation guards skip creating new
+    # system links), stale unsafe system links belonging to this install are
+    # still detected and removed on reinstall.
+    run_path_setup_install "$refusal_home" "$refusal_install" \
+        "$path_setup_root/refusal-onpath-setup-output" "$path_setup_root/refusal-onpath-setup-error" ||
+        die "self-test: setup install before ~/.local/bin-on-PATH stale-link cleanup failed"
+    [ -L "$refusal_system/cerulion" ] ||
+        die "self-test: setup install did not create $refusal_system/cerulion"
+    chmod 0775 "$refusal_parent"
+    path_run_path="$refusal_home/.local/bin:$refusal_system:$path_clean"
+    run_path_setup_install "$refusal_home" "$refusal_install" \
+        "$path_setup_root/refusal-onpath-output" "$path_setup_root/refusal-onpath-error" ||
+        die "self-test: reinstall with ~/.local/bin on PATH failed"
+    for path_program in cerulion cerulion-connectd cerulion-remoted cerulion-rcpd; do
+        if [ -e "$refusal_system/$path_program" ] || [ -L "$refusal_system/$path_program" ]; then
+            die "self-test: reinstall with ~/.local/bin on PATH left stale unsafe system link $path_program"
+        fi
+    done
+    grep -Fq "existing Cerulion links in $refusal_system are unsafe: another account can change $refusal_parent" \
+        "$path_setup_root/refusal-onpath-error" ||
+        die "self-test: ~/.local/bin-on-PATH cleanup did not warn: $(cat "$path_setup_root/refusal-onpath-error")"
+    grep -Fq "removed existing Cerulion links in $refusal_system that pointed at this install" \
+        "$path_setup_root/refusal-onpath-error" ||
+        die "self-test: ~/.local/bin-on-PATH cleanup did not report removal: $(cat "$path_setup_root/refusal-onpath-error")"
+    chmod 0755 "$refusal_parent"
+    # When the shared system bin directory itself is unsafe (0775), refusal
+    # must NOT unlink through it; existing links stay in place with a warning.
+    path_run_path="$refusal_system:$path_clean"
+    run_path_setup_install "$refusal_home" "$refusal_install" \
+        "$path_setup_root/refusal-sysunsafe-setup-output" "$path_setup_root/refusal-sysunsafe-setup-error" ||
+        die "self-test: setup install before unsafe-system-dir arm failed"
+    [ -L "$refusal_system/cerulion" ] ||
+        die "self-test: setup install did not create $refusal_system/cerulion for unsafe-system-dir arm"
+    chmod 0775 "$refusal_system"
+    run_path_setup_install "$refusal_home" "$refusal_install" \
+        "$path_setup_root/refusal-sysunsafe-output" "$path_setup_root/refusal-sysunsafe-error" ||
+        die "self-test: reinstall with unsafe system bin dir failed"
+    [ -L "$refusal_system/cerulion" ] ||
+        die "self-test: refusal unlinked through an untrusted/group-writable system bin dir"
+    grep -Fq "leaving existing Cerulion links in $refusal_system alone because another account can change $refusal_system" \
+        "$path_setup_root/refusal-sysunsafe-error" ||
+        die "self-test: unsafe system bin dir arm did not warn about leaving links alone: $(cat "$path_setup_root/refusal-sysunsafe-error")"
+    chmod 0755 "$refusal_system"
+    # An administrator-managed indirect selector symlink (e.g. current/cerulion
+    # resolving to the same binary via inode -ef) is left untouched on refusal,
+    # while direct installer links are still removed.
+    ln -s "$refusal_install" "$refusal_parent/current"
+    rm -f "$refusal_system/cerulion"
+    ln -s "$refusal_parent/current/cerulion" "$refusal_system/cerulion"
+    chmod 0775 "$refusal_parent"
+    run_path_setup_install "$refusal_home" "$refusal_install" \
+        "$path_setup_root/refusal-selector-output" "$path_setup_root/refusal-selector-error" ||
+        die "self-test: reinstall with admin selector link failed"
+    [ "$(readlink "$refusal_system/cerulion")" = "$refusal_parent/current/cerulion" ] ||
+        die "self-test: refusal removed or changed an admin-managed indirect selector link"
+    if [ -e "$refusal_system/cerulion-connectd" ] || [ -L "$refusal_system/cerulion-connectd" ]; then
+        die "self-test: refusal did not remove direct installer link beside admin selector link"
+    fi
+    chmod 0755 "$refusal_parent"
+    rm -f "$refusal_parent/current" "$refusal_system/cerulion"
+    path_run_system=$unsafe_system
+    path_run_path="$unsafe_system:$path_clean"
+    # An inherited CERULION_SELF_TEST_REACH_ROOT (or self_test_reach_root) in a
+    # normal install run is ignored and cannot shorten the safety walk past a
+    # writable ancestor.
+    env_reach_home="$path_setup_root/env-reach-home"
+    env_reach_parent="$path_setup_root/env-reach-parent"
+    env_reach_install="$env_reach_parent/install"
+    env_reach_system="$env_reach_parent/sysbin"
+    mkdir -p "$env_reach_home" "$env_reach_install" "$env_reach_system"
+    chmod 0755 "$env_reach_install" "$env_reach_system"
+    chmod 0775 "$env_reach_parent"
+    env -u CERULION_HOME -u CERULION_INSTALL_DIR -u CERULION_NO_MODIFY_PATH \
+        HOME="$env_reach_home" \
+        ZDOTDIR="$env_reach_home" \
+        XDG_CONFIG_HOME="$env_reach_home/.config" \
+        PATH="$env_reach_system:$path_clean" \
+        SHELL=/bin/sh \
+        CERULION_SYSTEM_BIN_DIR="$env_reach_system" \
+        CERULION_SELF_TEST_REACH_ROOT="$env_reach_parent" \
+        self_test_reach_root="$env_reach_parent" \
+        "$0" --version v0.1.0 \
+        --dir "$env_reach_install" \
+        --base-url "$path_run_base_url" \
+        >"$path_setup_root/env-reach-output" 2>"$path_setup_root/env-reach-error" ||
+        die "self-test: the inherited reach-root install failed"
+    for path_program in $LINKED_PROGRAMS; do
+        if [ -e "$env_reach_system/$path_program" ] || [ -L "$env_reach_system/$path_program" ]; then
+            die "self-test: an inherited CERULION_SELF_TEST_REACH_ROOT let $path_program link through a writable ancestor"
+        fi
+    done
+    (
+        self_test_reach_root=
+        CERULION_SELF_TEST_REACH_ROOT=$env_reach_parent
+        export CERULION_SELF_TEST_REACH_ROOT
+        if dir_safe_from_others "$env_reach_install"; then
+            die "self-test: dir_safe_from_others honored CERULION_SELF_TEST_REACH_ROOT from env"
+        fi
+        [ "$unsafe_dir" = "$env_reach_parent" ] ||
+            die "self-test: dir_safe_from_others named $unsafe_dir instead of $env_reach_parent"
+    ) || exit 1
+    chmod 0755 "$env_reach_parent"
     # Ownership: a directory another non-root account owns is refused. Only
     # root can hand a directory to another account, so the arm runs as root.
     if [ "$(id -u)" -eq 0 ]; then
@@ -3783,7 +4176,7 @@ EOF
     dir_safe_from_others / ||
         die "self-test: / was reported writable by another account: $unsafe_dir"
     (
-        CERULION_SELF_TEST_REACH_ROOT=$path_setup_root
+        self_test_reach_root=$path_setup_root
         unit_dir="$path_setup_root/unit/a/b"
         mkdir -p "$unit_dir"
         chmod 0755 "$path_setup_root/unit" "$path_setup_root/unit/a" "$unit_dir"
@@ -3838,6 +4231,61 @@ EOF
             die "self-test: --uninstall through a symlink left the $path_program system link"
         fi
     done
+    # --uninstall through the symlink still removes the physical-target system
+    # links when the physical install directory itself has already been deleted,
+    # and even when the symlink's target parent is gone (dangling symlink).
+    run_path_setup_install "$unsafe_home" "$unsafe_parent/link/install" \
+        "$path_setup_root/safe-symlink-reinstall-output" "$path_setup_root/safe-symlink-reinstall-error" ||
+        die "self-test: the reinstall before deleted-target symlink uninstall failed"
+    rm -rf "$unsafe_real/install"
+    run_path_setup_install "$unsafe_home" "$unsafe_parent/link/install" \
+        "$path_setup_root/gone-symlink-uninstall-output" "$path_setup_root/gone-symlink-uninstall-error" --uninstall ||
+        die "self-test: --uninstall through a symlink with deleted install dir failed: $(cat "$path_setup_root/gone-symlink-uninstall-error")"
+    for path_program in $LINKED_PROGRAMS; do
+        if [ -e "$unsafe_system/$path_program" ] || [ -L "$unsafe_system/$path_program" ]; then
+            die "self-test: --uninstall through a symlink after deleting install dir left the $path_program system link"
+        fi
+    done
+    mkdir -p "$unsafe_real/install"
+    chmod 0755 "$unsafe_real/install"
+    run_path_setup_install "$unsafe_home" "$unsafe_parent/link/install" \
+        "$path_setup_root/dangling-symlink-reinstall-output" "$path_setup_root/dangling-symlink-reinstall-error" ||
+        die "self-test: the reinstall before dangling-symlink uninstall failed"
+    rm -rf "$unsafe_real"
+    run_path_setup_install "$unsafe_home" "$unsafe_parent/link/install" \
+        "$path_setup_root/dangling-symlink-uninstall-output" "$path_setup_root/dangling-symlink-uninstall-error" --uninstall ||
+        die "self-test: --uninstall through a dangling symlink failed: $(cat "$path_setup_root/dangling-symlink-uninstall-error")"
+    for path_program in $LINKED_PROGRAMS; do
+        if [ -e "$unsafe_system/$path_program" ] || [ -L "$unsafe_system/$path_program" ]; then
+            die "self-test: --uninstall through a dangling symlink left the $path_program system link"
+        fi
+    done
+    # --uninstall through a symlink whose target contains `..` (e.g.
+    # tree/spare/../bin) normalizes the recovered physical path even after the
+    # entire target tree has been deleted.
+    dotdot_home="$path_setup_root/dotdot-home"
+    dotdot_tree="$path_setup_root/dotdot-tree"
+    dotdot_alias="$path_setup_root/dotdot-alias"
+    mkdir -p "$dotdot_home" "$dotdot_tree/spare" "$dotdot_tree/bin"
+    chmod 0755 "$dotdot_tree" "$dotdot_tree/spare" "$dotdot_tree/bin"
+    ln -s "$dotdot_tree/spare/../bin" "$dotdot_alias"
+    run_path_setup_install "$dotdot_home" "$dotdot_alias" \
+        "$path_setup_root/dotdot-install-output" "$path_setup_root/dotdot-install-error" ||
+        die "self-test: install through a ..-containing symlink failed"
+    dotdot_physical=$(CDPATH='' cd -P -- "$dotdot_tree/bin" && pwd)
+    for path_program in $LINKED_PROGRAMS; do
+        [ "$(readlink "$unsafe_system/$path_program")" = "$dotdot_physical/$path_program" ] ||
+            die "self-test: ..-symlink install did not link $path_program to $dotdot_physical"
+    done
+    rm -rf "$dotdot_tree"
+    run_path_setup_install "$dotdot_home" "$dotdot_alias" \
+        "$path_setup_root/dotdot-uninstall-output" "$path_setup_root/dotdot-uninstall-error" --uninstall ||
+        die "self-test: --uninstall through a deleted ..-symlink failed: $(cat "$path_setup_root/dotdot-uninstall-error")"
+    for path_program in $LINKED_PROGRAMS; do
+        if [ -e "$unsafe_system/$path_program" ] || [ -L "$unsafe_system/$path_program" ]; then
+            die "self-test: --uninstall through a deleted ..-symlink left the $path_program system link"
+        fi
+    done
     # A macOS ACL entry that lets another account write is refused although
     # the mode bits pass; the stock home entry (everyone deny delete) is not.
     acl_dir="$path_setup_root/unit-acl"
@@ -3848,7 +4296,7 @@ EOF
         # stop the scratch tree's removal.
         acl_status=0
         (
-            CERULION_SELF_TEST_REACH_ROOT=$path_setup_root
+            self_test_reach_root=$path_setup_root
             dir_safe_from_others "$acl_dir" ||
                 die "self-test: a deny-only ACL was reported writable by another account"
             chmod +a "everyone allow add_file,delete_child" "$acl_dir" ||
@@ -3877,7 +4325,7 @@ EOF
         [ -L "$system_home/.local/bin/$path_program" ] ||
             die "self-test: the system bin links replaced the ~/.local/bin ones"
     done
-    [ "$(tail -n 1 "$path_setup_root/system-output")" = 'cerulion is ready in this terminal; sign in once with cerulion login' ] ||
+    [ "$(tail -n 1 "$path_setup_root/system-output")" = 'cerulion is ready in this terminal' ] ||
         die "self-test: an install linked into the system bin directory ended with: $(tail -n 1 "$path_setup_root/system-output")"
     fish_home="$path_setup_root/fish-home"
     fish_install="$path_setup_root/fish-install"
@@ -3891,7 +4339,7 @@ EOF
     if grep -Fq "$path_run_system" "$path_setup_root/fish-error"; then
         die "self-test: an install with the system bin directory off PATH tried to link there"
     fi
-    [ "$(tail -n 1 "$path_setup_root/fish-output")" = "To use cerulion in this terminal, run source $(fish_quote "$fish_home/.cerulion/env.fish") (new terminals already have it), then sign in once with cerulion login" ] ||
+    [ "$(tail -n 1 "$path_setup_root/fish-output")" = "To use cerulion in this terminal, run source $(fish_quote "$fish_home/.cerulion/env.fish") (new terminals already have it)" ] ||
         die "self-test: an install under fish ended with: $(tail -n 1 "$path_setup_root/fish-output")"
     path_run_shell=/bin/sh
     path_run_system="$path_setup_root/no-system-bin"
@@ -4008,8 +4456,9 @@ EOF
     fi
     grep -Fq 'Add tools to PATH' "$path_setup_root/nomod-output" ||
         die "self-test: --no-modify-path printed no PATH to set"
-    grep -Fq 'cerulion login' "$path_setup_root/nomod-output" ||
-        die "self-test: --no-modify-path did not name the sign-in command"
+    if grep -Fq 'cerulion login' "$path_setup_root/nomod-output"; then
+        die "self-test: --no-modify-path unexpectedly prompted for cerulion login"
+    fi
 
     envvar_home="$path_setup_root/envvar-home"
     envvar_install="$path_setup_root/envvar-install"
@@ -4160,6 +4609,7 @@ base_url=$DEFAULT_BASE_URL
 stable_base_url=$DEFAULT_STABLE_BASE_URL
 base_url_explicit=0
 self_test_requested=0
+self_test_reach_root=""
 uninstall_requested=0
 modify_path=1
 if [ -n "${CERULION_NO_MODIFY_PATH:-}" ]; then
@@ -4201,6 +4651,11 @@ while [ "$#" -gt 0 ]; do
             self_test_requested=1
             shift
             ;;
+        --self-test-reach-root)
+            [ "$#" -ge 2 ] || die "--self-test-reach-root requires a directory"
+            self_test_reach_root=$2
+            shift 2
+            ;;
         -h|--help)
             usage
             exit 0
@@ -4229,6 +4684,8 @@ command -v curl >/dev/null 2>&1 ||
 command -v tar >/dev/null 2>&1 ||
     die "tar is required to install Cerulion"
 
+foreground_child_pid=""
+foreground_starting=0
 if [ -z "$version" ]; then
     stable_channel_quiet=1
     resolve_stable_release "$stable_base_url" ||
@@ -4252,7 +4709,6 @@ archive_name="cerulion-${version#v}-${target}.tar.gz"
 archive_stem=${archive_name%.tar.gz}
 workdir=$(mktemp -d "${TMPDIR:-/tmp}/cerulion-install.XXXXXX") ||
     die "could not create a temporary directory"
-foreground_child_pid=""
 cleanup() {
     status=$?
     rm -rf "$workdir" || status=1
@@ -4262,11 +4718,7 @@ cleanup() {
 interrupt_install() {
     interrupt_status=$1
     trap '' HUP INT TERM
-    if [ -n "${foreground_child_pid:-}" ]; then
-        terminate_process_tree "$foreground_child_pid"
-        wait "$foreground_child_pid" 2>/dev/null || :
-        foreground_child_pid=""
-    fi
+    cancel_foreground
     exit "$interrupt_status"
 }
 trap cleanup EXIT
@@ -4286,12 +4738,15 @@ for binary in $archive_files; do
     [ -f "$archive_dir/$binary" ] ||
         die "archive is missing $binary"
 done
-# cerulion-remoted, the robot-side remote-access daemon, is installed beside
-# the other programs. It is taken when the archive carries it rather than
-# required, so releases that predate it still install.
-if [ -f "$archive_dir/cerulion-remoted" ]; then
-    archive_files="$archive_files cerulion-remoted"
-fi
+# cerulion-remoted (remote-access daemon) and cerulion-rcpd (Robot Context
+# Protocol daemon) are installed beside the other programs. Each is taken when
+# the archive carries it rather than required, so releases that predate it
+# still install.
+for optional_binary in cerulion-remoted cerulion-rcpd; do
+    if [ -f "$archive_dir/$optional_binary" ]; then
+        archive_files="$archive_files $optional_binary"
+    fi
+done
 # The ROS 2 Jazzy rmw and the heap hook ship in the Linux archives and are
 # installed beside the CLI, where `cerulion ros2 run` looks for both. Each is
 # taken when the archive carries it rather than required, so releases that
@@ -4723,25 +5178,27 @@ if [ "$archive_harness" -eq 1 ]; then
     chmod -R go-w "$transaction_dir/staged/harness" ||
         die "could not set the modes of the staged harness"
 fi
-# An archive without cerulion-remoted removes the one a later release left in
-# the install directory, so the directory holds the programs of one release.
-# The removal is backed up and recorded like an activation, so a failed
-# install puts the file back.
-case " $archive_files " in
-    *" cerulion-remoted "*) ;;
-    *)
-        if [ -L "$install_dir/cerulion-remoted" ] || [ -f "$install_dir/cerulion-remoted" ]; then
-            run_foreground cp -pP "$install_dir/cerulion-remoted" \
-                "$transaction_dir/backup/cerulion-remoted" ||
-                die "could not back up installation destination: $install_dir/cerulion-remoted"
-            replaced_binaries="$replaced_binaries cerulion-remoted"
-            lock_claim_is_current ||
-                die "could not remove cerulion-remoted: installer lock changed"
-            rm -f "$install_dir/cerulion-remoted" ||
-                die "could not remove $install_dir/cerulion-remoted, which this release does not carry"
-        fi
-        ;;
-esac
+# An archive without cerulion-remoted or cerulion-rcpd removes the one a later
+# release left in the install directory, so the directory holds the programs of
+# one release. The removal is backed up and recorded like an activation, so a
+# failed install puts the file back.
+for optional_binary in cerulion-remoted cerulion-rcpd; do
+    case " $archive_files " in
+        *" $optional_binary "*) ;;
+        *)
+            if [ -L "$install_dir/$optional_binary" ] || [ -f "$install_dir/$optional_binary" ]; then
+                run_foreground cp -pP "$install_dir/$optional_binary" \
+                    "$transaction_dir/backup/$optional_binary" ||
+                    die "could not back up installation destination: $install_dir/$optional_binary"
+                replaced_binaries="$replaced_binaries $optional_binary"
+                lock_claim_is_current ||
+                    die "could not remove $optional_binary: installer lock changed"
+                rm -f "$install_dir/$optional_binary" ||
+                    die "could not remove $install_dir/$optional_binary, which this release does not carry"
+            fi
+            ;;
+    esac
+done
 # Recorded BEFORE the move: a signal caught in the gap after a completed move
 # would otherwise leave that binary new and its siblings behind. Rolling back a
 # move that never happened is a no-op.
@@ -4880,5 +5337,4 @@ if ! print_next_step "$install_dir_absolute" "$cargo_bin_dir" "$path_setup_env";
     # Expand PATH in the user's shell, not while printing these instructions.
     # shellcheck disable=SC2016
     printf 'Add tools to PATH: export PATH=%s:"$PATH"\n' "'$quoted_path_prefix'"
-    printf '%s\n' 'Then sign in once with cerulion login'
 fi
