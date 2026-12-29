@@ -32,6 +32,8 @@ PROTOCOL_VERSION_HEADER = "MCP-Protocol-Version"
 LEASE_ID_HEADER = "x-cerulion-lease-id"
 FENCING_TOKEN_HEADER = "x-cerulion-fencing-token"
 
+_ESTOP_TOOL = "estop"
+
 _ESTOP_ERROR_CODES = frozenset(
     {
         "estopped",
@@ -112,6 +114,8 @@ class RcpEstopError(RcpRefusalError):
 
 class RcpTransportError(RcpError):
     """HTTP, socket, timeout, SSE framing, or JSON protocol error."""
+
+    _session_expired = False
 
 
 class _RcpNotificationRequired(TypedDict):
@@ -563,6 +567,9 @@ class RcpClient:
         """Perform MCP ``initialize`` and ``notifications/initialized`` handshake."""
         if self._connected and self._initialize_result is not None:
             return self._initialize_result
+        return self._handshake()
+
+    def _handshake(self, *, attach_lease: bool = True) -> dict[str, Any]:
         result = self._rpc_request(
             "initialize",
             {
@@ -571,13 +578,14 @@ class RcpClient:
                 "clientInfo": {"name": CLIENT_NAME, "version": CLIENT_VERSION},
             },
             capture_session=True,
+            attach_lease=attach_lease,
         )
         if not isinstance(result, dict):
             raise RcpTransportError("initialize returned a non-object result", payload=result)
         negotiated = result.get("protocolVersion")
         if isinstance(negotiated, str) and negotiated.strip():
             self._negotiated_protocol_version = negotiated
-        self._rpc_notify("notifications/initialized")
+        self._rpc_notify("notifications/initialized", attach_lease=attach_lease)
         self._initialize_result = result
         self._connected = True
         return result
@@ -840,16 +848,20 @@ class RcpClient:
         return stream()
 
     def call_tool(self, name: str, args: dict[str, Any] | None = None) -> Any:
-        """Invoke a tool by name and return its parsed result payload."""
+        """Invoke a tool by name and return its parsed result payload.
+
+        ``estop`` carries no lease headers and is resent once if the session expired.
+        """
         if not isinstance(name, str) or not name.strip():
             raise ValueError("tool name must be a non-empty string")
         if args is not None and not isinstance(args, dict):
             raise TypeError("args must be a dict or None")
-        self._ensure_connected()
-        result = self._rpc_request(
-            "tools/call",
-            {"name": name, "arguments": args if args is not None else {}},
-        )
+        params = {"name": name, "arguments": args if args is not None else {}}
+        if name == _ESTOP_TOOL:
+            result = self._request_estop(params)
+        else:
+            self._ensure_connected()
+            result = self._rpc_request("tools/call", params)
         if not isinstance(result, dict):
             raise RcpTransportError("tools/call returned a non-object result", payload=result)
         if result.get("isError"):
@@ -869,11 +881,29 @@ class RcpClient:
         if reason is not None and not isinstance(reason, str):
             raise TypeError("reason must be a string or None")
         args = {"reason": reason} if reason is not None else {}
-        return self.call_tool("estop", args)
+        return self.call_tool(_ESTOP_TOOL, args)
 
     def clear_estop(self, **kwargs: Any) -> Any:
         """Clear the robot e-stop latch via ``estop_clear``."""
         return self.call_tool("estop_clear", kwargs)
+
+    def _request_estop(self, params: dict[str, Any]) -> Any:
+        """Send estop, once more on a new session if the server lost the current one.
+
+        An expired-session 404 means the tool handler never saw the request. The
+        handshake omits the lease too, so a bad lease cannot block the stop.
+        """
+        try:
+            return self._request_estop_once(params)
+        except RcpTransportError as exc:
+            if not exc._session_expired:
+                raise
+        return self._request_estop_once(params)
+
+    def _request_estop_once(self, params: dict[str, Any]) -> Any:
+        if not self._connected:
+            self._handshake(attach_lease=False)
+        return self._rpc_request("tools/call", params, attach_lease=False)
 
     def _ensure_connected(self) -> None:
         if not self._connected:
@@ -893,7 +923,12 @@ class RcpClient:
             timeout=self._timeout,
         )
 
-    def _base_headers(self, *, session_id_override: str | None = None) -> dict[str, str]:
+    def _base_headers(
+        self,
+        *,
+        session_id_override: str | None = None,
+        attach_lease: bool = True,
+    ) -> dict[str, str]:
         headers = {
             "Accept": "application/json, text/event-stream",
             PROTOCOL_VERSION_HEADER: self._negotiated_protocol_version,
@@ -903,7 +938,7 @@ class RcpClient:
         sid = session_id_override if session_id_override is not None else self._session_id
         if sid is not None:
             headers[SESSION_ID_HEADER] = sid
-        if self._lease is not None:
+        if attach_lease and self._lease is not None:
             headers[LEASE_ID_HEADER] = self._lease.lease_id
             headers[FENCING_TOKEN_HEADER] = self._lease.fencing_token
         return headers
@@ -912,19 +947,30 @@ class RcpClient:
         self._next_id += 1
         return self._next_id
 
+    def _response_error(
+        self, resp: http.client.HTTPResponse, body: bytes, sent_session: bool
+    ) -> RcpError:
+        error = _http_error(resp.status, resp.reason, body)
+        if resp.status == 404 and sent_session:
+            self._reset_session()
+            if isinstance(error, RcpTransportError):
+                error._session_expired = True
+        return error
+
     def _rpc_request(
         self,
         method: str,
         params: dict[str, Any] | None = None,
         *,
         capture_session: bool = False,
+        attach_lease: bool = True,
     ) -> Any:
         req_id = self._next_request_id()
         payload: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
         if params is not None:
             payload["params"] = params
         encoded = json.dumps(payload).encode("utf-8")
-        headers = self._base_headers()
+        headers = self._base_headers(attach_lease=attach_lease)
         headers["Content-Type"] = "application/json"
 
         conn = self._open_connection()
@@ -938,9 +984,7 @@ class RcpClient:
                     self._session_id = sid
             if resp.status < 200 or resp.status >= 300:
                 body = resp.read()
-                if resp.status == 404 and sent_session:
-                    self._reset_session()
-                raise _http_error(resp.status, resp.reason, body)
+                raise self._response_error(resp, body, sent_session)
             media = _media_type(resp.getheader("Content-Type"))
             if media == "text/event-stream":
                 message = _read_sse_response(resp, req_id)
@@ -1024,12 +1068,18 @@ class RcpClient:
         finally:
             conn.close()
 
-    def _rpc_notify(self, method: str, params: dict[str, Any] | None = None) -> None:
+    def _rpc_notify(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        attach_lease: bool = True,
+    ) -> None:
         payload: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
         if params is not None:
             payload["params"] = params
         encoded = json.dumps(payload).encode("utf-8")
-        headers = self._base_headers()
+        headers = self._base_headers(attach_lease=attach_lease)
         headers["Content-Type"] = "application/json"
 
         conn = self._open_connection()
@@ -1039,9 +1089,7 @@ class RcpClient:
             resp = conn.getresponse()
             body = resp.read()
             if resp.status < 200 or resp.status >= 300:
-                if resp.status == 404 and sent_session:
-                    self._reset_session()
-                raise _http_error(resp.status, resp.reason, body)
+                raise self._response_error(resp, body, sent_session)
         except RcpError:
             raise
         except (OSError, http.client.HTTPException) as exc:

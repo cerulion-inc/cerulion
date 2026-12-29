@@ -867,10 +867,16 @@ with RcpClient(
   `Mcp-Session-Id` when returned by the server, and handles both
   `application/json` and `text/event-stream` SSE responses. If a request with a
   session id receives HTTP `404`, the client clears its session state before
-  raising `RcpTransportError` so the next call re-initializes cleanly. `close()`
+  raising `RcpTransportError` so the next call re-initializes cleanly. The
+  exception is `estop`: the client opens a new session and resends it once, and
+  an error from that second attempt is raised. No other call is resent, and
+  other `estop` failures (timeouts, connection errors, other HTTP statuses) are
+  raised without a resend. `close()`
   sends `HTTP DELETE` with `Mcp-Session-Id` to terminate the session.
 - `set_lease(lease_id, fencing_token)` and `clear_lease()` update or remove the
   `x-cerulion-lease-id` and `x-cerulion-fencing-token` request headers.
+  `estop`, and a session opened to send it, never carry these headers, so a
+  stale or invalid lease cannot block a stop.
 - `read_graph()` reads `robot://graph` as a JSON object, `read_state(name)`
   reads `robot://state/<name>` (parsing JSON when valid and returning the raw
   text string otherwise, such as plain-text `std_msgs/String` values),
