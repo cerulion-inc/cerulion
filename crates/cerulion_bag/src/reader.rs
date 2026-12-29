@@ -2886,7 +2886,9 @@ impl BagReader {
     /// `schema_hash` -> name bindings its recorder resolved, merged across
     /// every [`SCHEMA_DOCS_ATTACHMENT`](crate::SCHEMA_DOCS_ATTACHMENT)
     /// attachment copy in file order (later copies extend earlier ones and win
-    /// on key collision).
+    /// on key collision). Only an explicit withdrawal
+    /// ([`BagSchemaCatalog::withdrawn`](crate::BagSchemaCatalog::withdrawn))
+    /// takes a binding back.
     ///
     /// A recorder writes an initial catalog at bag creation for types already
     /// known then, and may append a fuller copy later if a quiet topic resolves

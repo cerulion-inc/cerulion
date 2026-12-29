@@ -65,6 +65,14 @@ pub const SCHEMA_DOCS_MEDIA_TYPE: &str = "application/json";
 /// The current [`BagSchemaCatalog::version`].
 pub const SCHEMA_CATALOG_VERSION: u32 = 1;
 
+/// The version of a copy that withdraws bindings
+/// ([`BagSchemaCatalog::withdrawn`]).
+///
+/// Copies of version 1 only add to the ones before them. A withdrawal rides its
+/// own copy, so a reader that knows only version 1 skips that copy alone and
+/// still reads every definition.
+pub const SCHEMA_CATALOG_WITHDRAWAL_VERSION: u32 = 2;
+
 /// The schema provenance a bag carries about ITSELF: the custom-type closure its
 /// frames need, plus the hash→name bindings the recorder resolved.
 ///
@@ -85,6 +93,11 @@ pub struct BagSchemaCatalog {
     /// `"unknown"` in the channel, because the wire carries no name).
     #[serde(default)]
     pub hashes: Vec<SchemaHashName>,
+    /// Bindings an earlier copy in the same file carried and this one takes
+    /// back, because the recorded definitions no longer reproduce that hash.
+    /// Read only from a copy of [`SCHEMA_CATALOG_WITHDRAWAL_VERSION`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub withdrawn: Vec<SchemaHashName>,
 }
 
 impl BagSchemaCatalog {
@@ -95,6 +108,7 @@ impl BagSchemaCatalog {
             version: SCHEMA_CATALOG_VERSION,
             docs,
             hashes,
+            withdrawn: Vec::new(),
         };
         c.normalize();
         c
@@ -107,14 +121,26 @@ impl BagSchemaCatalog {
             version: SCHEMA_CATALOG_VERSION,
             docs: Vec::new(),
             hashes: Vec::new(),
+            withdrawn: Vec::new(),
         }
+    }
+
+    /// A copy that only takes back `bindings` of the copies before it.
+    pub fn withdrawal(bindings: Vec<SchemaHashName>) -> Self {
+        let mut c = Self {
+            version: SCHEMA_CATALOG_WITHDRAWAL_VERSION,
+            withdrawn: bindings,
+            ..Self::empty()
+        };
+        c.normalize();
+        c
     }
 
     /// True when there is nothing to say. The writer skips the attachment
     /// entirely in that case, so an all-built-in bag stays byte-identical to a
     /// pre-attachment recording.
     pub fn is_empty(&self) -> bool {
-        self.docs.is_empty() && self.hashes.is_empty()
+        self.docs.is_empty() && self.hashes.is_empty() && self.withdrawn.is_empty()
     }
 
     /// Sort both lists and drop duplicates (last wins on a repeated key), so the
@@ -126,15 +152,16 @@ impl BagSchemaCatalog {
             docs.insert(d.qualified.clone(), d);
         }
         self.docs = docs.into_values().collect();
-        let mut hashes: BTreeMap<u64, SchemaHashName> = BTreeMap::new();
-        for h in self.hashes.drain(..) {
-            hashes.insert(h.schema_hash, h);
+        for bindings in [&mut self.hashes, &mut self.withdrawn] {
+            let by_hash: BTreeMap<u64, SchemaHashName> =
+                bindings.drain(..).map(|h| (h.schema_hash, h)).collect();
+            *bindings = by_hash.into_values().collect();
         }
-        self.hashes = hashes.into_values().collect();
     }
 
     /// Merge `other` into `self` (later entries in `other` win on key
-    /// collision) and re-normalize both lists. Returns `true` when `self`
+    /// collision) and re-normalize both lists. A binding `other` withdraws is
+    /// removed first, and only if it still names the same type. Returns `true` when `self`
     /// changed (at least one new or updated `SchemaDoc` or `SchemaHashName`).
     pub fn merge(&mut self, other: Self) -> bool {
         if other.is_empty() {
@@ -142,6 +169,7 @@ impl BagSchemaCatalog {
         }
         let prev_docs = self.docs.clone();
         let prev_hashes = self.hashes.clone();
+        self.hashes.retain(|h| !other.withdrawn.contains(h));
         self.docs.extend(other.docs);
         self.hashes.extend(other.hashes);
         self.normalize();
@@ -239,14 +267,17 @@ impl BagSchemaCatalog {
         let mut c: Self = serde_json::from_slice(bytes).map_err(|e| BagError::SchemaCatalog {
             reason: format!("could not decode it: {e}"),
         })?;
-        if c.version > SCHEMA_CATALOG_VERSION {
+        if c.version > SCHEMA_CATALOG_WITHDRAWAL_VERSION {
             return Err(BagError::SchemaCatalog {
                 reason: format!(
-                    "schema catalog version {} is newer than this build reads (v{SCHEMA_CATALOG_VERSION}) \
+                    "schema catalog version {} is newer than this build reads (v{SCHEMA_CATALOG_WITHDRAWAL_VERSION}) \
                      — upgrade cerulion to read this bag's schema provenance",
                     c.version
                 ),
             });
+        }
+        if c.version < SCHEMA_CATALOG_WITHDRAWAL_VERSION {
+            c.withdrawn.clear();
         }
         c.normalize();
         Ok(c)
@@ -397,7 +428,7 @@ mod tests {
     #[test]
     fn a_future_version_is_refused_rather_than_half_read() {
         let mut c = store();
-        c.version = SCHEMA_CATALOG_VERSION + 1;
+        c.version = SCHEMA_CATALOG_WITHDRAWAL_VERSION + 1;
         let bytes = serde_json::to_vec(&c).unwrap();
         let err = BagSchemaCatalog::decode(&bytes).unwrap_err();
         let msg = err.to_string();

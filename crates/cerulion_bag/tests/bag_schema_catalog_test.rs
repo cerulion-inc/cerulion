@@ -201,7 +201,7 @@ fn an_unreadable_catalog_payload_leaves_the_bag_playable_and_answers_none() {
             // A catalog from a FUTURE cerulion: valid JSON, version bumped.
             let mut v: serde_json::Value =
                 serde_json::from_slice(&oracle().encode().unwrap()).unwrap();
-            v["version"] = serde_json::json!(cerulion_bag::SCHEMA_CATALOG_VERSION + 1);
+            v["version"] = serde_json::json!(cerulion_bag::SCHEMA_CATALOG_WITHDRAWAL_VERSION + 1);
             serde_json::to_vec(&v).unwrap()
         }),
     ] {
@@ -352,6 +352,106 @@ fn schema_catalog_merges_multiple_copies_in_file_order_including_unfinalized() {
     assert_eq!(got, oracle());
 }
 
+fn plain_doc(name: &str) -> SchemaDoc {
+    SchemaDoc {
+        qualified: name.into(),
+        encoding: SchemaEncoding::Msg,
+        text: "uint32 a\n".into(),
+        deps: vec![],
+    }
+}
+
+fn plain_binding(name: &str, schema_hash: u64) -> SchemaHashName {
+    SchemaHashName {
+        qualified: name.into(),
+        schema_hash,
+    }
+}
+
+/// Version 1 copies only add. A later partial closure can carry a nested type's
+/// text without the binding an earlier copy gave it, and that binding stays.
+#[test]
+fn a_later_version_1_copy_never_removes_an_earlier_binding() {
+    let early = BagSchemaCatalog::new(
+        vec![plain_doc("acme/Leaf")],
+        vec![plain_binding("acme/Leaf", 1)],
+    );
+    let late = BagSchemaCatalog::new(
+        vec![plain_doc("acme/Leaf"), plain_doc("acme/Root")],
+        vec![plain_binding("acme/Root", 2)],
+    );
+    let path = tempdir().join("additive.mcap");
+    let mut w = BagWriter::create(&path, BagWriterConfig::default(), &topics()).unwrap();
+    w.write_schema_catalog(&early).unwrap();
+    w.write_schema_catalog(&late).unwrap();
+    w.finalize().unwrap();
+
+    let got = BagReader::open(&path).unwrap().schema_catalog().unwrap();
+    assert_eq!(got.name_for_hash(1), Some("acme/Leaf"));
+    assert_eq!(got.name_for_hash(2), Some("acme/Root"));
+}
+
+/// A withdrawal is a copy of its own at version 2. A reader that knows only
+/// version 1 refuses that copy alone and still reads every definition.
+#[test]
+fn an_explicit_withdrawal_removes_only_its_own_bindings_and_costs_older_readers_nothing() {
+    let early = BagSchemaCatalog::new(
+        vec![plain_doc("acme/Root"), plain_doc("acme/Other")],
+        vec![
+            plain_binding("acme/Root", 1),
+            plain_binding("acme/Other", 2),
+        ],
+    );
+    let late = BagSchemaCatalog::new(
+        vec![plain_doc("acme/Root"), plain_doc("acme/Leaf")],
+        vec![plain_binding("acme/Leaf", 3)],
+    );
+    let path = tempdir().join("withdrawn.mcap");
+    let mut w = BagWriter::create(&path, BagWriterConfig::default(), &topics()).unwrap();
+    w.write_schema_catalog(&early).unwrap();
+    w.write_schema_catalog(&late).unwrap();
+    w.write_schema_catalog(&BagSchemaCatalog::withdrawal(vec![
+        plain_binding("acme/Root", 1),
+        // Names another type than the file bound to this hash.
+        plain_binding("acme/Stale", 2),
+    ]))
+    .unwrap();
+    w.write_schema_catalog(&BagSchemaCatalog::withdrawal(vec![]))
+        .unwrap();
+    w.finalize().unwrap();
+
+    let reader = BagReader::open(&path).unwrap();
+    let got = reader.schema_catalog().unwrap();
+    assert_eq!(got.name_for_hash(1), None);
+    assert_eq!(got.name_for_hash(2), Some("acme/Other"));
+    assert_eq!(got.name_for_hash(3), Some("acme/Leaf"));
+    assert_eq!(got.docs.len(), 3);
+
+    let copies: Vec<serde_json::Value> = reader
+        .attachments()
+        .unwrap()
+        .iter()
+        .filter(|a| a.name == SCHEMA_DOCS_ATTACHMENT)
+        .map(|a| serde_json::from_slice(&a.data).unwrap())
+        .collect();
+    let versions: Vec<_> = copies.iter().map(|c| c["version"].as_u64()).collect();
+    assert_eq!(versions, [Some(1), Some(1), Some(2)]);
+    for v1 in &copies[..2] {
+        let mut keys: Vec<_> = v1.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["docs", "hashes", "version"]);
+    }
+    assert_eq!(copies[2]["docs"], serde_json::json!([]));
+}
+
+/// The field has a meaning only from version 2 on.
+#[test]
+fn a_version_1_copy_cannot_withdraw() {
+    let bytes = br#"{"version":1,"docs":[],"hashes":[],
+        "withdrawn":[{"schema_hash":1,"qualified":"acme/Root"}]}"#;
+    assert!(BagSchemaCatalog::decode(bytes).unwrap().is_empty());
+}
+
 #[test]
 fn schema_catalog_skips_corrupt_or_future_copies_without_losing_valid_ones() {
     let dir = tempdir();
@@ -359,7 +459,7 @@ fn schema_catalog_skips_corrupt_or_future_copies_without_losing_valid_ones() {
     let valid = oracle();
     let future_bytes = {
         let mut v: serde_json::Value = serde_json::from_slice(&valid.encode().unwrap()).unwrap();
-        v["version"] = serde_json::json!(cerulion_bag::SCHEMA_CATALOG_VERSION + 1);
+        v["version"] = serde_json::json!(cerulion_bag::SCHEMA_CATALOG_WITHDRAWAL_VERSION + 1);
         serde_json::to_vec(&v).unwrap()
     };
 

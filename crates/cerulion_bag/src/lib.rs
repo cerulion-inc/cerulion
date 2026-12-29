@@ -63,7 +63,8 @@ pub mod legacy_fixture;
 pub mod test_sink;
 
 pub use catalog::{
-    BagSchemaCatalog, SCHEMA_CATALOG_VERSION, SCHEMA_DOCS_ATTACHMENT, SCHEMA_DOCS_MEDIA_TYPE,
+    BagSchemaCatalog, SCHEMA_CATALOG_VERSION, SCHEMA_CATALOG_WITHDRAWAL_VERSION,
+    SCHEMA_DOCS_ATTACHMENT, SCHEMA_DOCS_MEDIA_TYPE,
 };
 pub use error::{BagError, BagResult, CompressionErrorKind};
 pub use hash_remap::{remap_frame_schema_hash, HashRemap, HashRemapMiss};

@@ -723,6 +723,31 @@ fn run_gateway_ingress_carries_mirror_origin_and_refuses_local_source_lease() {
         .expect("releasing the run-gateway bridge clears the mirror marker");
 }
 
+/// The role belongs to one publisher, so publishers that share a topic and its
+/// markers still tell themselves apart.
+#[test]
+fn every_publisher_of_a_shared_topic_states_its_own_role() {
+    use cerulion_core::transport::PublisherRole::{NetworkMirror, RunIngress, Unmarked};
+    let (transport, topic) = setup_with_network("roles");
+    let slice = MaxSliceLen::const_new(256);
+    let roles = || transport.topic_publisher_roles(&topic).unwrap();
+    assert_eq!(roles(), []);
+    let local = transport.create_publisher(&topic, slice, 0).unwrap();
+    transport
+        .register_run_ingress_topic(&topic, 1, slice)
+        .unwrap();
+    assert_eq!(roles(), [Unmarked, RunIngress]);
+    transport.unregister_ingress_topic(&topic).unwrap();
+    let mirror = transport
+        .create_remote_ingress_injector(&topic, 1, slice)
+        .unwrap();
+    assert_eq!(roles(), [Unmarked, NetworkMirror]);
+    drop(mirror);
+    transport.register_ingress_topic(&topic, 1, slice).unwrap();
+    assert_eq!(roles(), [Unmarked, NetworkMirror]);
+    drop(local);
+}
+
 /// Under the paired default (`LanAccess::Paired`), `register_run_ingress_topic`
 /// refuses unauthenticated LAN ingress (no frames cross into local SHM) while
 /// still retaining its native mirror-origin marker until teardown.

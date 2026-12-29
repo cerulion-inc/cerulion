@@ -414,6 +414,147 @@ fn recorded_frames_play_back_byte_identical() {
     );
 }
 
+/// `--all` asks for everything, so a topic whose publisher starts after the
+/// file opened joins the recording with its real type and plays back. A later
+/// topic matching `--exclude` stays out.
+#[test]
+fn all_records_a_topic_that_appears_after_recording_starts() {
+    use cerulion_bagd::UntappedReason;
+    use cerulion_core::message::ShmMessage;
+    use native_ros2_messages::std_msgs::UInt32;
+
+    const FRAMES: u32 = 10;
+    let id = unique();
+    let initial = format!("/playrt/initial/{id}");
+    let skipped = format!("/playrt/skipped/{id}");
+    let late = format!("/playrt/late/{id}");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out = dir.path().join("late.mcap");
+    let robot = manager("late", cerulion_core::testing::iceoryx_test_config());
+    let publisher = |topic: &str| {
+        robot
+            .create_publisher(topic, MaxSliceLen::const_new(4096), 0)
+            .expect("publisher")
+    };
+    let await_condition = |what: &str, mut done: Box<dyn FnMut() -> bool + '_>| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::yield_now();
+        }
+    };
+
+    let mut first = publisher(&initial);
+    let running = Arc::new(AtomicBool::new(true));
+    let recorder = {
+        let (robot, running, out) = (Arc::clone(&robot), Arc::clone(&running), out.clone());
+        std::thread::spawn(move || {
+            bag_cmd::bag_record_with_manager(
+                robot,
+                RecordOptions {
+                    all: true,
+                    exclude: vec!["/playrt/skipped/".into()],
+                    out,
+                    schema_wait: Duration::from_millis(200),
+                    ..Default::default()
+                },
+                running,
+                &mut Vec::new(),
+            )
+            .map_err(|e| e.to_string())
+        })
+    };
+    await_condition(
+        "the bag file",
+        Box::new(|| {
+            assert!(!recorder.is_finished(), "the recorder exited early");
+            first
+                .publish_raw(&oracle_frame(HASH_A, 0))
+                .expect("publish initial");
+            out.exists()
+        }),
+    );
+
+    let _skipped = publisher(&skipped);
+    let mut second = publisher(&late);
+    await_condition(
+        "the recorder to tap the late topic",
+        Box::new(|| robot.topic_subscriber_count(&late) == 1),
+    );
+    for seq in 0..FRAMES {
+        let delivered = second
+            .publish_raw(&oracle_frame(UInt32::SCHEMA_HASH, seq))
+            .expect("publish late");
+        assert_eq!(delivered, 1, "the recorder's tap receives frame {seq}");
+    }
+    assert_eq!(robot.topic_subscriber_count(&skipped), 0);
+    running.store(false, Ordering::Relaxed);
+    recorder.join().expect("recorder thread").expect("record");
+
+    let expected: Vec<Vec<u8>> = (0..FRAMES)
+        .map(|seq| oracle_frame(UInt32::SCHEMA_HASH, seq))
+        .collect();
+    let recorded: Vec<Vec<u8>> = read_bag(&out)
+        .into_iter()
+        .filter_map(|(topic, frame)| (topic == late).then_some(frame))
+        .collect();
+    assert_eq!(recorded, expected);
+    let channel = cerulion_bag::BagReader::open(&out)
+        .expect("open")
+        .channels()
+        .expect("channels")
+        .into_iter()
+        .find(|c| c.topic == late)
+        .expect("late channel");
+    assert_eq!(channel.schema_name, "std_msgs/UInt32");
+    assert_eq!(
+        channel.descriptor.expect("descriptor").schema_hash,
+        UInt32::SCHEMA_HASH
+    );
+    let coverage = read_coverage(&out);
+    assert!(coverage.tapped[&late].attached_late);
+    assert!(matches!(
+        coverage.untapped.get(&skipped),
+        Some(UntappedReason::ExcludedByRequest { .. })
+    ));
+
+    let desk = manager("late_desk", cerulion_core::testing::iceoryx_test_config());
+    let sub = desk.create_subscriber(&late).expect("subscriber");
+    let player = {
+        let (desk, bag, topic) = (Arc::clone(&desk), out.clone(), late.clone());
+        std::thread::spawn(move || {
+            bag_cmd::bag_play_with_manager(
+                &desk,
+                &bag,
+                PlayOptions {
+                    topics: vec![topic],
+                    ..Default::default()
+                },
+                Arc::new(AtomicBool::new(true)),
+                &mut Vec::new(),
+            )
+            .map_err(|e| e.to_string())
+        })
+    };
+    let mut played = Vec::new();
+    await_condition(
+        "playback of the late topic",
+        Box::new(|| {
+            let finished = player.is_finished();
+            let before = played.len();
+            let _ = sub.try_receive(|msg| {
+                let mut frame = vec![0u8; WireHeader::SIZE];
+                msg.header().write_to_buf(&mut frame);
+                frame.extend_from_slice(msg.payload());
+                played.push(frame);
+            });
+            finished && played.len() == before
+        }),
+    );
+    player.join().expect("player thread").expect("play");
+    assert_eq!(played, expected);
+}
+
 /// `--all` records every live local topic and skips Cerulion's own internal
 /// channels — the `ros2 bag record -a` behaviour, and the interim for a
 /// robot whose graph-declared topic list misses its dynamic routes.
@@ -765,7 +906,7 @@ fn read_coverage(out: &std::path::Path) -> cerulion_bagd::RecordCoverage {
 /// (`finalize` serialises that value into `RECORD_COVERAGE_ATTACHMENT`, guarded
 /// on a writer having been created), so a run that returned a summary and wrote
 /// no attachment would otherwise pass; its bagd sibling reads the file the
-/// same way. And it drives `--all`, not `--topic`, because the reason the
+/// same way. And it drives `--regex`, not `--topic`, because the reason the
 /// verdict matters is `--all`/`--regex`, whose topic SET is derived from the
 /// gather — which is also the path that actually consumes the snapshot.
 #[test]
@@ -792,13 +933,13 @@ fn bag_record_stamps_its_own_mirror_verdict_into_the_coverage_manifest() {
         }
     });
 
-    // `--all`: the selection this verdict is ABOUT — its topic set is derived
+    // `--regex`: a selection this verdict is ABOUT, since its topic set is derived
     // from the mirror snapshot, which is why a timed-out gather is dangerous
     // here and why the bag has to record what that gather settled.
     let summary = bag_cmd::bag_record_with_manager(
         Arc::clone(&robot),
         RecordOptions {
-            all: true,
+            regex: Some(format!("^{topic}$")),
             out: out.clone(),
             duration: Some(Duration::from_millis(600)),
             schema_wait: Duration::from_millis(200),
@@ -829,17 +970,17 @@ fn bag_record_stamps_its_own_mirror_verdict_into_the_coverage_manifest() {
          reached `BagdConfig::mirrors_established` and the manifest makes no claim about a \
          decision it did make"
     );
-    // The verb runs with discovery OFF, so this is NOT the recorder's own
+    // `--regex` runs with discovery OFF, so this is NOT the recorder's own
     // gather speaking — which is the whole reason the caller has to hand its
     // verdict down.
     assert!(
         !coverage.enumerated,
-        "precondition: `bag record` does not ask the recorder to enumerate, so the verdict above \
+        "precondition: `--regex` does not ask the recorder to enumerate, so the verdict above \
          can only have come from the VERB's gather"
     );
     assert!(
         coverage.tapped.contains_key(&topic),
-        "precondition: `--all` really selected the live topic, so the snapshot this verdict \
+        "precondition: `--regex` really selected the live topic, so the snapshot this verdict \
          describes was genuinely consulted"
     );
 

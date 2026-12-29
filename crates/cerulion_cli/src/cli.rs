@@ -2348,8 +2348,9 @@ pub enum BagAction {
         /// Topics to record. Omit when using --all or --regex.
         #[arg(value_name = "TOPIC", add = ArgValueCandidates::new(completion::topics))]
         topics: Vec<String>,
-        /// Record every live local topic (`ros2 bag record -a`). Cerulion's own
-        /// internal channels (`__cerulion/*`, `/bagd/*`) are never auto-selected.
+        /// Record every live local topic (`ros2 bag record -a`), including ones
+        /// that appear while recording. Cerulion's own internal channels
+        /// (`__cerulion/*`, `/bagd/*`) are never auto-selected.
         #[arg(short = 'a', long)]
         all: bool,
         /// Record live local topics matching this regex (`ros2 bag record -e`).
