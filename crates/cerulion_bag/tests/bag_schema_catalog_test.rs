@@ -201,7 +201,7 @@ fn an_unreadable_catalog_payload_leaves_the_bag_playable_and_answers_none() {
             // A catalog from a FUTURE cerulion: valid JSON, version bumped.
             let mut v: serde_json::Value =
                 serde_json::from_slice(&oracle().encode().unwrap()).unwrap();
-            v["version"] = serde_json::json!(cerulion_bag::SCHEMA_CATALOG_VERSION + 1);
+            v["version"] = serde_json::json!(cerulion_bag::SCHEMA_CATALOG_WITHDRAWAL_VERSION + 1);
             serde_json::to_vec(&v).unwrap()
         }),
     ] {
@@ -282,5 +282,350 @@ fn two_runs_carrying_the_same_catalog_are_byte_identical() {
         std::fs::read(&a).unwrap(),
         std::fs::read(&b).unwrap(),
         "the schema attachment must be byte-deterministic like the rest of the bag"
+    );
+}
+
+#[test]
+fn schema_catalog_merges_multiple_copies_in_file_order_including_unfinalized() {
+    let dir = tempdir();
+    let path = dir.join("multi.mcap");
+    let payload: Vec<u8> = vec![0x5Au8; 16];
+
+    let early = BagSchemaCatalog::new(
+        vec![SchemaDoc {
+            qualified: "go/Bms".into(),
+            encoding: SchemaEncoding::Msg,
+            text: BMS_TEXT.into(),
+            deps: vec![],
+        }],
+        vec![SchemaHashName {
+            schema_hash: BMS_HASH,
+            qualified: "go/Bms".into(),
+        }],
+    );
+    let late = BagSchemaCatalog::new(
+        vec![SchemaDoc {
+            qualified: "go/LowState".into(),
+            encoding: SchemaEncoding::Msg,
+            text: LOWSTATE_TEXT.into(),
+            deps: vec!["go/Bms".into()],
+        }],
+        vec![SchemaHashName {
+            schema_hash: LOWSTATE_HASH,
+            qualified: "go/LowState".into(),
+        }],
+    );
+
+    let mut w = BagWriter::create(&path, BagWriterConfig::default(), &topics()).unwrap();
+    w.write_schema_catalog(&early).unwrap();
+    w.write_chunk(|c| c.write_message("/lowstate", 0, 100, 100, &[&payload[..]]))
+        .unwrap();
+    w.write_schema_catalog(&late).unwrap();
+    w.write_chunk(|c| c.write_message("/lowstate", 1, 200, 200, &[&payload[..]]))
+        .unwrap();
+
+    // Snapshot BEFORE finalize (simulating SIGKILL / unfinalized file):
+    // BagReader::schema_catalog() must still merge both copies via the
+    // data-section scan fallback.
+    let unfinalized_path = dir.join("multi_unfinalized.mcap");
+    std::fs::copy(&path, &unfinalized_path).unwrap();
+    let unfinalized_reader = BagReader::open(&unfinalized_path).unwrap();
+    let got_unfinalized = unfinalized_reader
+        .schema_catalog()
+        .expect("unfinalized bag must merge both schema catalog copies");
+    assert_eq!(got_unfinalized, oracle());
+
+    // Finalized bag: BagReader::schema_catalog() merges every copy from the
+    // summary attachment index.
+    w.finalize().unwrap();
+    let reader = BagReader::open(&path).unwrap();
+    let copies: Vec<_> = reader
+        .attachments()
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.name == SCHEMA_DOCS_ATTACHMENT)
+        .collect();
+    assert_eq!(copies.len(), 2, "precondition: two catalog copies on disk");
+    let got = reader
+        .schema_catalog()
+        .expect("finalized bag must merge both schema catalog copies");
+    assert_eq!(got, oracle());
+}
+
+fn plain_doc(name: &str) -> SchemaDoc {
+    SchemaDoc {
+        qualified: name.into(),
+        encoding: SchemaEncoding::Msg,
+        text: "uint32 a\n".into(),
+        deps: vec![],
+    }
+}
+
+fn plain_binding(name: &str, schema_hash: u64) -> SchemaHashName {
+    SchemaHashName {
+        qualified: name.into(),
+        schema_hash,
+    }
+}
+
+/// Version 1 copies only add. A later partial closure can carry a nested type's
+/// text without the binding an earlier copy gave it, and that binding stays.
+#[test]
+fn a_later_version_1_copy_never_removes_an_earlier_binding() {
+    let early = BagSchemaCatalog::new(
+        vec![plain_doc("acme/Leaf")],
+        vec![plain_binding("acme/Leaf", 1)],
+    );
+    let late = BagSchemaCatalog::new(
+        vec![plain_doc("acme/Leaf"), plain_doc("acme/Root")],
+        vec![plain_binding("acme/Root", 2)],
+    );
+    let path = tempdir().join("additive.mcap");
+    let mut w = BagWriter::create(&path, BagWriterConfig::default(), &topics()).unwrap();
+    w.write_schema_catalog(&early).unwrap();
+    w.write_schema_catalog(&late).unwrap();
+    w.finalize().unwrap();
+
+    let got = BagReader::open(&path).unwrap().schema_catalog().unwrap();
+    assert_eq!(got.name_for_hash(1), Some("acme/Leaf"));
+    assert_eq!(got.name_for_hash(2), Some("acme/Root"));
+}
+
+/// A withdrawal is a copy of its own at version 2. A reader that knows only
+/// version 1 refuses that copy alone and still reads every definition.
+#[test]
+fn an_explicit_withdrawal_removes_only_its_own_bindings_and_costs_older_readers_nothing() {
+    let early = BagSchemaCatalog::new(
+        vec![plain_doc("acme/Root"), plain_doc("acme/Other")],
+        vec![
+            plain_binding("acme/Root", 1),
+            plain_binding("acme/Other", 2),
+        ],
+    );
+    let late = BagSchemaCatalog::new(
+        vec![plain_doc("acme/Root"), plain_doc("acme/Leaf")],
+        vec![plain_binding("acme/Leaf", 3)],
+    );
+    let path = tempdir().join("withdrawn.mcap");
+    let mut w = BagWriter::create(&path, BagWriterConfig::default(), &topics()).unwrap();
+    w.write_schema_catalog(&early).unwrap();
+    w.write_schema_catalog(&late).unwrap();
+    w.write_schema_catalog(&BagSchemaCatalog::withdrawal(vec![
+        plain_binding("acme/Root", 1),
+        // Names another type than the file bound to this hash.
+        plain_binding("acme/Stale", 2),
+    ]))
+    .unwrap();
+    w.write_schema_catalog(&BagSchemaCatalog::withdrawal(vec![]))
+        .unwrap();
+    w.finalize().unwrap();
+
+    let reader = BagReader::open(&path).unwrap();
+    let got = reader.schema_catalog().unwrap();
+    assert_eq!(got.name_for_hash(1), None);
+    assert_eq!(got.name_for_hash(2), Some("acme/Other"));
+    assert_eq!(got.name_for_hash(3), Some("acme/Leaf"));
+    assert_eq!(got.docs.len(), 3);
+
+    let copies: Vec<serde_json::Value> = reader
+        .attachments()
+        .unwrap()
+        .iter()
+        .filter(|a| a.name == SCHEMA_DOCS_ATTACHMENT)
+        .map(|a| serde_json::from_slice(&a.data).unwrap())
+        .collect();
+    let versions: Vec<_> = copies.iter().map(|c| c["version"].as_u64()).collect();
+    assert_eq!(versions, [Some(1), Some(1), Some(2)]);
+    for v1 in &copies[..2] {
+        let mut keys: Vec<_> = v1.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["docs", "hashes", "version"]);
+    }
+    assert_eq!(copies[2]["docs"], serde_json::json!([]));
+}
+
+/// The field has a meaning only from version 2 on.
+#[test]
+fn a_version_1_copy_cannot_withdraw() {
+    let bytes = br#"{"version":1,"docs":[],"hashes":[],
+        "withdrawn":[{"schema_hash":1,"qualified":"acme/Root"}]}"#;
+    assert!(BagSchemaCatalog::decode(bytes).unwrap().is_empty());
+}
+
+#[test]
+fn schema_catalog_skips_corrupt_or_future_copies_without_losing_valid_ones() {
+    let dir = tempdir();
+    let payload: Vec<u8> = vec![0x3Cu8; 16];
+    let valid = oracle();
+    let future_bytes = {
+        let mut v: serde_json::Value = serde_json::from_slice(&valid.encode().unwrap()).unwrap();
+        v["version"] = serde_json::json!(cerulion_bag::SCHEMA_CATALOG_WITHDRAWAL_VERSION + 1);
+        serde_json::to_vec(&v).unwrap()
+    };
+
+    // 1. Corrupt first + valid second -> preserves valid second.
+    let p1 = dir.join("corrupt_first.mcap");
+    let mut w1 = BagWriter::create(&p1, BagWriterConfig::default(), &topics()).unwrap();
+    w1.write_attachment(
+        SCHEMA_DOCS_ATTACHMENT,
+        "application/json",
+        0,
+        0,
+        b"not json",
+    )
+    .unwrap();
+    w1.write_schema_catalog(&valid).unwrap();
+    w1.write_chunk(|c| c.write_message("/lowstate", 0, 100, 100, &[&payload[..]]))
+        .unwrap();
+    w1.finalize().unwrap();
+    assert_eq!(
+        BagReader::open(&p1).unwrap().schema_catalog(),
+        Some(valid.clone()),
+        "a corrupt first copy must not shadow a valid second copy"
+    );
+
+    // 2. Valid first + future-version second -> preserves valid first.
+    let p2 = dir.join("corrupt_second.mcap");
+    let mut w2 = BagWriter::create(&p2, BagWriterConfig::default(), &topics()).unwrap();
+    w2.write_schema_catalog(&valid).unwrap();
+    w2.write_attachment(
+        SCHEMA_DOCS_ATTACHMENT,
+        "application/json",
+        0,
+        0,
+        &future_bytes,
+    )
+    .unwrap();
+    w2.write_chunk(|c| c.write_message("/lowstate", 0, 100, 100, &[&payload[..]]))
+        .unwrap();
+    w2.finalize().unwrap();
+    assert_eq!(
+        BagReader::open(&p2).unwrap().schema_catalog(),
+        Some(valid),
+        "a future-version second copy must not lose definitions from a valid first copy"
+    );
+
+    // 3. All copies corrupt/future -> None.
+    let p3 = dir.join("all_corrupt.mcap");
+    let mut w3 = BagWriter::create(&p3, BagWriterConfig::default(), &topics()).unwrap();
+    w3.write_attachment(SCHEMA_DOCS_ATTACHMENT, "application/json", 0, 0, b"bad")
+        .unwrap();
+    w3.write_attachment(
+        SCHEMA_DOCS_ATTACHMENT,
+        "application/json",
+        0,
+        0,
+        &future_bytes,
+    )
+    .unwrap();
+    w3.write_chunk(|c| c.write_message("/lowstate", 0, 100, 100, &[&payload[..]]))
+        .unwrap();
+    w3.finalize().unwrap();
+    assert!(
+        BagReader::open(&p3).unwrap().schema_catalog().is_none(),
+        "when every catalog copy is unreadable, schema_catalog() answers None"
+    );
+}
+
+#[test]
+fn schema_catalog_merges_reordered_attachment_indexes_in_offset_order() {
+    let dir = tempdir();
+    let path = dir.join("reordered_idx.mcap");
+    let payload: Vec<u8> = vec![0x5Au8; 16];
+    const COLLIDING_HASH: u64 = 0xCAFE_BABE_0000_1234;
+
+    let early = BagSchemaCatalog::new(
+        vec![SchemaDoc {
+            qualified: "acme/Old".into(),
+            encoding: SchemaEncoding::Msg,
+            text: "uint32 a\n".into(),
+            deps: vec![],
+        }],
+        vec![SchemaHashName {
+            schema_hash: COLLIDING_HASH,
+            qualified: "acme/Old".into(),
+        }],
+    );
+    let late = BagSchemaCatalog::new(
+        vec![SchemaDoc {
+            qualified: "acme/New".into(),
+            encoding: SchemaEncoding::Msg,
+            text: "uint32 a\n".into(),
+            deps: vec![],
+        }],
+        vec![SchemaHashName {
+            schema_hash: COLLIDING_HASH,
+            qualified: "acme/New".into(),
+        }],
+    );
+
+    let mut w = BagWriter::create(&path, BagWriterConfig::default(), &topics()).unwrap();
+    w.write_schema_catalog(&early).unwrap();
+    w.write_chunk(|c| c.write_message("/lowstate", 0, 100, 100, &[&payload[..]]))
+        .unwrap();
+    w.write_schema_catalog(&late).unwrap();
+    w.write_chunk(|c| c.write_message("/lowstate", 1, 200, 200, &[&payload[..]]))
+        .unwrap();
+    w.finalize().unwrap();
+
+    // Rewrite the summary section to swap the two AttachmentIndex records while
+    // keeping their data-section offsets intact, then recompute summary_crc.
+    let mut bytes = std::fs::read(&path).unwrap();
+    let tail_len = 9 + 20 + 8;
+    let footer_body = bytes.len() - tail_len + 9;
+    let summary_start =
+        u64::from_le_bytes(bytes[footer_body..footer_body + 8].try_into().unwrap()) as usize;
+    let summary_offset_start =
+        u64::from_le_bytes(bytes[footer_body + 8..footer_body + 16].try_into().unwrap()) as usize;
+
+    let mut pos = summary_start;
+    let mut att_spans: Vec<(usize, usize)> = Vec::new();
+    while pos < summary_offset_start {
+        let op = bytes[pos];
+        let len = u64::from_le_bytes(bytes[pos + 1..pos + 9].try_into().unwrap()) as usize;
+        let end = pos + 9 + len;
+        if op == 0x0A {
+            att_spans.push((pos, end));
+        }
+        pos = end;
+    }
+    assert_eq!(
+        att_spans.len(),
+        2,
+        "precondition: two AttachmentIndex records"
+    );
+    assert_eq!(
+        att_spans[0].1, att_spans[1].0,
+        "precondition: contiguous AttachmentIndex records"
+    );
+    let first = bytes[att_spans[0].0..att_spans[0].1].to_vec();
+    let second = bytes[att_spans[1].0..att_spans[1].1].to_vec();
+    let start = att_spans[0].0;
+    bytes[start..start + second.len()].copy_from_slice(&second);
+    bytes[start + second.len()..start + second.len() + first.len()].copy_from_slice(&first);
+
+    let crc_pos = footer_body + 16;
+    let new_crc = crc32fast::hash(&bytes[summary_start..crc_pos]);
+    bytes[crc_pos..crc_pos + 4].copy_from_slice(&new_crc.to_le_bytes());
+
+    let reordered_path = dir.join("reordered_idx_swapped.mcap");
+    std::fs::write(&reordered_path, &bytes).unwrap();
+
+    // Verify precondition: summary.attachment_indexes is now in reverse offset order.
+    let summary = mcap::Summary::read(&bytes).unwrap().unwrap();
+    assert_eq!(summary.attachment_indexes.len(), 2);
+    assert!(
+        summary.attachment_indexes[0].offset > summary.attachment_indexes[1].offset,
+        "precondition: later attachment index must appear first in summary"
+    );
+
+    let reader = BagReader::open(&reordered_path).unwrap();
+    let cat = reader
+        .schema_catalog()
+        .expect("reordered summary must still yield merged catalog");
+    assert_eq!(
+        cat.name_for_hash(COLLIDING_HASH),
+        Some("acme/New"),
+        "later data-section copy must win even when AttachmentIndex records are reversed"
     );
 }

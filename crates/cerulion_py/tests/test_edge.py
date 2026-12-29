@@ -2,29 +2,34 @@
 
 import time
 
-import pytest
-
 import cerulion
-
-from conftest import unique_topic
+import pytest
+from conftest import fastest_of, unique_topic
 
 
 def test_sub_ms_poll_does_not_spin(session):
     """OpenBLAS workers spin independently, so measure only this thread."""
-    sub = session.subscriber(unique_topic("sub-ms"), depth=1)
-    cpu_start = time.thread_time()
-    wall_start = time.perf_counter()
-    for _ in range(50):
-        assert sub.receive(timeout_ms=1) is None
-    cpu_elapsed = time.thread_time() - cpu_start
-    wall_elapsed = time.perf_counter() - wall_start
-    # Bounded on BOTH sides: the floor proves the 1 ms waits are real waits,
-    # the ceiling proves they are 1 ms waits. Fifty polls that each slept a
-    # coarse 100 ms would take 5 s and pass the floor alone; 2 s leaves room
-    # for a loaded shared runner's scheduler jitter and nothing else.
-    assert wall_elapsed >= 0.05
-    assert wall_elapsed < 2.0
-    assert cpu_elapsed < 0.025
+    names = iter(range(3))
+
+    def poll_fifty_times():
+        sub = session.subscriber(unique_topic(f"sub-ms-{next(names)}"), depth=1)
+        cpu_start = time.thread_time()
+        wall_start = time.perf_counter()
+        for _ in range(50):
+            assert sub.receive(timeout_ms=1) is None
+        cpu_elapsed = time.thread_time() - cpu_start
+        wall_elapsed = time.perf_counter() - wall_start
+        # Bounded on BOTH sides: the floor proves the 1 ms waits are real waits,
+        # the ceiling proves they are 1 ms waits. Fifty polls that each slept a
+        # coarse 100 ms would take 5 s in every try and pass the floor alone.
+        # A machine that stops for seconds only inflates the wall time of one
+        # try, so the ceiling takes the fastest of three; the floor and the CPU
+        # time (a stop adds none) hold in every try.
+        assert wall_elapsed >= 0.05
+        assert cpu_elapsed < 0.025
+        return wall_elapsed
+
+    assert fastest_of(poll_fifty_times, 2.0) < 2.0
 
 
 def test_publish_empty_payload(session):

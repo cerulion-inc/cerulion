@@ -7,8 +7,8 @@
 use super::cdr_codec::{CdrCodec, CdrEndianness};
 use super::frame_walker::{FrameValueKind, FrameWalker, WalkError};
 use super::layout::LayoutResolver;
-use super::schema::{FieldDef, FieldType, MessageSchema};
 use super::{parse_rosmsg, resolve_fixed_nested};
+use super::{FieldDef, FieldType, MessageSchema};
 use crate::shm_runtime::write_offset_entry;
 use crate::wire::WireHeader;
 

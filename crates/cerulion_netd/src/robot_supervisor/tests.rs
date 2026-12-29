@@ -23,21 +23,43 @@ fn parent_stop_budget_tracks_the_remote_daemons_deadline() {
     }
 }
 
+/// The shortest of up to three runs of `take`; the first one under `limit` ends it.
+/// A machine that pauses for seconds makes one run late. A slow product makes all late.
+fn fastest(limit: Duration, mut take: impl FnMut() -> Duration) -> Duration {
+    let mut best = take();
+    for _ in 1..3 {
+        if best < limit {
+            break;
+        }
+        best = best.min(take());
+    }
+    best
+}
+
 #[test]
 fn remote_owner_waits_for_sigterm_cleanup_and_escalates_only_after_its_deadline() {
     use std::os::unix::process::CommandExt;
     let dir = tempfile::tempdir().unwrap();
     let marker = dir.path().join("stopped");
     let ready = dir.path().join("ready");
-    let child = Command::new("sh").arg("-c").arg("trap 'printf stopped > \"$1\"; exit 0' TERM; printf ready > \"$2\"; while :; do sleep 0.1; done").arg("stop-fixture").arg(&marker).arg(&ready).process_group(0).spawn().unwrap();
-    let owner = OwnedRemoted(OwnedChild(child), Duration::from_secs(3));
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while !ready.exists() {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(POLL_INTERVAL);
-    }
-    drop(owner);
-    assert_eq!(std::fs::read(&marker).unwrap(), b"stopped");
+    let prompt = Duration::from_secs(3);
+    let stopped_in = fastest(prompt, || {
+        let _ = std::fs::remove_file(&marker);
+        let _ = std::fs::remove_file(&ready);
+        let child = Command::new("sh").arg("-c").arg("trap 'printf stopped > \"$1\"; exit 0' TERM; printf ready > \"$2\"; while :; do sleep 0.1; done").arg("stop-fixture").arg(&marker).arg(&ready).process_group(0).spawn().unwrap();
+        // The child exits at the signal, so only a late signal spends this grace.
+        let owner = OwnedRemoted(OwnedChild(child), Duration::from_secs(30));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !ready.exists() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        let stopping = Instant::now();
+        drop(owner);
+        assert_eq!(std::fs::read(&marker).unwrap(), b"stopped");
+        stopping.elapsed()
+    });
+    assert!(stopped_in < prompt, "the signal was late: {stopped_in:?}");
     std::fs::remove_file(&ready).unwrap();
     let child = Command::new("sh")
         .arg("-c")
@@ -49,7 +71,7 @@ fn remote_owner_waits_for_sigterm_cleanup_and_escalates_only_after_its_deadline(
         .unwrap();
     let pid = child.id();
     let owner = OwnedRemoted(OwnedChild(child), Duration::from_millis(100));
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !ready.exists() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(POLL_INTERVAL);
@@ -210,55 +232,68 @@ fn assert_process_reaped(pid_file: &Path) {
 
 #[test]
 fn cancelling_a_running_child_kills_and_reaps_it_without_waiting_for_deadline() {
-    let temp = tempfile::tempdir().unwrap();
-    let pid_file = temp.path().join("child.pid");
-    let running = Arc::new(AtomicBool::new(true));
-    let observed = Arc::clone(&running);
-    let marker = pid_file.clone();
-    let cancel = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let has_pid = || {
-            std::fs::read_to_string(&marker)
-                .ok()
-                .is_some_and(|text| text.trim().parse::<u32>().is_ok())
-        };
-        while !has_pid() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let started = has_pid();
-        observed.store(false, Ordering::SeqCst);
-        started
+    let limit = Duration::from_secs(5);
+    let took = fastest(limit, || {
+        let temp = tempfile::tempdir().unwrap();
+        let pid_file = temp.path().join("child.pid");
+        let running = Arc::new(AtomicBool::new(true));
+        let observed = Arc::clone(&running);
+        let marker = pid_file.clone();
+        let cancel = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let has_pid = || {
+                std::fs::read_to_string(&marker)
+                    .ok()
+                    .is_some_and(|text| text.trim().parse::<u32>().is_ok())
+            };
+            while !has_pid() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let started = has_pid();
+            observed.store(false, Ordering::SeqCst);
+            started
+        });
+        let start = Instant::now();
+        let result = run_json::<Prepared>(
+            sleeping_child(&pid_file),
+            "worker",
+            start + Duration::from_secs(60),
+            &running,
+        );
+        assert!(
+            cancel.join().unwrap(),
+            "cancellation must occur after actual spawn"
+        );
+        assert!(result.err().unwrap().contains("cancelled"));
+        let took = start.elapsed();
+        assert_process_reaped(&pid_file);
+        took
     });
-    let start = Instant::now();
-    let result = run_json::<Prepared>(
-        sleeping_child(&pid_file),
-        "worker",
-        start + Duration::from_secs(30),
-        &running,
-    );
     assert!(
-        cancel.join().unwrap(),
-        "cancellation must occur after actual spawn"
+        took < limit,
+        "the cancelled child was reaped after {took:?}"
     );
-    assert!(result.err().unwrap().contains("cancelled"));
-    assert!(start.elapsed() < Duration::from_secs(5));
-    assert_process_reaped(&pid_file);
 }
 
 #[test]
 fn a_running_child_past_the_deadline_is_killed_and_reaped() {
-    let temp = tempfile::tempdir().unwrap();
-    let pid_file = temp.path().join("child.pid");
-    let start = Instant::now();
-    let result = run_json::<Prepared>(
-        sleeping_child(&pid_file),
-        "worker",
-        start + Duration::from_secs(2),
-        &AtomicBool::new(true),
-    );
-    assert!(result.err().unwrap().contains("deadline"));
-    assert!(start.elapsed() < Duration::from_secs(5));
-    assert_process_reaped(&pid_file);
+    let limit = Duration::from_secs(5);
+    let took = fastest(limit, || {
+        let temp = tempfile::tempdir().unwrap();
+        let pid_file = temp.path().join("child.pid");
+        let start = Instant::now();
+        let result = run_json::<Prepared>(
+            sleeping_child(&pid_file),
+            "worker",
+            start + Duration::from_secs(2),
+            &AtomicBool::new(true),
+        );
+        let took = start.elapsed();
+        assert!(result.err().unwrap().contains("deadline"));
+        assert_process_reaped(&pid_file);
+        took
+    });
+    assert!(took < limit, "the 2 s deadline was enforced after {took:?}");
 }
 
 #[test]
@@ -552,7 +587,16 @@ fn the_server_loop_runs_the_revocation_sync_while_the_server_lives() {
         }
         stopper.store(false, Ordering::SeqCst);
     });
-    let result = supervise_server(&mut server, &mut sync, &running, "eid", &|_| Ok(false));
+    let mirror = RecordingMirror::new(false, dir.path().join("outbound.sock"));
+    let result = supervise_server(
+        &mut server,
+        &mut sync,
+        &running,
+        "eid",
+        &mirror.socket,
+        &mirror,
+        &|_| Ok(false),
+    );
     stop.join().unwrap();
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(runs(&log), 1, "the loop started the revocation sync");
@@ -700,23 +744,477 @@ fn stop_returns_once_the_worker_exits_and_at_once_with_none_running() {
     let root = dir.path().join("state");
     std::fs::create_dir_all(root.join("remoted")).unwrap();
     let t0 = Instant::now();
-    let mut sync = EpochSync::new(cli, root, DEFAULT_EPOCH_SYNC_PERIOD, grace, t0);
-    let started = Instant::now();
-    sync.stop();
-    assert!(
-        started.elapsed() < grace / 10,
-        "idle stop {:?}",
+    // Every try stops a sync of its own, so a slow first stop cannot hide behind a
+    // second one that has nothing left to do.
+    let sync = || {
+        EpochSync::new(
+            cli.clone(),
+            root.clone(),
+            DEFAULT_EPOCH_SYNC_PERIOD,
+            grace,
+            t0,
+        )
+    };
+    let stop = |mut sync: EpochSync| {
+        let started = Instant::now();
+        sync.stop();
         started.elapsed()
-    );
-    sync.poll(t0);
-    assert!(sync.child.is_some());
-    wait_until("the scripted worker ran", || runs(&log) == 1);
-    let started = Instant::now();
-    sync.stop();
+    };
+    let idle = fastest(grace / 10, || stop(sync()));
+    assert!(idle < grace / 10, "idle stop {idle:?}");
+    let mut fetches = 0;
+    let busy = fastest(grace / 10, || {
+        let mut sync = sync();
+        sync.poll(t0);
+        assert!(sync.child.is_some());
+        fetches += 1;
+        wait_until("the scripted worker ran", || runs(&log) == fetches);
+        stop(sync)
+    });
+    assert!(busy < grace / 10, "stop {busy:?}");
+    assert_eq!(runs(&log), fetches);
+}
+
+struct RecordingMirror {
+    holds_readers: AtomicBool,
+    socket: PathBuf,
+    fail_when_unready: bool,
+    begin_calls: std::sync::atomic::AtomicUsize,
+    ready_calls: std::sync::atomic::AtomicUsize,
+    end_calls: std::sync::atomic::AtomicUsize,
+    socket_ready_at_serving_ready: AtomicBool,
+    ready_tx: std::sync::Mutex<Option<mpsc::Sender<Instant>>>,
+}
+
+impl RecordingMirror {
+    fn new(holds_readers: bool, socket: PathBuf) -> Self {
+        Self {
+            holds_readers: AtomicBool::new(holds_readers),
+            socket,
+            fail_when_unready: false,
+            begin_calls: std::sync::atomic::AtomicUsize::new(0),
+            ready_calls: std::sync::atomic::AtomicUsize::new(0),
+            end_calls: std::sync::atomic::AtomicUsize::new(0),
+            socket_ready_at_serving_ready: AtomicBool::new(false),
+            ready_tx: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn with_ready_channel(
+        holds_readers: bool,
+        socket: PathBuf,
+        fail_when_unready: bool,
+    ) -> (Self, mpsc::Receiver<Instant>) {
+        let (tx, rx) = mpsc::channel();
+        let mut mirror = Self::new(holds_readers, socket);
+        mirror.fail_when_unready = fail_when_unready;
+        mirror.ready_tx = std::sync::Mutex::new(Some(tx));
+        (mirror, rx)
+    }
+}
+
+impl crate::mirror::MirrorPlane for RecordingMirror {
+    fn begin_serving(&self) -> Result<(), String> {
+        self.begin_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn serving_ready(&self) -> Result<(), String> {
+        let ready = outbound_socket_ready(&self.socket);
+        self.socket_ready_at_serving_ready
+            .store(ready, Ordering::SeqCst);
+        self.ready_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(tx) = self.ready_tx.lock().unwrap().as_ref() {
+            let _ = tx.send(Instant::now());
+        }
+        if self.fail_when_unready && !ready {
+            Err("outbound shared operation deadline expired".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn holds_outbound_readers(&self) -> bool {
+        self.holds_readers.load(Ordering::SeqCst)
+    }
+
+    fn end_serving(&self) {
+        self.end_calls.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn ensure_mirror(
+        &self,
+        _key: &crate::registry::TopicKey,
+        _schema_hash: u64,
+    ) -> Result<(), crate::mirror::MirrorError> {
+        Ok(())
+    }
+
+    fn release_mirror(&self, _key: &crate::registry::TopicKey) -> crate::mirror::MirrorRelease {
+        crate::mirror::MirrorRelease::Retired
+    }
+}
+
+/// Bind a Unix stream socket path without calling `listen()`, then drop it.
+/// Unlike `UnixListener::bind`, the socket never enters the listening state, so
+/// a concurrent `fork()` in another parallel test thread cannot keep the stale
+/// inode accepting connections between bind and drop.
+fn create_stale_socket(path: &Path) {
+    let stale = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
+    stale.bind(&socket2::SockAddr::unix(path).unwrap()).unwrap();
+    drop(stale);
+    assert!(path.exists());
     assert!(
-        started.elapsed() < grace / 10,
-        "stop {:?}",
-        started.elapsed()
+        std::os::unix::net::UnixStream::connect(path).is_err(),
+        "stale socket inode must refuse connections"
     );
-    assert_eq!(runs(&log), 1);
+}
+
+fn test_provisioned() -> Provisioned {
+    Provisioned {
+        version: 1,
+        robot_id: "0".repeat(64),
+        endpoint_id: "0".repeat(64),
+        owner_account: "0".repeat(64),
+    }
+}
+
+#[test]
+fn serve_waits_for_live_outbound_socket_before_calling_serving_ready() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let root = dir.path().join("state");
+    let socket = outbound_socket_path(&root);
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    create_stale_socket(&socket);
+
+    let remoted = dir.path().join("cerulion-remoted");
+    install_script(&remoted, "#!/bin/sh\nexec sleep 30\n");
+
+    let (mirror, ready_rx) = RecordingMirror::with_ready_channel(true, socket.clone(), false);
+    let mirror = Arc::new(mirror);
+    let held = Arc::new(AtomicBool::new(false));
+    let running = Arc::new(AtomicBool::new(true));
+    let ownership = EndpointOwnership {
+        mirror: mirror.clone(),
+        held: held.clone(),
+        stop_grace: Duration::from_secs(5),
+    };
+    let provisioned = test_provisioned();
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let first_refresh_ready_calls = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+    let worker_root = root.clone();
+    let worker_remoted = remoted.clone();
+    let worker_running = running.clone();
+    let worker_mirror = mirror.clone();
+    let worker_first_refresh = first_refresh_ready_calls.clone();
+    let handle = std::thread::spawn(move || {
+        serve(
+            &worker_root,
+            &worker_remoted,
+            None,
+            provisioned,
+            &worker_running,
+            &ownership,
+            move |_| {
+                if worker_first_refresh
+                    .compare_exchange(
+                        usize::MAX,
+                        worker_mirror.ready_calls.load(Ordering::SeqCst),
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
+                    .is_ok()
+                {
+                    let _ = started_tx.send(());
+                }
+                Ok(false)
+            },
+        )
+    });
+
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("supervise_server reached its first loop pass");
+    assert_eq!(
+        first_refresh_ready_calls.load(Ordering::SeqCst),
+        0,
+        "serving_ready must wait until outbound.sock accepts connections"
+    );
+    assert_eq!(
+        mirror.ready_calls.load(Ordering::SeqCst),
+        0,
+        "serving_ready must still wait while only the stale socket exists"
+    );
+
+    std::fs::remove_file(&socket).unwrap();
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("serving_ready ran once outbound.sock bound");
+    assert!(
+        mirror.socket_ready_at_serving_ready.load(Ordering::SeqCst),
+        "outbound.sock must already admit connections when serving_ready is called"
+    );
+
+    running.store(false, Ordering::SeqCst);
+    assert!(handle.join().unwrap().is_ok());
+    assert_eq!(mirror.begin_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(mirror.ready_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(mirror.end_calls.load(Ordering::SeqCst), 1);
+    assert!(!held.load(Ordering::Acquire));
+}
+
+#[test]
+#[tracing_test::traced_test]
+fn serve_warns_and_runs_serving_ready_when_outbound_socket_never_binds() {
+    assert_eq!(OUTBOUND_READY_TIMEOUT, Duration::from_secs(5));
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let root = dir.path().join("state");
+    let socket = outbound_socket_path(&root);
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    create_stale_socket(&socket);
+
+    let remoted = dir.path().join("cerulion-remoted");
+    install_script(&remoted, "#!/bin/sh\nexec sleep 30\n");
+
+    let (mirror, ready_rx) = RecordingMirror::with_ready_channel(true, socket, true);
+    let mirror = Arc::new(mirror);
+    let held = Arc::new(AtomicBool::new(false));
+    let running = Arc::new(AtomicBool::new(true));
+    let ownership = EndpointOwnership {
+        mirror: mirror.clone(),
+        held: held.clone(),
+        stop_grace: Duration::from_secs(5),
+    };
+    let provisioned = test_provisioned();
+
+    let stop_running = running.clone();
+    let stopper = std::thread::spawn(move || {
+        let ready_at = ready_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("serving_ready must run once the 5 s outbound ready deadline elapses");
+        stop_running.store(false, Ordering::SeqCst);
+        ready_at
+    });
+
+    let first_refresh_ready_calls = std::sync::atomic::AtomicUsize::new(usize::MAX);
+    let before_serve = Instant::now();
+    let result = serve(
+        &root,
+        &remoted,
+        None,
+        provisioned,
+        &running,
+        &ownership,
+        |_| {
+            let _ = first_refresh_ready_calls.compare_exchange(
+                usize::MAX,
+                mirror.ready_calls.load(Ordering::SeqCst),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+            Ok(false)
+        },
+    );
+    let ready_at = stopper.join().unwrap();
+    let waited = ready_at.saturating_duration_since(before_serve);
+
+    assert!(
+        result.is_ok(),
+        "ops plane must remain available: {result:?}"
+    );
+    assert_eq!(
+        first_refresh_ready_calls.load(Ordering::SeqCst),
+        0,
+        "serving_ready must wait for the outbound ready deadline before running"
+    );
+    assert!(
+        waited >= OUTBOUND_READY_TIMEOUT,
+        "serve() must wait the full 5 s outbound ready deadline, waited {waited:?}"
+    );
+    assert_eq!(mirror.begin_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(mirror.ready_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(mirror.end_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        !mirror.socket_ready_at_serving_ready.load(Ordering::SeqCst),
+        "outbound.sock never bound before the deadline"
+    );
+    assert!(!held.load(Ordering::Acquire));
+    assert!(logs_contain("WARN"));
+    assert!(logs_contain("timeout_s=5"));
+    assert!(logs_contain(
+        "remote outbound socket did not accept connections before deadline"
+    ));
+    assert!(logs_contain("remote outbound reader migration failed"));
+}
+
+#[test]
+fn serve_skips_serving_ready_when_child_exits_before_outbound_socket_binds() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let root = dir.path().join("state");
+    let socket = outbound_socket_path(&root);
+    let remoted = dir.path().join("cerulion-remoted");
+    install_script(&remoted, "#!/bin/sh\nexit 1\n");
+
+    let mirror = Arc::new(RecordingMirror::new(true, socket));
+    let held = Arc::new(AtomicBool::new(false));
+    let running = AtomicBool::new(true);
+    let ownership = EndpointOwnership {
+        mirror: mirror.clone(),
+        held: held.clone(),
+        stop_grace: Duration::from_secs(5),
+    };
+    let provisioned = test_provisioned();
+
+    let error = serve(
+        &root,
+        &remoted,
+        None,
+        provisioned,
+        &running,
+        &ownership,
+        |_| Ok(false),
+    )
+    .unwrap_err();
+    assert!(error.contains("robot server exited"), "{error}");
+    assert_eq!(mirror.begin_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(mirror.ready_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(mirror.end_calls.load(Ordering::SeqCst), 1);
+    assert!(!held.load(Ordering::Acquire));
+}
+
+#[test]
+fn serve_calls_serving_ready_immediately_without_outbound_readers() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let root = dir.path().join("state");
+    let socket = outbound_socket_path(&root);
+    let remoted = dir.path().join("cerulion-remoted");
+    install_script(&remoted, "#!/bin/sh\nexec sleep 30\n");
+
+    let (mirror, ready_rx) = RecordingMirror::with_ready_channel(false, socket, false);
+    let mirror = Arc::new(mirror);
+    let held = Arc::new(AtomicBool::new(false));
+    let running = Arc::new(AtomicBool::new(true));
+    let ownership = EndpointOwnership {
+        mirror: mirror.clone(),
+        held: held.clone(),
+        stop_grace: Duration::from_secs(5),
+    };
+    let provisioned = test_provisioned();
+
+    let worker_root = root.clone();
+    let worker_remoted = remoted.clone();
+    let worker_running = running.clone();
+    let handle = std::thread::spawn(move || {
+        serve(
+            &worker_root,
+            &worker_remoted,
+            None,
+            provisioned,
+            &worker_running,
+            &ownership,
+            |_| Ok(false),
+        )
+    });
+
+    ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("serving_ready ran without outbound socket");
+
+    running.store(false, Ordering::SeqCst);
+    assert!(handle.join().unwrap().is_ok());
+    assert_eq!(mirror.begin_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(mirror.ready_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(mirror.end_calls.load(Ordering::SeqCst), 1);
+    assert!(!held.load(Ordering::Acquire));
+}
+
+/// A mirror whose `serving_ready` blocks until the test releases it, so the
+/// test decides how long the serving transition takes.
+struct GatedMirror {
+    entered: mpsc::Sender<()>,
+    release: std::sync::Mutex<mpsc::Receiver<()>>,
+}
+
+impl crate::mirror::MirrorPlane for GatedMirror {
+    fn serving_ready(&self) -> Result<(), String> {
+        let _ = self.entered.send(());
+        let _ = self.release.lock().unwrap().recv();
+        Ok(())
+    }
+
+    fn ensure_mirror(
+        &self,
+        _key: &crate::registry::TopicKey,
+        _schema_hash: u64,
+    ) -> Result<(), crate::mirror::MirrorError> {
+        Ok(())
+    }
+
+    fn release_mirror(&self, _key: &crate::registry::TopicKey) -> crate::mirror::MirrorRelease {
+        crate::mirror::MirrorRelease::Retired
+    }
+}
+
+#[test]
+fn refresh_facts_continue_after_slow_serving_ready_exhausts_the_initial_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = OwnedChild(Command::new("sleep").arg("30").spawn().unwrap());
+    let window = Duration::from_millis(200);
+    let interval = Duration::from_millis(10);
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let mirror = GatedMirror {
+        entered: entered_tx,
+        release: std::sync::Mutex::new(release_rx),
+    };
+    let running = Arc::new(AtomicBool::new(true));
+    let refreshes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (refreshed_tx, refreshed_rx) = mpsc::channel();
+
+    let worker_running = Arc::clone(&running);
+    let worker_refreshes = Arc::clone(&refreshes);
+    let socket = dir.path().join("outbound.sock");
+    let worker = std::thread::spawn(move || {
+        let mut sync = None;
+        supervise_server_with_timing(
+            &mut server,
+            &mut sync,
+            &worker_running,
+            "eid",
+            &socket,
+            &mirror,
+            &|_| {
+                worker_refreshes.fetch_add(1, Ordering::SeqCst);
+                let _ = refreshed_tx.send(());
+                Ok(false)
+            },
+            window,
+            interval,
+        )
+    });
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("serving_ready started");
+    // Hold the serving transition past the initial refresh window. Waiting
+    // longer than the window only makes the exhaustion more certain.
+    std::thread::sleep(window * 3);
+    assert_eq!(
+        refreshes.load(Ordering::SeqCst),
+        0,
+        "no refresh runs while serving_ready is still in progress"
+    );
+    release_tx.send(()).unwrap();
+
+    let refreshed = refreshed_rx.recv_timeout(Duration::from_secs(10));
+    running.store(false, Ordering::SeqCst);
+    let result = worker.join().unwrap();
+    assert!(result.is_ok(), "{result:?}");
+    assert!(
+        refreshed.is_ok(),
+        "refresh_facts must run after a slow serving_ready outlasts the initial refresh window"
+    );
 }

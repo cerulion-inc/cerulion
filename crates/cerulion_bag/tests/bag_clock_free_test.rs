@@ -65,7 +65,7 @@ use std::path::{Path, PathBuf};
 /// This list catches DIRECT API reads. Its complement is dependency review: a
 /// clock reached through a NEW crate (`quanta`, `coarsetime`, a re-exported
 /// `chrono`) arrives as a `Cargo.toml` line, which is a reviewed surface here —
-/// new dependencies need maintainer approval and pass the `deny.toml` gate. The
+/// new dependencies need an independent review and pass the `deny.toml` gate. The
 /// two halves are what make "no wall-clock reads" enforceable without an
 /// unbounded name list.
 const CLOCK_TOKENS: &[&str] = &[

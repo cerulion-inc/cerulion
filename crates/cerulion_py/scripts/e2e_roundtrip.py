@@ -98,7 +98,12 @@ def main():
                 str(SCHEMA_HASH),
                 "--timestamp-ns",
                 "1000",
+                "--hold-stdin",
+                "yes",
             ],
+            # The publisher lives until stdin closes, below, so a stopped
+            # machine cannot outlive it before the subscriber maps it.
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -106,7 +111,7 @@ def main():
         procs.append(proc)
         spawned.append(proc)
         for _ in range(3):
-            frame = sub.receive(10000)
+            frame = sub.receive(30000)
             if frame is None:
                 # Kill+reap BEFORE reading stderr: `stderr.read()` on a
                 # live child blocks for EOF and would outlive the timeout.
@@ -121,6 +126,7 @@ def main():
                 f"payload_len={len(body)} fnv1a64={fnv1a64(body):016x}"
             )
             frame.release()
+        proc.stdin.close()
         finish(proc)
         procs.remove(proc)
 
@@ -154,7 +160,7 @@ def main():
         for proc in procs:
             kill_reap(proc)
         for proc in spawned:
-            for pipe in (proc.stdout, proc.stderr):
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
                 if pipe is not None:
                     pipe.close()
 

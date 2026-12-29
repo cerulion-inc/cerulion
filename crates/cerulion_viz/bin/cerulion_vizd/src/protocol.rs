@@ -332,10 +332,13 @@ pub enum Request {
         /// is never touched).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         robot: Option<String>,
-        /// The topic's ROS type qualified name (`pkg/Type`) — REQUIRED for a
-        /// remote attach (`robot` set): the daemon resolves it to the wire
-        /// `schema_hash` that gateway ingress validates against. Ignored for a
-        /// local attach (the schema back-fills from the first drained frame).
+        /// Optional ROS type qualified name (`pkg/Type`) for a remote attach
+        /// (`robot` set). When omitted, the daemon resolves both the type name
+        /// and wire `schema_hash` from the robot's catalog. When provided, the
+        /// daemon still consults the robot's catalog hash if the catalog names
+        /// the same type (so recipe-3 robots work), falling back to recipe 4 if
+        /// the catalog is unavailable or names another type. Ignored for a local
+        /// attach (the schema back-fills from the first drained frame).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         schema: Option<String>,
     },

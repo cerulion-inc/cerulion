@@ -44,5 +44,9 @@ tracing = "0.1"
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dev-dependencies]
 libc = "0.2"
 
+[build-dependencies]
+# Compiles src/tls_ie.c, the initial-exec per-thread block.
+cc = "1"
+
 [lints]
 workspace = true

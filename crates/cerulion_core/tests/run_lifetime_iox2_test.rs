@@ -55,6 +55,12 @@ use cerulion_core::transport::run_registry::{
 /// republish interval, so a healthy run cannot fall through it.
 const TEST_GRACE: Duration = Duration::from_millis(1_500);
 
+/// A grace no host pause reaches, for an arm whose claim is not about the grace.
+/// The run republishes every 150 ms, so a watcher under [`TEST_GRACE`] reports a
+/// live run vanished when the republishing thread is stalled for 1.5 s; this one
+/// leaves the verdict to the arm's own subject.
+const LONG_GRACE: Duration = Duration::from_secs(60);
+
 /// How often the SHRINK arm looks at its two watchers. Fine relative to the
 /// 300 ms grace it waits out, and deliberately not finer: `observe` drains a
 /// subscriber and reads a dynamic config, and the arm gains nothing from
@@ -167,13 +173,15 @@ fn observe_until_ended(watcher: &mut RunWatcher, what: &str) -> RunEnded {
 
 /// Observe until the watcher has HEARD its run at least once (i.e. reports
 /// `Live`), so an arm that then kills the run is testing a binding that was
-/// actually established.
-fn observe_until_live(watcher: &mut RunWatcher, what: &str) {
+/// actually established. Returns an instant no later than the moment the watcher
+/// heard it, for an arm that measures silence from there.
+fn observe_until_live(watcher: &mut RunWatcher, what: &str) -> Instant {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
+        let before = Instant::now();
         let observation = watcher.observe();
         if observation.signal == RunSignal::Live {
-            return;
+            return before;
         }
         assert!(
             Instant::now() < deadline,
@@ -286,13 +294,25 @@ fn a_run_that_disappears_without_announcing_is_reported_vanished() {
 /// first pass.
 #[test]
 fn a_live_run_is_never_reported_ended() {
+    // A stalled machine makes one run silent for real. A run that stops publishing by
+    // itself is silent in every attempt.
+    const ATTEMPTS: u128 = 3;
+    assert!(
+        (0..ATTEMPTS).any(live_run_stays_live),
+        "every one of {ATTEMPTS} runs that should keep publishing went silent for {TEST_GRACE:?}"
+    );
+}
+
+/// Watch one live run. `false` when the run went silent for longer than the grace, so
+/// the watcher was right to report it ended and the attempt proves nothing.
+fn live_run_stays_live(attempt: u128) -> bool {
     let config = cerulion_core::testing::iceoryx_test_config();
-    let run_id = 0x3333_4444_5555_6666_7777_8888_9999_aaaa;
+    let run_id = 0x3333_4444_5555_6666_7777_8888_9999_aaaa + attempt;
     let _handle = RunHandle::publish_on_config(&config, record(run_id, "healthy")).expect("run");
 
     let mut watcher =
         RunWatcher::open_on_config_with_grace(&config, run_id, TEST_GRACE).expect("watcher");
-    observe_until_live(&mut watcher, "the live arm");
+    let heard_at = observe_until_live(&mut watcher, "the live arm");
 
     // Watch for several multiples of the injected grace. A watcher that could
     // fabricate an absence would have done it many times over by here.
@@ -306,18 +326,35 @@ fn a_live_run_is_never_reported_ended() {
     // 7-11x measured for macOS coalescing. So the loop now exits on the window AND on the
     // condition, under the same generous failsafe every other arm uses, and
     // the precondition can no longer be lost to resolution.
+    //
+    // The claim is about a run that KEEPS publishing. A host that stalls the run's
+    // republishing thread (or this one) for longer than the grace makes the run
+    // silent for real, and `Vanished` is then the right verdict. So a verdict is
+    // judged against what this arm itself heard: it is a fabrication only when it
+    // arrives with a `Live` sighting less than the grace behind it. `last_live` is
+    // taken BEFORE the observation that heard the run, so it is never later than the
+    // watcher's own clock and a legitimate silence always measures at least the grace.
     let until = Instant::now() + TEST_GRACE * 3;
     let failsafe = Instant::now() + Duration::from_secs(20);
     let mut live_sightings = 0usize;
+    let mut last_live = heard_at;
     while Instant::now() < until || live_sightings == 0 {
+        let before = Instant::now();
         let observation = watcher.observe();
-        assert_eq!(
-            observation.ended, None,
-            "a run that is still publishing must never be reported ended (signal {:?})",
-            observation.signal
-        );
+        if let Some(ended) = observation.ended {
+            let silent_for = last_live.elapsed();
+            assert!(
+                silent_for >= TEST_GRACE,
+                "a run that is still publishing must never be reported ended: {ended:?} \
+                 arrived {silent_for:?} after the run was last heard, inside the \
+                 {TEST_GRACE:?} grace (signal {:?})",
+                observation.signal
+            );
+            return false;
+        }
         if observation.signal == RunSignal::Live {
             live_sightings += 1;
+            last_live = before;
         }
         assert!(
             Instant::now() < failsafe,
@@ -333,6 +370,7 @@ fn a_live_run_is_never_reported_ended() {
          vacuous"
     );
     assert_eq!(watcher.ended(), None);
+    true
 }
 
 /// **The motivating scenario.** A run dies; the consumer is still bound to it;
@@ -587,7 +625,7 @@ fn a_watcher_that_dies_does_not_disturb_the_run_it_was_watching() {
 
     {
         let mut watcher =
-            RunWatcher::open_on_config_with_grace(&config, run_id, TEST_GRACE).expect("watcher");
+            RunWatcher::open_on_config_with_grace(&config, run_id, LONG_GRACE).expect("watcher");
         observe_until_live(&mut watcher, "the survivor arm");
         // The watcher dies here — the recorder's process is gone.
     }
@@ -609,7 +647,7 @@ fn a_watcher_that_dies_does_not_disturb_the_run_it_was_watching() {
     // A NEW watcher binds to the same run and finds it live — so the run's
     // ability to be watched survived too, not just its record.
     let mut rebound =
-        RunWatcher::open_on_config_with_grace(&config, run_id, TEST_GRACE).expect("rebind");
+        RunWatcher::open_on_config_with_grace(&config, run_id, LONG_GRACE).expect("rebind");
     observe_until_live(&mut rebound, "the rebound watcher");
     assert_eq!(rebound.ended(), None);
 }

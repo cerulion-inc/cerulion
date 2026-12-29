@@ -85,12 +85,11 @@
 //! and every `register_dynamic_egress_topic` in the process shares the one
 //! channel; on the rmw path the `TransportManager` is itself a process
 //! singleton, so a nav2/MoveIt process with dozens of `rmw_create_publisher`s
-//! consumes ONE slot). Process #65's registration is REFUSED loudly (the
-//! control publisher create fails; the rmw caller's process-wide latch warns;
-//! local pub/sub is unaffected and that process's topics stay local-only),
-//! and the slot frees when a registered process exits. See
-//! [`REG_CHANNEL_MAX_WRITERS`] for why the cap is deliberately NOT raised as
-//! belt-and-braces.
+//! consumes one slot). A new service reserves at least one node slot per
+//! writer and reader port. An existing service keeps its node limit until
+//! the last holder releases it and a new service is created. A refusal leaves
+//! local pub/sub available and that process's topics local-only. See
+//! [`REG_CHANNEL_MAX_WRITERS`] for how slots are released.
 //!
 //! # No retire / withdraw — registration is PRESENCE-BASED
 //!
@@ -160,30 +159,32 @@
 //!
 //! # The cross-process first-creation collision
 //!
-//! The control service is opened `open_or_create` by BOTH sides at boot: the
-//! gateway process's `RegistrationReader` and each worker process's
-//! `RegistrationChannel`. On a cold machine those boot simultaneously, and
-//! iceoryx2's `open_or_create` has a window where the loser observes the
-//! winner's creation IN PROGRESS: it waits up to `global.creation_timeout`
-//! (500 ms default) for the static storage to finalize and then surfaces
-//! `HangsInCreation` (verified against vendored iceoryx2 0.9.1
-//! `service/builder/mod.rs::is_service_available` —
-//! `InitializationNotYetFinalized` maps to `HangsInCreation`, and the variant
-//! is NOT in `open_or_create_impl`'s internal retry set, so it propagates to
-//! this module rather than being retried upstream).
+//! Both the gateway's `RegistrationReader` and a worker's `RegistrationChannel`
+//! open the control service or create it if absent. When two processes race
+//! to start, an opener can see another process's unfinished creation.
+//! iceoryx2 waits up to `global.creation_timeout` (1 s default in iceoryx2,
+//! configurable via `iceoryx2.toml`) for the static storage to finalize before
+//! returning `HangsInCreation`.
 //!
-//! The collision is transient BY CONSTRUCTION iff the creating peer is ALIVE:
-//! creating this tiny service is microseconds of work, so a live creator
-//! finalizes within one `creation_timeout` window and a re-attempt succeeds.
+//! The collision is transient when the creating peer is alive and finishes
+//! within the retry bound: creating this tiny service is ordinarily
+//! microseconds of work, so a healthy creator normally finalizes within
+//! `global.creation_timeout` and a re-attempt succeeds.
 //! `open_control_service` therefore re-attempts a `HangsInCreation` up to
 //! [`CONTROL_OPEN_ATTEMPTS`] total attempts ([`CONTROL_OPEN_RETRY_DELAY`]
-//! apart; each attempt already carries iceoryx2's own 500 ms wait) — bounded,
-//! never a spin, with a `warn!` per re-attempt and on a heal (at most
+//! apart; each attempt already waits up to iceoryx2's configured
+//! `global.creation_timeout`, 1 s by default, scaling with any override) -
+//! bounded, never a spin, with a `warn!` per re-attempt and on a heal (at most
 //! `CONTROL_OPEN_ATTEMPTS` lines per open, and the open runs once per process
 //! boot, so no flood is constructible and no regime latch is needed here).
-//! Exhausting the bound means the creator DIED mid-creation (stale artifacts
-//! no retry can heal) and is a hard, actionable error naming the service,
-//! both roles, and the stale-artifact remedy.
+//! Exhausting the bound means service creation did not finalize within those
+//! attempts: possible causes include a still-running creator that is slow or
+//! descheduled during startup, a creator that died mid-creation (leaving stale
+//! service artifacts), or a custom `global.creation_timeout` configuration.
+//! The returned error names the service, both boot roles, how to verify
+//! whether a gateway or worker process is still running (and retry if it is
+//! just slow), and cleanup (`cerulion clean` / removing stale iceoryx2
+//! shared-memory artifacts or rebooting) only once no creating process remains.
 //!
 //! # Record/replay inertness
 //!
@@ -223,7 +224,7 @@ use iceoryx2::service::builder::publish_subscribe::{
 use iceoryx2::service::port_factory::publish_subscribe::PortFactory;
 
 use super::failure_regime_latch::{FailureRegimeLatch, RegimeDecision};
-use super::CerService;
+use super::{open_then_create, CerService, OpenStep};
 use crate::error::{TransportError, TransportResult};
 
 /// The fixed iceoryx2 service name of the runtime-registration control
@@ -245,10 +246,8 @@ pub const REG_CHANNEL_SERVICE_NAME: &str = "/__cerulion/gateway_topics";
 /// publishers consumes ONE (pinned by
 /// `racing_first_registrations_open_exactly_one_control_publisher` and
 /// `one_control_publisher_per_process_regardless_of_topic_count` in
-/// `reg_channel_iox2_test`). 64 slots therefore bound
-/// CONCURRENTLY-REGISTERING PROCESSES per box; process #65 is refused loudly
-/// (the control publisher create fails → the caller's flood latch warns;
-/// local pub/sub is unaffected, that process's topics stay local-only).
+/// `reg_channel_iox2_test`). New services can host 64 writer processes and
+/// the readers. An older service can run out of node slots sooner.
 /// SLOT RELEASE is a DROP property, not an exit property: dropping the
 /// owning `TransportManager` releases the publisher port immediately
 /// (pinned by `each_real_os_process_consumes_exactly_one_writer_slot`'s
@@ -260,19 +259,8 @@ pub const REG_CHANNEL_SERVICE_NAME: &str = "/__cerulion/gateway_topics";
 /// crashes. Registrations can therefore stay refused for that window
 /// despite the process being gone.
 ///
-/// DELIBERATELY NOT RAISED as belt-and-braces: iceoryx2 treats the
-/// builder's `max_publishers` as create-time provisioning AND an open-time
-/// MINIMUM requirement (`verify_number_of_publishers` — opening an existing
-/// service provisioned below the opener's constant fails with
-/// `DoesNotSupportRequestedAmountOfPublishers`). Both sides build from THIS
-/// one constant, so raising it would make every NEW binary refuse to open the
-/// service a still-running OLD binary created — and the long-lived reader
-/// (`cerulion-netd`'s embedded gateway, spawn-once across CLI upgrades) holds
-/// the service in existence, turning routine version skew into a process-#1
-/// refusal: strictly worse than the process-#65 one. A safe raise needs the
-/// two-phase open(genuine-floor)-then-create(raised) shape (the
-/// `open_topic_services` precedent) — deliberately not built until a real
-/// deployment approaches 64 concurrently-registering processes.
+/// iceoryx2 checks the requested publisher and subscriber counts when opening
+/// an existing service. Keep those requirements stable across upgrades.
 pub const REG_CHANNEL_MAX_WRITERS: usize = 64;
 
 /// `max_subscribers` the control service is provisioned with — the
@@ -294,15 +282,18 @@ pub const REG_CHANNEL_QUEUE_DEPTH: usize = 256;
 pub const REG_REPUBLISH_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Total bounded attempts `open_control_service` makes while
-/// `open_or_create` keeps surfacing the cross-process first-creation COLLISION
+/// acquisition keeps surfacing the cross-process first-creation COLLISION
 /// (`HangsInCreation`) — 1 initial + 2 re-attempts. Each attempt already
 /// carries iceoryx2's own internal wait for a mid-creation peer
-/// (`global.creation_timeout`, 500 ms default), so the worst-case wall on the
-/// unhealable (dead-creator) path is ~3 × 500 ms + 2 × [`CONTROL_OPEN_RETRY_DELAY`]
-/// — bounded and loud, never a spin. A LIVE creator finalizes this tiny
-/// service in microseconds, so one re-attempt is already generous; the second
-/// covers a creator descheduled through a whole window on a saturated cold
-/// boot. See the module docs' collision section.
+/// (`global.creation_timeout`, 1 s by default in iceoryx2 and configurable via
+/// `iceoryx2.toml`), so the worst-case wait on exhaustion is
+/// `CONTROL_OPEN_ATTEMPTS` waits of `global.creation_timeout` plus
+/// `(CONTROL_OPEN_ATTEMPTS - 1)` × [`CONTROL_OPEN_RETRY_DELAY`] (roughly 3.1 s
+/// at the 1 s default, scaling with any `global.creation_timeout` override),
+/// bounded and loud, never a spin. A healthy creator ordinarily finalizes
+/// this tiny service in microseconds, so one re-attempt is usually enough; the
+/// second covers a creator descheduled through a whole window on a saturated
+/// cold boot. See the module docs' collision section.
 pub const CONTROL_OPEN_ATTEMPTS: usize = 3;
 
 /// Pause between control-service open re-attempts (see
@@ -484,20 +475,18 @@ pub fn decode_record(bytes: &[u8]) -> Result<RegRecord, RegRecordError> {
     })
 }
 
-/// Open the ONE control pub/sub service (`open_or_create`, so whichever
-/// side — worker publisher or gateway subscriber — arrives first CREATES it and
-/// the other OPENS it). Both sides call THIS helper, so the static config
-/// (buffer / writer slots / reader slots; NO event service, NO history) is
-/// identical and `open_or_create` is always compatible.
+/// The first worker or gateway creates the control service. Later openers
+/// share the same buffer and port requirements, without asking an existing
+/// service to change its node limit.
 ///
-/// The one failure `open_or_create` cannot absorb on its own is the
-/// cross-process first-creation COLLISION — `HangsInCreation`, surfaced when
-/// this opener observed the OTHER side's creation in progress and iceoryx2's
-/// internal `creation_timeout` wait expired. That arm (and ONLY that arm — see
-/// [`is_creation_collision`]) is re-attempted up to [`CONTROL_OPEN_ATTEMPTS`]
-/// times, [`CONTROL_OPEN_RETRY_DELAY`] apart, then classified into a loud,
-/// actionable hard error naming the service, both roles, and the
-/// stale-artifact remedy. Every other failure surfaces immediately.
+/// When acquisition returns `HangsInCreation` (see [`is_creation_collision`]),
+/// retry up to [`CONTROL_OPEN_ATTEMPTS`] total attempts,
+/// [`CONTROL_OPEN_RETRY_DELAY`] apart, then classify exhaustion into a loud,
+/// actionable hard error naming the service, both roles, the possible causes
+/// (a slow/descheduled live creator, a creator that died mid-creation, or a
+/// custom `global.creation_timeout`), and how to verify no creator process is
+/// still running before cleaning up stale artifacts. Every other acquisition
+/// error is returned without an outer retry.
 fn open_control_service(
     node: &Node<CerService>,
 ) -> TransportResult<PortFactory<CerService, [u8], ()>> {
@@ -517,8 +506,9 @@ fn open_control_service(
         // REAL open's result (test builds only): the classification, retry
         // and error-formatting code below run UNCHANGED on the genuine
         // `HangsInCreation` value — only its ORIGIN is synthetic, because the
-        // real window needs a peer stalled > 500 ms mid-create, which no
-        // in-process test can stage deterministically.
+        // real window needs a peer stalled past `global.creation_timeout`
+        // (1 s default) mid-create, which no in-process test can stage
+        // deterministically.
         let opened = match maybe_forced_creation_collision(node) {
             Some(forced) => Err(forced),
             None => try_open_control_service(node, &name),
@@ -542,28 +532,14 @@ fn open_control_service(
                         attempt = attempt,
                         error = ?e,
                         "registration channel: the control service hangs in creation \
-                         (a peer process is mid-creation, or died there) — \
-                         re-attempting"
+                         (a peer process may still be mid-creation, or may have died \
+                         mid-creation) - re-attempting"
                     );
                     std::thread::sleep(CONTROL_OPEN_RETRY_DELAY);
                     continue;
                 }
                 return Err(TransportError::Internal {
-                    reason: format!(
-                        "registration channel: the control service \
-                         '{REG_CHANNEL_SERVICE_NAME}' still HANGS IN CREATION after \
-                         {CONTROL_OPEN_ATTEMPTS} open attempts ({e:?}). Both sides open \
-                         this service open_or_create at boot — the gateway process's \
-                         registration READER and each worker process's registration \
-                         WRITER — so a cold-machine boot can collide with the other \
-                         side's first creation; a LIVE creator finalizes within \
-                         iceoryx2's creation window (global.creation_timeout, 500 ms \
-                         default) and a re-attempt heals it, which was tried. \
-                         Exhausting the bound means a process DIED mid-creation and \
-                         left stale service artifacts no retry can heal: remove the \
-                         stale iceoryx2 shared-memory artifacts (or reboot), then \
-                         restart the gateway and workers"
-                    ),
+                    reason: format_creation_collision_exhausted_error(&e),
                 });
             }
             Err(e) => {
@@ -578,19 +554,62 @@ fn open_control_service(
     }
 }
 
-/// One REAL `open_or_create` attempt on the control service — no retry, no
-/// error mapping. The single point the loop above calls, so the
-/// static config stays defined exactly once.
+/// Format the hard error surfaced when `open_control_service` exhausts
+/// [`CONTROL_OPEN_ATTEMPTS`] on `HangsInCreation`.
+fn format_creation_collision_exhausted_error(e: &PublishSubscribeOpenOrCreateError) -> String {
+    format!(
+        "registration channel: the control service '{REG_CHANNEL_SERVICE_NAME}' still \
+         HANGS IN CREATION after {CONTROL_OPEN_ATTEMPTS} open attempts ({e:?}). Both \
+         sides open this service open_or_create at boot (the gateway process's \
+         registration READER and each worker process's registration WRITER), and each \
+         attempt waits up to iceoryx2's global.creation_timeout (1 s default, \
+         configurable via iceoryx2.toml). Exhausting the retry bound means service \
+         creation did not finalize within those attempts: possible causes include a \
+         still-running gateway or worker process that is slow or descheduled during \
+         startup, a process that died mid-creation and left stale service artifacts, \
+         or a custom global.creation_timeout configuration. First check whether any \
+         gateway or worker process that could be creating the service is still \
+         running; if one is, wait for startup to settle and retry. Only if no such \
+         process remains, treat the service artifacts as stale, run `cerulion clean` \
+         (or remove the stale iceoryx2 shared-memory artifacts / reboot if an \
+         unfinalized service entry remains), then restart the gateway and workers"
+    )
+}
+
 fn try_open_control_service(
     node: &Node<CerService>,
     name: &ServiceName,
 ) -> Result<PortFactory<CerService, [u8], ()>, PublishSubscribeOpenOrCreateError> {
-    node.service_builder(name)
-        .publish_subscribe::<[u8]>()
-        .subscriber_max_buffer_size(REG_CHANNEL_QUEUE_DEPTH)
-        .max_subscribers(REG_CHANNEL_MAX_READERS)
-        .max_publishers(REG_CHANNEL_MAX_WRITERS)
-        .open_or_create()
+    let builder = || {
+        node.service_builder(name)
+            .publish_subscribe::<[u8]>()
+            .subscriber_max_buffer_size(REG_CHANNEL_QUEUE_DEPTH)
+            .max_subscribers(REG_CHANNEL_MAX_READERS)
+            .max_publishers(REG_CHANNEL_MAX_WRITERS)
+    };
+    let max_nodes = (REG_CHANNEL_MAX_WRITERS + REG_CHANNEL_MAX_READERS)
+        .max(node.config().defaults.publish_subscribe.max_nodes);
+    // Calling max_nodes on the open leg would reject older services with a
+    // lower node limit, even when they still have room for this caller.
+    open_then_create(
+        node.config().global.creation_timeout,
+        PublishSubscribeOpenOrCreateError::SystemInFlux,
+        || builder().open(),
+        |error| match error {
+            PublishSubscribeOpenError::DoesNotExist => OpenStep::Create,
+            PublishSubscribeOpenError::HangsInCreation
+            | PublishSubscribeOpenError::IsMarkedForDestruction => OpenStep::Wait,
+            _ => OpenStep::Fail,
+        },
+        || builder().max_nodes(max_nodes).create(),
+        |error| {
+            matches!(
+                error,
+                PublishSubscribeCreateError::AlreadyExists
+                    | PublishSubscribeCreateError::IsBeingCreatedByAnotherInstance
+            )
+        },
+    )
 }
 
 /// Is `e` the cross-process first-creation COLLISION — iceoryx2's
@@ -1672,6 +1691,9 @@ impl RegistrationReader {
     }
 }
 
+#[cfg(all(test, not(feature = "local-transport")))]
+mod capacity_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2144,5 +2166,69 @@ mod tests {
             "count = 1 must still fire — the zero no-op must not swallow real armings"
         );
         maybe_panic_after_pump_send(topic, SendSite::Republish); // disarmed after its one fire
+    }
+
+    /// Retry constants stay unchanged: 3 bounded attempts, 50 ms apart.
+    #[test]
+    fn control_open_retry_constants_remain_unchanged() {
+        assert_eq!(CONTROL_OPEN_ATTEMPTS, 3);
+        assert_eq!(CONTROL_OPEN_RETRY_DELAY, Duration::from_millis(50));
+    }
+
+    /// The creation-collision exhaustion message names `global.creation_timeout`
+    /// with its 1 s default (and configurability), avoids claiming the creator
+    /// definitively died, lists both slow-creator and dead-creator causes, and
+    /// directs the user to verify no creator process is still running before
+    /// running `cerulion clean` or removing stale artifacts.
+    #[test]
+    fn creation_collision_exhaustion_message_states_timeout_default_and_check_before_cleanup() {
+        let variants = [
+            PublishSubscribeOpenOrCreateError::PublishSubscribeOpenError(
+                PublishSubscribeOpenError::HangsInCreation,
+            ),
+            PublishSubscribeOpenOrCreateError::PublishSubscribeCreateError(
+                PublishSubscribeCreateError::HangsInCreation,
+            ),
+        ];
+        for err in &variants {
+            let msg = format_creation_collision_exhausted_error(err);
+            for needle in [
+                REG_CHANNEL_SERVICE_NAME,
+                "HANGS IN CREATION",
+                &CONTROL_OPEN_ATTEMPTS.to_string(),
+                "READER",
+                "WRITER",
+                "gateway",
+                "worker",
+                "global.creation_timeout",
+                "1 s default",
+                "configurable",
+                "did not finalize",
+                "slow or descheduled",
+                "died mid-creation",
+                "still running",
+                "cerulion clean",
+                "stale iceoryx2 shared-memory artifacts",
+            ] {
+                assert!(
+                    msg.contains(needle),
+                    "exhaustion message must contain '{needle}', got: {msg}"
+                );
+            }
+            for forbidden in ["500 ms", "DIED mid-creation"] {
+                assert!(
+                    !msg.contains(forbidden),
+                    "exhaustion message must not contain '{forbidden}', got: {msg}"
+                );
+            }
+            let check_pos = msg
+                .find("First check whether any gateway or worker process")
+                .expect("check-before-cleanup guidance");
+            let clean_pos = msg.find("cerulion clean").expect("cerulion clean guidance");
+            assert!(
+                check_pos < clean_pos,
+                "guidance must check running processes before suggesting cleanup: {msg}"
+            );
+        }
     }
 }

@@ -3,9 +3,10 @@
 //!
 //! A start with `"remote": {"enabled": true}` hosts the plane a paired desk
 //! reads the app's catalog and topics through. This crate only drives it:
-//! the plane itself is served by a [`RemoteHost`](crate::remote::RemoteHost) the app library links and
-//! registers, `cerulion_android_remote::Host` for the iroh plane. An app
-//! that hosts no plane links no host and none of its dependencies.
+//! the plane itself is served by a [host implementation](crate::remote::RemoteHost)
+//! that the app library links and registers. The iroh implementation is
+//! `cerulion_android_remote::Host`. An app that hosts no plane links no host
+//! and none of its dependencies.
 //!
 //! A start asks the host to [`bind`](crate::remote::RemoteHost::bind) before any other
 //! component is built: the host loads its keys and trust state and binds its
@@ -20,7 +21,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use cerulion_core::{SchemaServing, TransportManager};
+use cerulion_core::{LanAccess, SchemaServing, TransportManager};
 
 use crate::config::RemoteRelay;
 use crate::error::EmbedError;
@@ -41,6 +42,11 @@ pub struct RemoteStart {
     /// The topics this start serves and their schemas: graph outputs, then
     /// publish topics.
     pub serving: SchemaServing,
+    /// Configured LAN access posture for this start.
+    pub lan_access: LanAccess,
+    /// Allowlisted canonical topics for the opt-in embedded teleop + e-stop
+    /// OpsHost profile. Empty when the default read-only embedded plane is used.
+    pub teleop_allowed_topics: Vec<String>,
 }
 
 /// Why a host could not bind its plane.

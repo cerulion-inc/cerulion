@@ -43,6 +43,7 @@ use std::time::{Duration, Instant};
 
 use cerulion_core::codegen::{FrameValue, FrameValueKind, FrameWalker, PrimArray, PrimType};
 use cerulion_core::wire::WireHeader;
+use cerulion_viz::schema_registry::VizWalker;
 use serde_json::{Map, Number, Value};
 
 use crate::protocol::SampleRow;
@@ -92,6 +93,8 @@ pub struct RawSample {
     pub size: usize,
     /// The whole frame, when it is at most [`SAMPLE_MAX_FRAME_BYTES`].
     pub body: Option<Arc<[u8]>>,
+    /// The schema hash the frame's header stamped, kept even when the body is not.
+    pub schema_hash: u64,
 }
 
 /// One topic's ring and the moment it was last asked for.
@@ -180,6 +183,7 @@ impl SampleRings {
                 ts_ns: header.timestamp_ns,
                 size: frame.len(),
                 body: (frame.len() <= SAMPLE_MAX_FRAME_BYTES).then(|| Arc::from(frame.as_slice())),
+                schema_hash: header.schema_hash,
             });
         }
     }
@@ -222,10 +226,24 @@ impl SampleRings {
 /// A row never fails the reply: a frame that cannot be decoded still yields its
 /// header facts, with `fields` null and the reason in `summary`.
 pub fn rows_for(samples: Vec<RawSample>, walker: &FrameWalker) -> Vec<SampleRow> {
-    samples.into_iter().map(|s| row_for(s, walker)).collect()
+    samples
+        .into_iter()
+        .map(|s| row_for_inner(s, walker, None))
+        .collect()
 }
 
-fn row_for(sample: RawSample, walker: &FrameWalker) -> SampleRow {
+pub fn rows_for_viz_walker(samples: Vec<RawSample>, walker: &VizWalker) -> Vec<SampleRow> {
+    samples
+        .into_iter()
+        .map(|s| row_for_inner(s, walker.frame_walker(), Some(walker.recipe3_table())))
+        .collect()
+}
+
+fn row_for_inner(
+    sample: RawSample,
+    walker: &FrameWalker,
+    recipe3: Option<&cerulion_viz::schema_registry::Recipe3Table>,
+) -> SampleRow {
     let size = u32::try_from(sample.size).unwrap_or(u32::MAX);
     let base = |fields: Option<Value>, summary: String| SampleRow {
         seq: u64::from(sample.seq),
@@ -244,7 +262,7 @@ fn row_for(sample: RawSample, walker: &FrameWalker) -> SampleRow {
             ),
         );
     };
-    match walker.walk_by_hash(body) {
+    match cerulion_viz::schema_registry::walk_with_recipe3(walker, recipe3, body) {
         Ok(value) => {
             let mut budget = FIELD_MAX_NODES;
             let fields = fields_json(&value, 0, &mut budget);
@@ -927,12 +945,14 @@ mod tests {
             ts_ns: 30,
             size: 99_999,
             body: None,
+            schema_hash: 0,
         };
         let unknown = RawSample {
             seq: 4,
             ts_ns: 40,
             size: WireHeader::SIZE,
             body: Some(Arc::from(frame(4, 40, 0).as_slice())),
+            schema_hash: 0,
         };
         let rows = rows_for(vec![header_only, unknown], &walker);
         assert_eq!(rows[0].seq, 3);

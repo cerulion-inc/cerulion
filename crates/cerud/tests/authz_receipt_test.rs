@@ -120,6 +120,7 @@ fn hand_chain() -> Vec<Receipt> {
             verb: verb.to_string(),
             args_digest: digest,
             outcome,
+            fencing_token: None,
             prev_hash: prev.clone(),
             entry_hash: entry_hash.clone(),
         });
@@ -138,6 +139,49 @@ fn intact_chain_verifies() {
     verify_chain(&chain).unwrap();
     // An empty chain is vacuously intact.
     verify_chain(&[]).unwrap();
+}
+
+#[test]
+fn fencing_token_receipts_chain_verify_and_detect_tampering() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fenced-receipts.log");
+    let mut log = ReceiptLog::open(&path).unwrap();
+    let digest = args_digest(&serde_json::json!({"cmd": "move"}));
+    let r0 = log
+        .record_at("alice", "inventory", &digest, ReceiptOutcome::Ok, 100)
+        .unwrap();
+    assert_eq!(r0.fencing_token, None);
+    let r1 = log
+        .record_at_with_fencing_token(
+            "alice",
+            "move",
+            &digest,
+            ReceiptOutcome::Intent,
+            200,
+            Some(7),
+        )
+        .unwrap();
+    assert_eq!(r1.fencing_token, Some(7));
+    let r2 = log
+        .record_at_with_fencing_token("alice", "move", &digest, ReceiptOutcome::Ok, 300, Some(7))
+        .unwrap();
+    assert_eq!(r2.fencing_token, Some(7));
+
+    // Legacy line (fencing_token = None) omits the key on disk for compatibility.
+    let raw = std::fs::read_to_string(&path).unwrap();
+    let lines: Vec<&str> = raw.lines().collect();
+    assert!(!lines[0].contains("fencing_token"));
+    assert!(lines[1].contains("\"fencing_token\":7"));
+
+    let mut entries = cerud::receipt::read_all(&path).unwrap();
+    verify_chain(&entries).unwrap();
+
+    // Altering fencing_token breaks the entry hash.
+    entries[1].fencing_token = Some(8);
+    assert_eq!(
+        verify_chain(&entries),
+        Err(cerud::receipt::ChainError::Tampered { index: 1 })
+    );
 }
 
 #[test]

@@ -249,10 +249,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "cerulion_codegen"
+version = "2.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
 name = "cerulion_core"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "base64 0.22.1",
+ "cerulion_codegen",
  "cerulion_macros",
  "cerulion_node_abi",
  "cerulion_pairing",
@@ -282,7 +294,7 @@ dependencies = [
  "iceoryx2-pal-print",
  "indexmap 2.14.2",
  "libc",
- "libloading 0.8.9",
+ "libloading",
  "once_cell",
  "rayon",
  "serde",
@@ -301,7 +313,7 @@ dependencies = [
 
 [[package]]
 name = "cerulion_macros"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -312,16 +324,16 @@ dependencies = [
 
 [[package]]
 name = "cerulion_node_abi"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
- "libloading 0.9.1",
+ "libloading",
  "stabby",
  "thiserror",
 ]
 
 [[package]]
 name = "cerulion_pairing"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "dirs",
  "ed25519-dalek",
@@ -339,7 +351,7 @@ dependencies = [
 
 [[package]]
 name = "cerulion_rcp"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "indexmap 2.14.2",
  "serde",
@@ -409,7 +421,7 @@ checksum = "157a8ba7b480713b56f4c09fd13fc3e0a22a5dfab8097ba61cbc5feef950788a"
 dependencies = [
  "glob",
  "libc",
- "libloading 0.8.9",
+ "libloading",
 ]
 
 [[package]]
@@ -1197,7 +1209,7 @@ dependencies = [
 [[package]]
 name = "iceoryx2"
 version = "0.10.0"
-source = "git+https://github.com/cerulion-inc/iceoryx2?rev=2ad707a8b855c4fde4e7ea1f21505fbda64922ed#2ad707a8b855c4fde4e7ea1f21505fbda64922ed"
+source = "git+https://github.com/cerulion-inc/iceoryx2?rev=052adfe2bcb2bcc880fd412ffcd5ec1f959617df#052adfe2bcb2bcc880fd412ffcd5ec1f959617df"
 dependencies = [
  "flatbuffers",
  "iceoryx2-bb-concurrency",
@@ -1223,7 +1235,7 @@ dependencies = [
 [[package]]
 name = "iceoryx2-bb-concurrency"
 version = "0.10.0"
-source = "git+https://github.com/cerulion-inc/iceoryx2?rev=2ad707a8b855c4fde4e7ea1f21505fbda64922ed#2ad707a8b855c4fde4e7ea1f21505fbda64922ed"
+source = "git+https://github.com/cerulion-inc/iceoryx2?rev=052adfe2bcb2bcc880fd412ffcd5ec1f959617df#052adfe2bcb2bcc880fd412ffcd5ec1f959617df"
 dependencies = [
  "iceoryx2-bb-elementary-traits",
  "iceoryx2-pal-concurrency-sync",
@@ -1232,7 +1244,7 @@ dependencies = [
 [[package]]
 name = "iceoryx2-bb-container"
 version = "0.10.0"
-source = "git+https://github.com/cerulion-inc/iceoryx2?rev=2ad707a8b855c4fde4e7ea1f21505fbda64922ed#2ad707a8b855c4fde4e7ea1f21505fbda64922ed"
+source = "git+https://github.com/cerulion-inc/iceoryx2?rev=052adfe2bcb2bcc880fd412ffcd5ec1f959617df#052adfe2bcb2bcc880fd412ffcd5ec1f959617df"
 dependencies = [
  "iceoryx2-bb-concurrency",
  "iceoryx2-bb-derive-macros",
@@ -1245,7 +1257,7 @@ dependencies = [
 [[package]]
 name = "iceoryx2-bb-derive-macros"
 version = "0.10.0"
-source = "git+https://github.com/cerulion-inc/iceoryx2?rev=2ad707a8b855c4fde4e7ea1f21505fbda64922ed#2ad707a8b855c4fde4e7ea1f21505fbda64922ed"
+source = "git+https://github.com/cerulion-inc/iceoryx2?rev=052adfe2bcb2bcc880fd412ffcd5ec1f959617df#052adfe2bcb2bcc880fd412ffcd5ec1f959617df"
 dependencies = [
  "iceoryx2-bb-elementary",
  "iceoryx2-bb-elementary-traits",
@@ -1257,7 +1269,7 @@ dependencies = [
 [[package]]
 name = "iceoryx2-bb-elementary"
 version = "0.10.0"
-source = "git+https://github.com/cerulion-inc/iceoryx2?rev=2ad707a8b855c4fde4e7ea1f21505fbda64922ed#2ad707a8b855c4fde4e7ea1f21505fbda64922ed"
+source = "git+https://github.com/cerulion-inc/iceoryx2?rev=052adfe2bcb2bcc880fd412ffcd5ec1f959617df#052adfe2bcb2bcc880fd412ffcd5ec1f959617df"
 dependencies = [
  "iceoryx2-bb-concurrency",
  "iceoryx2-bb-elementary-traits",
@@ -1269,12 +1281,12 @@ dependencies = [
 [[package]]
 name = "iceoryx2-bb-elementary-traits"
 version = "0.10.0"
-source = "git+https://github.com/cerulion-inc/iceoryx2?rev=2ad707a8b855c4fde4e7ea1f21505fbda64922ed#2ad707a8b855c4fde4e7ea1f21505fbda64922ed"
+source = "git+https://github.com/cerulion-inc/iceoryx2?rev=052adfe2bcb2bcc880fd412ffcd5ec1f959617df#052adfe2bcb2bcc880fd412ffcd5ec1f959617df"
 
 [[package]]
 name = "iceoryx2-bb-flatbuffers"
 version = "0.10.0"
-source = "git+https://github.com/cerulion-inc/iceoryx2?rev=2ad707a8b855c4fde4e7ea1f21505fbda64922ed#2ad707a8b855c4fde4e7ea1f21505fbda64922ed"
+source = "git+https://github.com/cerulion-inc/iceoryx2?rev=052adfe2bcb2bcc880fd412ffcd5ec1f959617df#052adfe2bcb2bcc880fd412ffcd5ec1f959617df"
 dependencies = [
  "flatbuffers",
  "iceoryx2-bb-container",
@@ -1288,7 +1300,7 @@ dependencies = [
 [[package]]
 name = "iceoryx2-bb-linux"
 version = "0.10.0"
-source = "git+https://github.com/cerulion-inc/iceoryx2?rev=2ad707a8b855c4fde4e7ea1f21505fbda64922ed#2ad707a8b855c4fde4e7ea1f21505fbda64922ed"
+source = "git+https://github.com/cerulion-inc/iceoryx2?rev=052adfe2bcb2bcc880fd412ffcd5ec1f959617df#052adfe2bcb2bcc880fd412ffcd5ec1f959617df"
 dependencies = [
  "iceoryx2-bb-concurrency",
  "iceoryx2-bb-container",
@@ -1302,7 +1314,7 @@ dependencies = [
 [[package]]
 name = "iceoryx2-bb-lock-free"
 version = "0.10.0"
-source = "git+https://github.com/cerulion-inc/iceoryx2?rev=2ad707a8b855c4fde4e7ea1f21505fbda64922ed#2ad707a8b855c4fde4e7ea1f21505fbda64922ed"
+source = "git+https://github.com/cerulion-inc/iceoryx2?rev=052adfe2bcb2bcc880fd412ffcd5ec1f959617df#052adfe2bcb2bcc880fd412ffcd5ec1f959617df"
 dependencies = [
  "iceoryx2-bb-concurrency",
  "iceoryx2-bb-derive-macros",
@@ -1314,7 +1326,7 @@ dependencies = [
 [[package]]
 name = "iceoryx2-bb-loggers"
 version = "0.10.0"
-source = "git+https://github.com/cerulion-inc/iceoryx2?rev=2ad707a8b855c4fde4e7ea1f21505fbda64922ed#2ad707a8b855c4fde4e7ea1f21505fbda64922ed"
+source = "git+https://github.com/cerulion-inc/iceoryx2?rev=052adfe2bcb2bcc880fd412ffcd5ec1f959617df#052adfe2bcb2bcc880fd412ffcd5ec1f959617df"
 dependencies = [
  "iceoryx2-bb-print",
  "iceoryx2-log-types",
@@ -1325,7 +1337,7 @@ dependencies = [
 [[package]]
 name = "iceoryx2-bb-memory"
 version = "0.10.0"
-source = "git+https://github.com/cerulion-inc/iceoryx2?rev=2ad707a8b855c4fde4e7ea1f21505fbda64922ed#2ad707a8b855c4fde4e7ea1f21505fbda64922ed"
+source = "git+https://github.com/cerulion-inc/iceoryx2?rev=052adfe2bcb2bcc880fd412ffcd5ec1f959617df#052adfe2bcb2bcc880fd412ffcd5ec1f959617df"
 dependencies = [
  "iceoryx2-bb-concurrency",
  "iceoryx2-bb-derive-macros",
@@ -1339,7 +1351,7 @@ dependencies = [
 [[package]]
 name = "iceoryx2-bb-posix"
 version = "0.10.0"
-source = "git+https://github.com/cerulion-inc/iceoryx2?rev=2ad707a8b855c4fde4e7ea1f21505fbda64922ed#2ad707a8b855c4fde4e7ea1f21505fbda64922ed"
+source = "git+https://github.com/cerulion-inc/iceoryx2?rev=052adfe2bcb2bcc880fd412ffcd5ec1f959617df#052adfe2bcb2bcc880fd412ffcd5ec1f959617df"
 dependencies = [
  "enum-iterator",
  "iceoryx2-bb-concurrency",
@@ -1359,7 +1371,7 @@ dependencies = [
 [[package]]
 name = "iceoryx2-bb-print"
 version = "0.10.0"
-source = "git+https://github.com/cerulion-inc/iceoryx2?rev=2ad707a8b855c4fde4e7ea1f21505fbda64922ed#2ad707a8b855c4fde4e7ea1f21505fbda64922ed"
+source = "git+https://github.com/cerulion-inc/iceoryx2?rev=052adfe2bcb2bcc880fd412ffcd5ec1f959617df#052adfe2bcb2bcc880fd412ffcd5ec1f959617df"
 dependencies = [
  "iceoryx2-pal-print",
 ]
@@ -1367,7 +1379,7 @@ dependencies = [
 [[package]]
 name = "iceoryx2-bb-system-types"
 version = "0.10.0"
-source = "git+https://github.com/cerulion-inc/iceoryx2?rev=2ad707a8b855c4fde4e7ea1f21505fbda64922ed#2ad707a8b855c4fde4e7ea1f21505fbda64922ed"
+source = "git+https://github.com/cerulion-inc/iceoryx2?rev=052adfe2bcb2bcc880fd412ffcd5ec1f959617df#052adfe2bcb2bcc880fd412ffcd5ec1f959617df"
 dependencies = [
  "iceoryx2-bb-container",
  "iceoryx2-bb-derive-macros",
@@ -1382,7 +1394,7 @@ dependencies = [
 [[package]]
 name = "iceoryx2-cal"
 version = "0.10.0"
-source = "git+https://github.com/cerulion-inc/iceoryx2?rev=2ad707a8b855c4fde4e7ea1f21505fbda64922ed#2ad707a8b855c4fde4e7ea1f21505fbda64922ed"
+source = "git+https://github.com/cerulion-inc/iceoryx2?rev=052adfe2bcb2bcc880fd412ffcd5ec1f959617df#052adfe2bcb2bcc880fd412ffcd5ec1f959617df"
 dependencies = [
  "iceoryx2-bb-concurrency",
  "iceoryx2-bb-container",
@@ -1405,7 +1417,7 @@ dependencies = [
 [[package]]
 name = "iceoryx2-log"
 version = "0.10.0"
-source = "git+https://github.com/cerulion-inc/iceoryx2?rev=2ad707a8b855c4fde4e7ea1f21505fbda64922ed#2ad707a8b855c4fde4e7ea1f21505fbda64922ed"
+source = "git+https://github.com/cerulion-inc/iceoryx2?rev=052adfe2bcb2bcc880fd412ffcd5ec1f959617df#052adfe2bcb2bcc880fd412ffcd5ec1f959617df"
 dependencies = [
  "iceoryx2-log-types",
  "iceoryx2-pal-concurrency-sync",
@@ -1414,22 +1426,22 @@ dependencies = [
 [[package]]
 name = "iceoryx2-log-types"
 version = "0.10.0"
-source = "git+https://github.com/cerulion-inc/iceoryx2?rev=2ad707a8b855c4fde4e7ea1f21505fbda64922ed#2ad707a8b855c4fde4e7ea1f21505fbda64922ed"
+source = "git+https://github.com/cerulion-inc/iceoryx2?rev=052adfe2bcb2bcc880fd412ffcd5ec1f959617df#052adfe2bcb2bcc880fd412ffcd5ec1f959617df"
 
 [[package]]
 name = "iceoryx2-pal-concurrency-sync"
 version = "0.10.0"
-source = "git+https://github.com/cerulion-inc/iceoryx2?rev=2ad707a8b855c4fde4e7ea1f21505fbda64922ed#2ad707a8b855c4fde4e7ea1f21505fbda64922ed"
+source = "git+https://github.com/cerulion-inc/iceoryx2?rev=052adfe2bcb2bcc880fd412ffcd5ec1f959617df#052adfe2bcb2bcc880fd412ffcd5ec1f959617df"
 
 [[package]]
 name = "iceoryx2-pal-configuration"
 version = "0.10.0"
-source = "git+https://github.com/cerulion-inc/iceoryx2?rev=2ad707a8b855c4fde4e7ea1f21505fbda64922ed#2ad707a8b855c4fde4e7ea1f21505fbda64922ed"
+source = "git+https://github.com/cerulion-inc/iceoryx2?rev=052adfe2bcb2bcc880fd412ffcd5ec1f959617df#052adfe2bcb2bcc880fd412ffcd5ec1f959617df"
 
 [[package]]
 name = "iceoryx2-pal-os-api"
 version = "0.10.0"
-source = "git+https://github.com/cerulion-inc/iceoryx2?rev=2ad707a8b855c4fde4e7ea1f21505fbda64922ed#2ad707a8b855c4fde4e7ea1f21505fbda64922ed"
+source = "git+https://github.com/cerulion-inc/iceoryx2?rev=052adfe2bcb2bcc880fd412ffcd5ec1f959617df#052adfe2bcb2bcc880fd412ffcd5ec1f959617df"
 dependencies = [
  "bindgen",
  "cc",
@@ -1440,7 +1452,7 @@ dependencies = [
 [[package]]
 name = "iceoryx2-pal-posix"
 version = "0.10.0"
-source = "git+https://github.com/cerulion-inc/iceoryx2?rev=2ad707a8b855c4fde4e7ea1f21505fbda64922ed#2ad707a8b855c4fde4e7ea1f21505fbda64922ed"
+source = "git+https://github.com/cerulion-inc/iceoryx2?rev=052adfe2bcb2bcc880fd412ffcd5ec1f959617df#052adfe2bcb2bcc880fd412ffcd5ec1f959617df"
 dependencies = [
  "bindgen",
  "cc",
@@ -1453,7 +1465,7 @@ dependencies = [
 [[package]]
 name = "iceoryx2-pal-print"
 version = "0.10.0"
-source = "git+https://github.com/cerulion-inc/iceoryx2?rev=2ad707a8b855c4fde4e7ea1f21505fbda64922ed#2ad707a8b855c4fde4e7ea1f21505fbda64922ed"
+source = "git+https://github.com/cerulion-inc/iceoryx2?rev=052adfe2bcb2bcc880fd412ffcd5ec1f959617df#052adfe2bcb2bcc880fd412ffcd5ec1f959617df"
 dependencies = [
  "iceoryx2-pal-posix",
 ]
@@ -1761,16 +1773,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "libloading"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1832accd5a4ca2795ace4d05d15c4039be15b62d3b950eff99746a990e3cc10"
-dependencies = [
- "cfg-if",
- "windows-link",
-]
-
-[[package]]
 name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1877,8 +1879,9 @@ dependencies = [
 
 [[package]]
 name = "native_ros2_messages"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
+ "cerulion_codegen",
  "cerulion_core",
 ]
 
@@ -3040,7 +3043,7 @@ version = "72.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d53d2428934c46277fafd2d41e39357595aa1e47954c75db2b14ed90632f3cc"
 dependencies = [
- "libloading 0.9.1",
+ "libloading",
  "rustversion",
  "stabby-abi",
 ]
@@ -4229,7 +4232,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "349995da59f172bbc8c257fe16d91882f484036ed2c549a1d102fca5a1aa42e8"
 dependencies = [
  "git-version",
- "libloading 0.8.9",
+ "libloading",
  "serde",
  "stabby",
  "tracing",
@@ -4356,7 +4359,7 @@ dependencies = [
  "humantime",
  "lazy_static",
  "libc",
- "libloading 0.8.9",
+ "libloading",
  "pnet_datalink",
  "schemars 1.2.3",
  "serde",

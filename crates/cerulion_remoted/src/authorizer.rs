@@ -26,6 +26,8 @@
 //! | `estop-status` | Normal | `CAP_OBSERVE` and role `VIEWER` or higher: read the e-stop latch. |
 //! | `topic-publish` / `service-call` | Normal | `CAP_TELEOP` AND role ≥ `OPERATOR`: act on the robot's shared memory (`act_verbs`). |
 //! | `topic-snapshot` / `topic-echo-once` | Normal | `CAP_OBSERVE` (role ≥ `VIEWER`): read one frame. |
+//! | `acquire-lease` / `renew-lease` / `release-lease` | Normal | `CAP_TELEOP` AND role ≥ `OPERATOR`: control lease lifecycle (preemption in `acquire-lease` additionally requires `OWNER`). |
+//! | `lease-status` | Normal | `CAP_OBSERVE` (role ≥ `VIEWER`): read the current control lease state. |
 //! | *any other* | — | **DENY** (deny-by-default; an unclassified verb is refused, never fail-open — a new mutating verb must be classified here). |
 //!
 //! Before the class is consulted, a key whose access is
@@ -151,6 +153,16 @@ fn classify_verb(verb: &str) -> Option<VerbClass> {
             required_caps: Scope::CAP_OBSERVE,
             max_role: Role::VIEWER,
         }),
+        verbs::ACQUIRE_LEASE | verbs::RENEW_LEASE | verbs::RELEASE_LEASE => {
+            VerbClass::Normal(AccessRequirement {
+                required_caps: Scope::CAP_TELEOP,
+                max_role: Role::OPERATOR,
+            })
+        }
+        verbs::LEASE_STATUS => VerbClass::Normal(AccessRequirement {
+            required_caps: Scope::CAP_OBSERVE,
+            max_role: Role::VIEWER,
+        }),
         _ => return None,
     })
 }
@@ -191,10 +203,22 @@ pub enum AcceptDecision {
 /// ONE lock ([`SharedTrust::snapshot_for_key`], or
 /// [`SharedTrust::snapshot_row_for_key`] for a NonCloud verb) so it never observes
 /// a torn view.
+#[cfg(any(test, feature = "test-seam"))]
+pub(crate) type EngageAuthzHoldForTest = Arc<
+    std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            std::sync::mpsc::Receiver<()>,
+        )>,
+    >,
+>;
+
 #[derive(Debug)]
 pub struct PairingAuthorizer {
     shared: SharedTrust,
     shell_policy: Option<Arc<ShellPolicy>>,
+    #[cfg(any(test, feature = "test-seam"))]
+    hold_engage_authz_for_test: Option<EngageAuthzHoldForTest>,
 }
 
 impl PairingAuthorizer {
@@ -213,7 +237,19 @@ impl PairingAuthorizer {
         PairingAuthorizer {
             shared,
             shell_policy: None,
+            #[cfg(any(test, feature = "test-seam"))]
+            hold_engage_authz_for_test: None,
         }
+    }
+
+    /// Test seam: hold the next `engage-estop` authorization before verb entry.
+    #[cfg(any(test, feature = "test-seam"))]
+    pub(crate) fn with_hold_engage_authz_for_test(
+        mut self,
+        hold: Option<EngageAuthzHoldForTest>,
+    ) -> Self {
+        self.hold_engage_authz_for_test = hold;
+        self
     }
 
     /// Attach the same durable policy handle used by the owner setting verb.
@@ -224,6 +260,19 @@ impl PairingAuthorizer {
 
     /// Authorize one `(caller, verb)` against identity, scope and live policy.
     pub fn authorize_verb(&self, caller: &CallerIdentity, verb: &str) -> AuthzDecision {
+        #[cfg(any(test, feature = "test-seam"))]
+        if verb == verbs::ENGAGE_ESTOP {
+            if let Some(hold) = &self.hold_engage_authz_for_test {
+                let pair = hold
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some((entered, release)) = pair {
+                    let _ = entered.send(());
+                    let _ = release.recv();
+                }
+            }
+        }
         let decision = self.authorize_identity_scope(caller, verb);
         if matches!(decision, AuthzDecision::Allow)
             && matches!(verb, verbs::SHELL | verbs::EXEC)
@@ -700,6 +749,28 @@ mod tests {
             Some(VerbClass::Normal(AccessRequirement {
                 required_caps: Scope::CAP_TELEOP,
                 max_role: Role::OPERATOR,
+            }))
+        );
+        // Control lease verbs.
+        for v in [
+            verbs::ACQUIRE_LEASE,
+            verbs::RENEW_LEASE,
+            verbs::RELEASE_LEASE,
+        ] {
+            assert_eq!(
+                classify_verb(v),
+                Some(VerbClass::Normal(AccessRequirement {
+                    required_caps: Scope::CAP_TELEOP,
+                    max_role: Role::OPERATOR,
+                })),
+                "{v} should be teleop-class"
+            );
+        }
+        assert_eq!(
+            classify_verb(verbs::LEASE_STATUS),
+            Some(VerbClass::Normal(AccessRequirement {
+                required_caps: Scope::CAP_OBSERVE,
+                max_role: Role::VIEWER,
             }))
         );
         // Deny-by-default for anything else.

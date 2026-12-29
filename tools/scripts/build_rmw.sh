@@ -11,7 +11,7 @@
 #
 # Usage: build_rmw.sh DISTRO REPO_ROOT OUT_DIR
 #
-# DISTRO is a ROS 2 distro name (jazzy, lyrical). Writes
+# DISTRO is a ROS 2 distro name (jazzy, lyrical, humble). Writes
 # OUT_DIR/librmw_cerulion.so, OUT_DIR/librmw_cerulion.so.evidence.txt (file,
 # ldd, NEEDED, symbol counts, sha256), OUT_DIR/cargo-build.log and
 # OUT_DIR/build-env.txt, and prints the library path on success.

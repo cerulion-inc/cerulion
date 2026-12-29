@@ -1,0 +1,16 @@
+[package]
+name = "cerulion_pynode_parity_custom"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "AGPL-3.0-only"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+cerulion_pynode = { path = "../../../../../crates/cerulion_pynode" }

@@ -414,7 +414,7 @@ pub struct MappedPausePage {
     ptr: *mut PausePage,
     name: std::ffi::CString,
     name_str: String,
-    owns_name: bool,
+    owns_name: std::sync::atomic::AtomicBool,
 }
 
 // SAFETY: the mapped object is a `PausePage` (atomics plus two fields written once
@@ -442,7 +442,7 @@ impl MappedPausePage {
             ptr,
             name,
             name_str,
-            owns_name: true,
+            owns_name: std::sync::atomic::AtomicBool::new(true),
         })
     }
 
@@ -485,7 +485,7 @@ impl MappedPausePage {
             ptr,
             name,
             name_str,
-            owns_name: false,
+            owns_name: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -509,6 +509,23 @@ impl MappedPausePage {
             Err(e) => e.err.kind() != std::io::ErrorKind::NotFound,
         }
     }
+
+    /// Unlink the POSIX SHM name if this handle owns it.
+    ///
+    /// Idempotent: calling this more than once (or dropping the handle
+    /// afterwards) unlinks the name at most once. Existing mappings in this
+    /// process or in peers stay valid until they unmap.
+    ///
+    /// Call this at run teardown when an `Arc<MappedPausePage>` is also
+    /// retained by a process-global singleton (such as `TransportManager`'s
+    /// clock) whose `Drop` never runs on process exit.
+    pub fn unlink_name(&self) {
+        if self.owns_name.swap(false, Ordering::AcqRel) {
+            // Removes the NAME only: any live mapping survives until its own
+            // munmap.
+            unlink(&self.name);
+        }
+    }
 }
 
 impl std::ops::Deref for MappedPausePage {
@@ -524,7 +541,7 @@ impl std::fmt::Debug for MappedPausePage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MappedPausePage")
             .field("name", &self.name_str)
-            .field("owns_name", &self.owns_name)
+            .field("owns_name", &self.owns_name.load(Ordering::Relaxed))
             .finish()
     }
 }
@@ -536,11 +553,7 @@ impl Drop for MappedPausePage {
         unsafe {
             unmap(self.ptr as *mut std::ffi::c_void, PAUSE_PAGE_BYTES);
         }
-        if self.owns_name {
-            // Removes the NAME only: a peer's live mapping survives until its own
-            // munmap.
-            unlink(&self.name);
-        }
+        self.unlink_name();
     }
 }
 
@@ -733,28 +746,42 @@ mod tests {
     /// The run clock never steps backwards while another thread pauses and resumes
     /// the run as fast as it can: a read that began before a pause must not return a
     /// time later than the value the pause froze.
+    ///
+    /// The reader runs until both sides have done a fixed amount of work since it
+    /// began, not for a fixed time: a loaded host can schedule either thread late, and
+    /// the monotonic check proves nothing without racing flips and racing reads. The
+    /// toggler keeps flipping until the reader is done, so every read races.
     #[test]
     fn the_run_clock_is_monotonic_under_racing_pauses_and_resumes() {
+        use std::sync::atomic::AtomicU64;
+        // Enough racing flips to put many reads on both sides of a transition.
+        const RACING_FLIPS: u64 = 100_000;
+        const RACING_READS: u64 = 100_000;
+        // Stops a toggler that never runs; a normal run ends on the two counts.
+        const BACKSTOP: Duration = Duration::from_secs(30);
         let t = tag("race");
         let owner = std::sync::Arc::new(MappedPausePage::create_owned(&t).expect("create"));
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flips = std::sync::Arc::new(AtomicU64::new(0));
         let toggler = {
             let page = std::sync::Arc::clone(&owner);
             let stop = std::sync::Arc::clone(&stop);
+            let flips = std::sync::Arc::clone(&flips);
             std::thread::spawn(move || {
-                let mut flips = 0u64;
                 while !stop.load(Ordering::Relaxed) {
                     page.pause();
                     page.resume();
-                    flips += 1;
+                    flips.fetch_add(1, Ordering::Relaxed);
                 }
-                flips
             })
         };
+        let flips_before = flips.load(Ordering::Relaxed);
         let mut last = owner.run_clock_ns();
-        let deadline = std::time::Instant::now() + Duration::from_millis(300);
+        let started = std::time::Instant::now();
         let mut reads = 0u64;
-        while std::time::Instant::now() < deadline {
+        while (reads < RACING_READS || flips.load(Ordering::Relaxed) - flips_before < RACING_FLIPS)
+            && started.elapsed() < BACKSTOP
+        {
             let now = owner.run_clock_ns();
             assert!(
                 now >= last,
@@ -764,10 +791,11 @@ mod tests {
             reads += 1;
         }
         stop.store(true, Ordering::Relaxed);
-        let flips = toggler.join().expect("toggler");
+        toggler.join().expect("toggler");
+        let racing_flips = flips.load(Ordering::Relaxed) - flips_before;
         assert!(
-            flips > 0 && reads > 0,
-            "both sides ran: {flips} flips, {reads} reads"
+            racing_flips >= RACING_FLIPS && reads >= RACING_READS,
+            "both sides ran: {racing_flips} racing flips, {reads} reads"
         );
     }
 
@@ -900,5 +928,42 @@ mod tests {
             PauseTransition::Changed,
             "the peer still maps it"
         );
+    }
+
+    #[test]
+    fn unlink_name_removes_the_shm_name_while_cloned_arc_mapping_stays_valid() {
+        let t = tag("unlink_arc");
+        let owner = std::sync::Arc::new(MappedPausePage::create_owned(&t).expect("create"));
+        let retained = std::sync::Arc::clone(&owner);
+        assert!(owner.name_is_live());
+        assert!(MappedPausePage::open_unowned(&t).is_ok());
+
+        owner.unlink_name();
+        // Idempotent second call must not panic or fail.
+        owner.unlink_name();
+        drop(owner);
+
+        // Even while `retained` (e.g. a process-global singleton clock) still
+        // holds an `Arc<MappedPausePage>`, the POSIX SHM name is gone.
+        let err = MappedPausePage::open_unowned(&t).expect_err("name must be unlinked");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}");
+        assert!(!retained.name_is_live());
+
+        // The retained mapping stays readable and writable until it drops.
+        assert_eq!(retained.pause(), PauseTransition::Changed);
+        assert_eq!(retained.resume(), PauseTransition::Changed);
+    }
+
+    #[test]
+    fn unowned_unlink_name_does_not_remove_the_owners_name() {
+        let t = tag("unowned_unlink");
+        let owner = MappedPausePage::create_owned(&t).expect("create");
+        let peer = MappedPausePage::open_unowned(&t).expect("open");
+        peer.unlink_name();
+        assert!(
+            owner.name_is_live(),
+            "an unowned peer must not unlink the owner's pause page"
+        );
+        assert!(MappedPausePage::open_unowned(&t).is_ok());
     }
 }

@@ -3,8 +3,11 @@
 //! caller passes the high-water marks it has persisted and stores the new ones
 //! after [`RollbackDecision::Apply`].
 
-use super::statement::{SignedTeamStatusList, SignedTeamTrustBundle, Verified};
+use sha2::{Digest, Sha256};
+
+use super::statement::{SignedTeamStatusList, SignedTeamTrustBundle, TeamTrustBundle, Verified};
 use super::TeamId;
+use crate::format::SignedPayload;
 use crate::PairingError;
 
 /// Whether a verified statement replaces what the node holds.
@@ -25,6 +28,25 @@ pub struct BundleHighWater {
     pub generation: u32,
     /// The installed bundle's issuance time, Unix nanoseconds.
     pub issued_at_ns: u64,
+    /// SHA-256 digest of the installed bundle's signing payload.
+    pub payload_digest: [u8; 32],
+}
+
+impl BundleHighWater {
+    /// The high-water mark for a verified bundle.
+    pub fn from_verified(bundle: &Verified<SignedTeamTrustBundle>) -> BundleHighWater {
+        let b = &bundle.get().bundle;
+        BundleHighWater {
+            team_id: b.team_id,
+            generation: b.generation,
+            issued_at_ns: b.issued_at_ns,
+            payload_digest: bundle_payload_digest(b),
+        }
+    }
+}
+
+fn bundle_payload_digest(bundle: &TeamTrustBundle) -> [u8; 32] {
+    Sha256::digest(bundle.signing_payload()).into()
 }
 
 /// The newest status list a node has applied for a team.
@@ -40,9 +62,10 @@ pub struct StatusHighWater {
 /// holds no bundle for any team yet).
 ///
 /// Ordered by (generation, issued_at): a higher generation applies; at the
-/// same generation a later issuance applies (the service reissues a bundle
-/// when a robot joins), the same issuance is [`RollbackDecision::NoChange`],
-/// and anything lower is refused. A bundle for another team is refused.
+/// same generation a later issuance applies; the same position with a matching
+/// payload digest is [`RollbackDecision::NoChange`], and with a different
+/// payload digest is refused; anything lower is refused. A bundle for another
+/// team is refused.
 pub fn decide_bundle(
     held: Option<&BundleHighWater>,
     candidate: &Verified<SignedTeamTrustBundle>,
@@ -58,7 +81,16 @@ pub fn decide_bundle(
     let have = (held.generation, held.issued_at_ns);
     match offered.cmp(&have) {
         core::cmp::Ordering::Greater => Ok(RollbackDecision::Apply),
-        core::cmp::Ordering::Equal => Ok(RollbackDecision::NoChange),
+        core::cmp::Ordering::Equal => {
+            if bundle_payload_digest(b) == held.payload_digest {
+                Ok(RollbackDecision::NoChange)
+            } else {
+                Err(PairingError::TeamBundleConflict {
+                    generation: b.generation,
+                    issued_at_ns: b.issued_at_ns,
+                })
+            }
+        }
         core::cmp::Ordering::Less if b.generation < held.generation => {
             Err(PairingError::TeamRollback {
                 what: "bundle generation",

@@ -5,12 +5,23 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use super::*;
 use crate::proto::{ProtoError, Refusal};
 // Test-only isolated transport; node code uses the public prelude.
 use cerulion_core::testing::TestTransport;
+
+/// On macOS, `UnixStream::pair` sets `FD_CLOEXEC` after `socketpair` returns.
+/// A child spawned in that window can inherit the socket, and a later drop of
+/// the peer then does not look like end of file. These tests create socket
+/// pairs and child processes under this lock so those two steps do not overlap.
+static PAIR_OR_SPAWN: RwLock<()> = RwLock::new(());
+
+fn socket_pair() -> (UnixStream, UnixStream) {
+    let _guard = PAIR_OR_SPAWN.read().unwrap_or_else(|e| e.into_inner());
+    UnixStream::pair().unwrap()
+}
 
 const F_0_5: [u8; 8] = [0, 0, 0, 0, 0, 0, 0xe0, 0x3f];
 const F_NEG_1: [u8; 8] = [0, 0, 0, 0, 0, 0, 0xf0, 0xbf];
@@ -213,7 +224,7 @@ fn a_target_sets_each_named_joint_and_a_refused_one_changes_nothing() {
 
 /// A link and the fake worker's end of its socket, with the hello sent and read.
 fn linked() -> (Link, UnixStream) {
-    let (ours, mut worker) = UnixStream::pair().unwrap();
+    let (ours, mut worker) = socket_pair();
     ours.set_nonblocking(true).unwrap();
     worker
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -333,7 +344,7 @@ fn a_bye_stops_the_run_and_end_of_file_without_one_is_fatal() {
 
 #[test]
 fn nothing_is_published_or_sent_before_the_hello() {
-    let (ours, mut worker) = UnixStream::pair().unwrap();
+    let (ours, mut worker) = socket_pair();
     ours.set_nonblocking(true).unwrap();
     worker.set_nonblocking(true).unwrap();
     let mut link = Link::new(ours);
@@ -403,7 +414,7 @@ fn rig() -> Rig {
     );
     let mut entry = MujocoWorldEntry::new();
     entry.init(ctx).unwrap();
-    let (ours, worker) = UnixStream::pair().unwrap();
+    let (ours, worker) = socket_pair();
     ours.set_nonblocking(true).unwrap();
     entry.inner.link = Some(Link::new(ours));
     Rig {
@@ -556,6 +567,33 @@ fn the_worker_starts_isolated_and_writes_no_bytecode() {
     let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
     let script = "nodes/mujoco_world/worker/world.py";
     assert_eq!(args, ["-B", "-I", script, "--scene", "s.xml", "--headless"]);
+    assert_eq!(cmd.get_program(), "py");
+}
+
+#[cfg(unix)]
+fn shell_child(script: &str) -> std::process::Child {
+    let _guard = PAIR_OR_SPAWN.write().unwrap_or_else(|e| e.into_inner());
+    std::process::Command::new("sh")
+        .args(["-c", script])
+        .spawn()
+        .unwrap()
+}
+
+#[test]
+fn stopping_reports_a_worker_that_exits_nonzero_or_by_a_signal() {
+    let grace = Duration::from_secs(5);
+    worker::stop(shell_child("exit 0"), grace).unwrap();
+    for script in ["exit 3", "kill -9 $$"] {
+        let child = shell_child(script);
+        let err = worker::stop(child, grace).unwrap_err();
+        assert!(err.to_string().contains("exited with"), "{script}: {err}");
+    }
+}
+
+#[test]
+fn stopping_reports_a_worker_it_had_to_kill() {
+    let err = worker::stop(shell_child("exec sleep 30"), Duration::from_millis(100)).unwrap_err();
+    assert!(err.to_string().contains("was killed"), "{err}");
 }
 
 #[test]
