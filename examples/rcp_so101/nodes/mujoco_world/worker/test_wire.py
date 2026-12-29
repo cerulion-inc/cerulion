@@ -71,6 +71,10 @@ class Setpoints(unittest.TestCase):
             data = b"\x14\x00\x00\x00S\x02\x00" + bad + b"\x01" + F_0_5
             with self.assertRaises(wire.ProtocolError, msg=bad):
                 wire.SetpointReader(3).feed(data)
+        # A finite entry before the bad one is still refused with the whole frame.
+        data = b"\x14\x00\x00\x00S\x02\x00" + F_0_5 + b"\x01" + bytes([0, 0, 0, 0, 0, 0, 0xF8, 0x7F])
+        with self.assertRaises(wire.ProtocolError):
+            wire.SetpointReader(3).feed(data)
 
     def test_a_broken_frame_is_refused(self):
         cases = [

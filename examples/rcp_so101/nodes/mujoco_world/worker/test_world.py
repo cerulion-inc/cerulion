@@ -7,7 +7,6 @@ Run from the workspace root:
 """
 
 import json
-import math
 import os
 import socket
 import struct
@@ -157,43 +156,6 @@ class HeadlessRun(unittest.TestCase):
         self.assertAlmostEqual(pan[-1], 0.5, delta=0.02)
         self.assertEqual(proc.returncode, 0)
 
-    def test_a_non_finite_setpoint_frame_ends_the_worker_with_exit_2(self):
-        ours, theirs = socket.socketpair()
-        ours.settimeout(30)
-        proc = subprocess.Popen(
-            [sys.executable, "-B", "-I", "nodes/mujoco_world/worker/world.py", "--scene", "scene/kitchen.xml",
-             "--urdf", "body/robot.urdf", "--front-camera", "front", "--wrist-camera", "wrist_cam", "--headless"],
-            stdin=theirs, stdout=theirs, stderr=subprocess.PIPE, cwd=WORKSPACE)
-        theirs.close()
-        kinds = []
-        pan, lift = [], []
-        try:
-            kind, _ = read_frame(ours)
-            self.assertEqual(kind, "H")
-            # shoulder_pan to 0.5, then a frame pairing NaN on joint 0 with 0.5 on shoulder_lift.
-            ours.sendall(b"\x0b\x00\x00\x00S\x01\x00" + struct.pack("<d", 0.5))
-            body = b"\x02\x00" + struct.pack("<d", float("nan")) + b"\x01" + struct.pack("<d", 0.5)
-            ours.sendall(struct.pack("<IB", len(body) + 1, ord("S")) + body)
-            while True:
-                try:
-                    kind, frame = read_frame(ours)
-                except AssertionError:
-                    break
-                kinds.append(kind)
-                if kind == "J":
-                    pan.append(struct.unpack_from("<d", frame, 9)[0])
-                    lift.append(struct.unpack_from("<d", frame, 9 + 24)[0])
-        finally:
-            ours.close()
-            err = proc.stderr.read().decode()
-            proc.stderr.close()
-            proc.wait(10)
-        self.assertNotIn("B", kinds)
-        self.assertEqual(proc.returncode, 2, err)
-        self.assertIn("not finite", err)
-        self.assertTrue(pan)
-        self.assertTrue(all(math.isfinite(x) for x in pan + lift))
-        self.assertAlmostEqual(lift[-1], lift[0], delta=0.05)
 
 if __name__ == "__main__":
     unittest.main()
