@@ -385,9 +385,45 @@ impl ServerHandler for RcpServer {
         let Some(host) = self.tools.as_ref() else {
             return Err(ErrorData::invalid_params("this server has no tools", None));
         };
-        let caller = remote_caller(&context)?;
-        let estop_gen = remote_estop_gen(&context)?;
-        let lease = remote_lease(&context, || host.stamp_arrival())?;
+        let is_estop = request.name == crate::tools::ESTOP_TOOL;
+        let caller = match remote_caller(&context) {
+            Ok(caller) => caller,
+            Err(error) if is_estop => {
+                tracing::warn!(
+                    error = %error.message,
+                    "ignoring malformed or repeated caller header on estop"
+                );
+                context
+                    .extensions
+                    .get::<hyper::http::request::Parts>()
+                    .and_then(|parts| parts.extensions.get::<crate::http::HttpPeer>())
+                    .filter(|peer| !peer.0.ip().is_loopback())
+                    .map(|_| "http:remote".to_string())
+            }
+            Err(error) => return Err(error),
+        };
+        let estop_gen = match remote_estop_gen(&context) {
+            Ok(estop_gen) => estop_gen,
+            Err(error) if is_estop => {
+                tracing::warn!(
+                    error = %error.message,
+                    "ignoring malformed or repeated e-stop generation header on estop"
+                );
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        let lease = match remote_lease(&context, || host.stamp_arrival()) {
+            Ok(lease) => lease,
+            Err(error) if is_estop => {
+                tracing::warn!(
+                    error = %error.message,
+                    "ignoring malformed or repeated control-lease header on estop"
+                );
+                None
+            }
+            Err(error) => return Err(error),
+        };
         let result = scope_tool_call(
             caller,
             estop_gen,
