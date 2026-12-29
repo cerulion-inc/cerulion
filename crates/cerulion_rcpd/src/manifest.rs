@@ -347,13 +347,18 @@ fn resolve_body(
 }
 
 impl RcpManifest {
-    /// Parse manifest text without resolving version-specific sources.
+    /// Parse manifest text without reading external files.
+    ///
+    /// A `driver` section is resolved and validated as under RCP 2
+    /// ([`Self::load_settings`]), replacing the default `journal` topics
+    /// before checking the manifest surface.
     ///
     /// # Errors
     ///
     /// The parser's message when the text is not a valid manifest.
     pub fn parse(yaml: &str) -> Result<Self, String> {
-        let manifest = Self::parse_yaml(yaml)?;
+        let mut manifest = Self::parse_yaml(yaml)?;
+        manifest.resolve_driver(yaml, Rcp::V2)?;
         manifest.check_surface()?;
         Ok(manifest)
     }

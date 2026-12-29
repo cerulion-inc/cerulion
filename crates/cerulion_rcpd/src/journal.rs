@@ -494,13 +494,23 @@ struct Pending {
     reply: oneshot::Sender<Result<Value, JournalError>>,
 }
 
+struct StatePort {
+    name: String,
+    topic: String,
+    subscriber: CerulionSubscriber,
+    /// Instant captured before the previous successful drain of `subscriber`
+    /// began (initially before `subscriber` was created). Any frame drained
+    /// now could have been buffered since then.
+    previous_drain: Instant,
+}
+
 struct Ports {
     manager: Arc<TransportManager>,
     calls_topic: String,
     results_topic: String,
     calls: CerulionPublisher,
     results: CerulionSubscriber,
-    state: Vec<(String, String, CerulionSubscriber)>,
+    state: Vec<StatePort>,
     newest: NewestState,
     latch: Arc<AtomicBool>,
     pending: BTreeMap<u64, Pending>,
@@ -626,6 +636,14 @@ pub(crate) fn drain_stamped_strings(
     subscriber: &CerulionSubscriber,
     topic: &str,
 ) -> Vec<StampedString> {
+    drain_stamped_strings_checked(subscriber, topic).0
+}
+
+/// [`drain_stamped_strings`], also reporting whether `try_receive` succeeded.
+fn drain_stamped_strings_checked(
+    subscriber: &CerulionSubscriber,
+    topic: &str,
+) -> (Vec<StampedString>, bool) {
     let mut out = Vec::new();
     let read = subscriber.try_receive(|message| {
         if message.header().schema_hash != RosString::SCHEMA_HASH {
@@ -641,10 +659,14 @@ pub(crate) fn drain_stamped_strings(
             Err(reason) => tracing::warn!(topic, %reason, "dropped a malformed frame"),
         }
     });
-    if let Err(e) = read {
-        tracing::warn!(topic, error = %e, "receive failed");
-    }
-    out
+    let ok = match read {
+        Ok(_) => true,
+        Err(e) => {
+            tracing::warn!(topic, error = %e, "receive failed");
+            false
+        }
+    };
+    (out, ok)
 }
 
 impl Ports {
@@ -660,11 +682,14 @@ impl Ports {
         let results = manager.create_subscriber(&config.results_topic)?;
         let mut state_ports = Vec::new();
         for entry in state {
-            state_ports.push((
-                entry.name.clone(),
-                entry.topic.clone(),
-                manager.create_subscriber(&entry.topic)?,
-            ));
+            let previous_drain = Instant::now();
+            let subscriber = manager.create_subscriber(&entry.topic)?;
+            state_ports.push(StatePort {
+                name: entry.name.clone(),
+                topic: entry.topic.clone(),
+                subscriber,
+                previous_drain,
+            });
         }
         let ports = Self {
             manager: Arc::clone(manager),
@@ -822,18 +847,24 @@ impl Ports {
     }
 
     fn refresh_state(&mut self) {
-        for (name, topic, subscriber) in &self.state {
-            if let Some(frame) = drain_stamped_strings(subscriber, topic).pop() {
-                let arrived = Instant::now();
+        for port in &mut self.state {
+            let started = Instant::now();
+            let (mut frames, ok) = drain_stamped_strings_checked(&port.subscriber, &port.topic);
+            let arrived = port.previous_drain;
+            if ok {
+                port.previous_drain = started;
+            }
+            if let Some(frame) = frames.pop() {
                 // Private frames and queued frames from a retired publisher must
                 // never become public when the producer's exclusion disappears.
                 // The refresh loop never waits for a marker being torn down.
-                let local_scope = self
-                    .manager
-                    .retain_local_topic_scope(topic, cerulion_core::transport::TeardownWait::Never);
+                let local_scope = self.manager.retain_local_topic_scope(
+                    &port.topic,
+                    cerulion_core::transport::TeardownWait::Never,
+                );
                 let remotely_visible =
                     self.manager
-                        .topic_publisher_nodes(topic)
+                        .topic_publisher_nodes(&port.topic)
                         .is_ok_and(|publishers| {
                             captured_state_visible(
                                 matches!(&local_scope, Ok(None)),
@@ -846,7 +877,7 @@ impl Ports {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .insert(
-                        name.clone(),
+                        port.name.clone(),
                         Some(StateFrame {
                             text: frame.text,
                             remotely_visible,
@@ -1094,5 +1125,75 @@ mod tests {
         assert!(decode_string(entry).is_err());
         let mut buf = vec![0u8; 64];
         assert!(decode_string(window(&mut buf, 1)).is_err());
+    }
+
+    #[test]
+    fn stalled_journal_drain_bounds_observation_freshness_by_previous_drain() {
+        // docs/rcp.md, Arm driver tools: `estop_clear` needs a driver
+        // observation received less than one second ago; a stalled journal
+        // must not make an old buffered frame look fresh at drain time.
+        let tag = format!("rcpd_journal_stale_drain_{}", std::process::id());
+        let mgr = TransportManager::init_for_test(
+            TransportConfig {
+                node_name: tag.clone(),
+                ..Default::default()
+            },
+            cerulion_core::testing::iceoryx_test_config(),
+        )
+        .expect("transport");
+        let config = JournalConfig {
+            calls_topic: format!("/{tag}/calls"),
+            results_topic: format!("/{tag}/results"),
+        };
+        let obs_topic = format!("/{tag}/observations");
+        let state = vec![crate::manifest::StateResource {
+            name: super::DRIVER_OBSERVATION.into(),
+            topic: obs_topic.clone(),
+        }];
+        let newest: super::NewestState = Arc::new(std::sync::Mutex::new(
+            std::collections::BTreeMap::from([(super::DRIVER_OBSERVATION.into(), None)]),
+        ));
+        let latch = Arc::new(AtomicBool::new(false));
+        let mut ports =
+            super::Ports::open(&mgr, &config, &state, latch, newest.clone()).expect("ports");
+        let mut publisher = mgr
+            .create_publisher_simple(
+                &obs_topic,
+                cerulion_core::wire::MaxSliceLen::const_new(1024),
+            )
+            .expect("publisher");
+        let send = |publisher: &mut cerulion_core::CerulionPublisher, text: &str| {
+            let mut proxy = publisher.loan_proxy::<RosString>().expect("loan");
+            proxy.set_data(text).expect("set");
+            drop(proxy);
+        };
+        let arrived = || {
+            newest
+                .lock()
+                .unwrap()
+                .get(super::DRIVER_OBSERVATION)
+                .and_then(|entry| entry.as_ref())
+                .expect("observation frame")
+                .arrived
+        };
+
+        ports.refresh_state();
+        send(&mut publisher, r#"{"seq":1}"#);
+        std::thread::sleep(DRIVER_FRESHNESS + Duration::from_millis(50));
+        ports.refresh_state();
+        let stops = Arc::new(Stops::default());
+        assert_eq!(
+            arm_gate(&clear(arrived(), &stops), false, Instant::now()),
+            ArmGate::Stale,
+            "a frame buffered across a stall longer than DRIVER_FRESHNESS must be stale"
+        );
+
+        send(&mut publisher, r#"{"seq":2}"#);
+        ports.refresh_state();
+        assert_eq!(
+            arm_gate(&clear(arrived(), &stops), false, Instant::now()),
+            ArmGate::Publish,
+            "a later frame drained after a prompt gap must be fresh"
+        );
     }
 }
