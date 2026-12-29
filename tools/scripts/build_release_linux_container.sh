@@ -97,7 +97,7 @@ cargo build $profile_flag --locked "${packages[@]}" --target "$target"
 # shellcheck disable=SC2086
 cargo build $profile_flag --locked -p cerulion_heaphook --target "$target"
 
-for artifact in cerulion cerulion-netd cerulion-connectd cerulion-remoted libcerulion_heaphook.so; do
+for artifact in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd libcerulion_heaphook.so; do
     [ -f "target/$target/$profile/$artifact" ] ||
         die "the build left no target/$target/$profile/$artifact"
 done

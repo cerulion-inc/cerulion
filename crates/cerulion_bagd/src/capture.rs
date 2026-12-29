@@ -115,6 +115,8 @@ pub(crate) struct CaptureJob {
     pub record_coverage: Vec<u8>,
     /// Chunk ceiling, mirrored from the recorder's config.
     pub chunk_max_bytes: usize,
+    /// Chunk compression mode, mirrored from the recorder's config.
+    pub compression: cerulion_bag::ChunkCompression,
     /// The node state to resume from, when the retention had one to give.
     ///
     /// `None` is a real and ordinary answer — see
@@ -442,6 +444,7 @@ fn write_capture(job: CaptureJob) -> Result<CaptureStats, String> {
     }
     let cfg = BagWriterConfig {
         chunk_max_bytes: job.chunk_max_bytes,
+        compression: job.compression,
         library: FLASHBACK_LIBRARY.to_string(),
         ..Default::default()
     };

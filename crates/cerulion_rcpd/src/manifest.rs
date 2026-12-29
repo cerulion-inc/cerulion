@@ -294,6 +294,27 @@ pub struct RobotIdentity {
     pub nodes: Vec<DeclaredNode>,
 }
 
+/// Accepts only manifest-relative paths across platforms, rejecting roots and
+/// Windows drive or UNC prefixes while keeping ordinary relative names
+/// (including Unix filenames that contain an internal backslash).
+fn is_relative_body_path(raw: &str) -> bool {
+    if raw.trim().is_empty() {
+        return false;
+    }
+    let bytes = raw.as_bytes();
+    if bytes.starts_with(b"\\")
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+    {
+        return false;
+    }
+    !Path::new(raw).components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::Prefix(_) | std::path::Component::RootDir
+        )
+    })
+}
+
 fn resolve_body(
     path: &Path,
     base: &Path,
@@ -310,10 +331,7 @@ fn resolve_body(
     if let Some(section) = section {
         let paths: BodyPaths = serde_yaml::from_value(section)
             .map_err(|e| body_error(path, format!("`body` requires card and urdf paths: {e}")))?;
-        if [&paths.card, &paths.urdf]
-            .iter()
-            .any(|s| s.trim().is_empty() || Path::new(s).is_absolute())
-        {
+        if !is_relative_body_path(&paths.card) || !is_relative_body_path(&paths.urdf) {
             return Err(body_error(
                 path,
                 "`body.card` and `body.urdf` must be relative file paths",
@@ -322,6 +340,14 @@ fn resolve_body(
         return BodyView::load(base, &paths.card, &paths.urdf).map(Some);
     }
 
+    // A dangling link named `body` hides both default files, which would
+    // otherwise look absent and start without a Body.
+    let body_dir = base.join("body");
+    if std::fs::symlink_metadata(&body_dir).is_ok_and(|meta| meta.file_type().is_symlink())
+        && std::fs::metadata(&body_dir).is_err()
+    {
+        return Err(body_error(&body_dir, "cannot read"));
+    }
     // A link counts as present even when its target is gone, so a broken
     // link fails the load instead of starting without a Body.
     let exists = |name| {
@@ -470,6 +496,23 @@ impl RcpManifest {
             body: body.map(Arc::new),
             driver,
         })
+    }
+
+    /// Whether a failed RCP 2 load should still be the operator-clear refusal.
+    ///
+    /// Loads the manifest without its Body sources, as main does. True only
+    /// when that load succeeds and `limits.estop_clear` is `operator`.
+    /// Agent mode returns false after reading the manifest and does not
+    /// resolve the graph.
+    pub fn operator_clear_without_body(path: &Path) -> bool {
+        let Ok((_, manifest)) = Self::read(path) else {
+            return false;
+        };
+        if manifest.limits.estop_clear != EstopClear::Operator {
+            return false;
+        }
+        let base = path.parent().unwrap_or_else(|| Path::new(""));
+        manifest.resolve(base).is_ok()
     }
 
     fn resolve_driver(&mut self, text: &str, rcp: Rcp) -> Result<Option<DriverConfig>, String> {

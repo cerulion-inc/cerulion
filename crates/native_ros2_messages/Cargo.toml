@@ -61,7 +61,7 @@ cerulion_core = { workspace = true }
 # would resolve through the local dep and the user's crate would still break.
 
 [build-dependencies]
-cerulion_core = { workspace = true }
+cerulion_codegen = { workspace = true }
 
 # Dev-dependencies — used only by tests/roundtrip_test.rs.
 # `paste` lets the per-schema `roundtrip!` macro construct unique `#[test]`

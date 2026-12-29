@@ -7,7 +7,7 @@ const ROBOT: &str = r#"<robot name="arm"/>"#;
 const URDF_ASSET: &str = "assets/so_arm100/Simulation/SO101/so101_new_calib.urdf";
 const PIN: &str = "d16cc6f0dcfa316016f58c136e97481eab0244486a4b2cb0b666ca985d563fb7";
 // Independently derived with Python hashlib and struct.pack from these file bytes.
-const DIGEST: &str = "30191488ea0dc76ae9202082a0c82767254fc013bd18d4788bfac5602e9aaa2a";
+const DIGEST: &str = "07334a4458c5434a1e46ff70674aa3b372aec3a3e5690335ae6910f1fe10c2b5";
 const FILES: &[(&str, &str)] = &[
     (MANIFEST, "robot: arm\ngraph: graphs/sim.yaml\n"),
     (GRAPH, "prefix: arm\nnodes:\n  - {id: arm, type: arm}\n"),
@@ -17,6 +17,9 @@ const FILES: &[(&str, &str)] = &[
     ("scene/kitchen.xml", "<mujoco/>\n"),
     ("sim/pyproject.toml", "[project]\nname = \"arm\"\n"),
     ("sim/uv.lock", "version = 1\n"),
+    ("Cargo.toml", "[workspace]\nmembers = [\"nodes/*\"]\n"),
+    ("Cargo.lock", "version = 4\n"),
+    (".cargo/config.toml", "[env]\n"),
 ];
 
 fn put(base: &Path, path: &str, contents: &str) {
@@ -87,17 +90,17 @@ fn confirmation_binds_the_bytes_already_parsed() {
     for (file, digest, reason) in [
         (
             MANIFEST,
-            "188843b7c8512157a071f8471549c27fb82f530f6180f7d8afbb0e5adbb76eb1",
+            "deec4b44f9897ac1d45edb22de4ac982062c4bb267d94e2e306326aa30999239",
             "manifest_changed",
         ),
         (
             GRAPH,
-            "8f03b76688bcad1924f5a599aa7e2ae74a4dafcb04aec1069ff63fad9aa23e26",
+            "6a9046e0bdbb7252e2a5d1e09c3c7950eb3158e780d6f873513edef76cbf6618",
             "graph_changed",
         ),
         (
             CARD,
-            "b019821a29100f91f5caf995ed84bc5ef6c242bc65a9a5d139b954edf111057c",
+            "6fbf8fbe0fa4f25ae378bb0f7fa25b06de2a37f9a630d5a48f943f372b947b0f",
             "robot_card_changed",
         ),
         (URDF, DIGEST, "urdf_unavailable"),
@@ -310,7 +313,7 @@ const ASSET_LOCK: &str = concat!(
     r#""Simulation/SO101/so101_new_calib.urdf":"d16cc6f0dcfa316016f58c136e97481eab0244486a4b2cb0b666ca985d563fb7"}}]}"#,
     "\n"
 );
-const ASSET_DIGEST: &str = "2a63c3258889d9bca1024bc1271fbf15acd2ac146f50d5c30b11217662e8c489";
+const ASSET_DIGEST: &str = "b3abb891e86b14730b377eebad5bd67dbf0be9dbf03020d458be84dbdaab0ff0";
 
 fn asset_fixture() -> tempfile::TempDir {
     let dir = fixture();
@@ -494,4 +497,225 @@ fn so101_release_list_matches_workspace() {
             "run the test with UPDATE_RELEASE_FIXTURES=1 to update the release list"
         );
     }
+}
+
+#[test]
+fn changing_a_workspace_build_input_unlists_the_workspace() {
+    // docs/rcp.md: Release-listed simulations.
+    let dir = fixture();
+    let base = dir.path();
+    let list = format!("arm {DIGEST}");
+    let read = || fingerprint(base, GRAPH, &[node("arm")]).unwrap();
+    assert_eq!(read().digest, DIGEST);
+    for path in ["Cargo.toml", "Cargo.lock"] {
+        let contents = fs::read_to_string(base.join(path)).unwrap();
+        put(base, path, &format!("{contents} "));
+        assert_eq!(
+            read().classify(&list, PIN),
+            Plan::Real("fixture_not_listed"),
+            "changed {path}"
+        );
+        put(base, path, &contents);
+        fs::remove_file(base.join(path)).unwrap();
+        assert!(matches!(
+            fingerprint(base, GRAPH, &[node("arm")]),
+            Err("fixture_entry_unavailable")
+        ));
+        put(base, path, &contents);
+    }
+    assert_plan(&load(base, MANIFEST, &format!("{list}\n")), None);
+}
+
+const BODY_MESH: &str = "body/assets/base.stl";
+const BODY_URDF_MESH: &str = "assets/so_arm100/Simulation/SO101/assets/base.stl";
+// Independently derived with Python hashlib: the pin of `MESH_BYTES`.
+const BODY_MESH_PIN: &str = "17cdb4bc1bfec74845b5652821699965997ab8100f9061da4db0f70ceacea7fa";
+
+fn body_copy_fixture() -> tempfile::TempDir {
+    let dir = asset_fixture();
+    let lock = ASSET_LOCK.replace(
+        r#""Simulation/SO101/so101_new_calib.urdf""#,
+        &format!(
+            r#""Simulation/SO101/assets/base.stl":"{BODY_MESH_PIN}","Simulation/SO101/so101_new_calib.urdf""#
+        ),
+    );
+    assert_ne!(lock, ASSET_LOCK);
+    put(dir.path(), ASSETS, &lock);
+    put(dir.path(), BODY_URDF_MESH, MESH_BYTES);
+    put(dir.path(), BODY_MESH, MESH_BYTES);
+    // The pinned URDF names the mesh, so the fetcher copies it to `body/assets/`.
+    let lock = fs::read_to_string(dir.path().join(ASSETS))
+        .unwrap()
+        .replace(PIN, URDF_WITH_MESH_PIN);
+    put(dir.path(), ASSETS, &lock);
+    put(dir.path(), URDF_ASSET, URDF_WITH_MESH);
+    put(dir.path(), URDF, URDF_WITH_MESH);
+    dir
+}
+
+const URDF_WITH_MESH: &str = r#"<robot name="arm"><link name="base"><visual><geometry><mesh filename="assets/base.stl"/></geometry></visual></link></robot>
+"#;
+// Independently derived with Python hashlib: the pin of `URDF_WITH_MESH`.
+const URDF_WITH_MESH_PIN: &str = "6f65a213028deee4500bff4d1ac9745a99c2803a8f259ab9e80218e57dea9363";
+
+#[test]
+fn a_listed_fixture_confirms_only_while_each_copied_body_mesh_holds_its_pin() {
+    // docs/rcp.md: Release-listed simulations.
+    let dir = body_copy_fixture();
+    let base = dir.path();
+    let digest = fingerprint(base, GRAPH, &[node("arm")]).unwrap().digest;
+    let list = format!("arm {digest}\n");
+    assert_plan(&load(base, MANIFEST, &list), None);
+    // One byte more, then the same length with other bytes.
+    put(base, BODY_MESH, &format!("{MESH_BYTES} "));
+    assert_plan(&load(base, MANIFEST, &list), Some("asset_changed"));
+    put(base, BODY_MESH, &MESH_BYTES.replace('b', "d"));
+    assert_plan(&load(base, MANIFEST, &list), Some("asset_changed"));
+    fs::remove_file(base.join(BODY_MESH)).unwrap();
+    fs::create_dir(base.join(BODY_MESH)).unwrap();
+    assert_plan(&load(base, MANIFEST, &list), Some("asset_unavailable"));
+    fs::remove_dir(base.join(BODY_MESH)).unwrap();
+    // The fetcher makes the copy, so a missing copy keeps the Body unconfirmed.
+    assert_plan(&load(base, MANIFEST, &list), Some("asset_unavailable"));
+    put(base, BODY_MESH, MESH_BYTES);
+    assert_plan(&load(base, MANIFEST, &list), None);
+    // The fetched original still decides too.
+    put(base, BODY_URDF_MESH, "edited");
+    assert_plan(&load(base, MANIFEST, &list), Some("asset_changed"));
+}
+
+#[test]
+fn only_the_meshes_the_pinned_urdf_names_need_a_body_copy() {
+    // docs/rcp.md: Release-listed simulations.
+    let dir = body_copy_fixture();
+    let base = dir.path();
+    let digest = fingerprint(base, GRAPH, &[node("arm")]).unwrap().digest;
+    let list = format!("arm {digest}\n");
+    assert_plan(&load(base, MANIFEST, &list), None);
+    // A URDF that names no mesh needs no copy.
+    let plain = asset_fixture();
+    let digest = fingerprint(plain.path(), GRAPH, &[node("arm")])
+        .unwrap()
+        .digest;
+    assert_plan(
+        &load(plain.path(), MANIFEST, &format!("arm {digest}\n")),
+        None,
+    );
+    // A mesh the lock does not pin cannot be checked.
+    put(
+        base,
+        URDF_ASSET,
+        &URDF_WITH_MESH.replace("assets/base.stl", "assets/other.stl"),
+    );
+    let fixture = fingerprint(base, GRAPH, &[node("arm")]).unwrap();
+    let urdf = fs::read(base.join(URDF_ASSET)).unwrap();
+    assert_eq!(fixture.body_copies(&urdf), Err("asset_unavailable"));
+}
+
+#[test]
+fn cargo_configuration_and_the_python_version_are_hashed_when_present() {
+    // docs/rcp.md: Release-listed simulations.
+    let dir = fixture();
+    let base = dir.path();
+    let read = || fingerprint(base, GRAPH, &[node("arm")]).unwrap().digest;
+    let listed = read();
+    assert_eq!(listed, DIGEST);
+    // The fixture has `.cargo/config.toml`; editing it changes the digest.
+    put(base, ".cargo/config.toml", "[env]\nX = 1\n");
+    let edited = read();
+    assert_ne!(edited, listed);
+    // An added legacy `.cargo/config` counts too.
+    put(base, ".cargo/config", "");
+    assert_ne!(read(), edited);
+    fs::remove_file(base.join(".cargo/config")).unwrap();
+    fs::remove_file(base.join(".cargo/config.toml")).unwrap();
+    fs::remove_dir(base.join(".cargo")).unwrap();
+    // A workspace without `.cargo/` still gets a digest.
+    let without = read();
+    assert_ne!(without, listed);
+    put(base, "sim/.python-version", "3.12\n");
+    assert_ne!(read(), without);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_copied_body_mesh_behind_a_symbolic_link_is_unavailable() {
+    // docs/rcp.md: Release-listed simulations.
+    let dir = body_copy_fixture();
+    let base = dir.path();
+    let digest = fingerprint(base, GRAPH, &[node("arm")]).unwrap().digest;
+    let list = format!("arm {digest}\n");
+    fs::remove_file(base.join(BODY_MESH)).unwrap();
+    std::os::unix::fs::symlink(base.join(BODY_URDF_MESH), base.join(BODY_MESH)).unwrap();
+    assert_plan(&load(base, MANIFEST, &list), Some("asset_unavailable"));
+    fs::remove_file(base.join(BODY_MESH)).unwrap();
+    put(base, BODY_MESH, MESH_BYTES);
+    fs::rename(base.join("body/assets"), base.join("elsewhere-assets")).unwrap();
+    std::os::unix::fs::symlink(base.join("elsewhere-assets"), base.join("body/assets")).unwrap();
+    assert_plan(&load(base, MANIFEST, &list), Some("asset_unavailable"));
+}
+
+#[test]
+fn mesh_names_map_to_the_copies_each_fetcher_makes() {
+    // SO-101: relative to the URDF's folder, copied to `body/<same path>`.
+    assert_eq!(
+        mesh_paths(
+            "assets/so_arm100/Simulation/SO101",
+            "assets/base_motor_holder_so101_v1.stl"
+        ),
+        Some((
+            "assets/so_arm100/Simulation/SO101/assets/base_motor_holder_so101_v1.stl".to_owned(),
+            "body/assets/base_motor_holder_so101_v1.stl".to_owned()
+        ))
+    );
+    // Panda: `package://` relative to the package folder, copied to `body/<path>`.
+    assert_eq!(
+        mesh_paths(
+            "assets/example_robot_data/robots/panda_description/urdf",
+            "package://example-robot-data/robots/panda_description/meshes/visual/link0.dae"
+        ),
+        Some((
+            "assets/example_robot_data/robots/panda_description/meshes/visual/link0.dae".to_owned(),
+            "body/meshes/visual/link0.dae".to_owned()
+        ))
+    );
+    // A name that leaves `assets/` is refused.
+    assert_eq!(
+        mesh_paths("assets/so_arm100/Simulation/SO101", "../../../../x.stl"),
+        None
+    );
+}
+
+#[test]
+fn the_mesh_list_comes_from_the_verified_urdf_and_lock_bytes() {
+    // docs/rcp.md: Release-listed simulations. Replacing the fetched URDF or
+    // `assets.lock` after they were read must not change which body mesh
+    // copies are required.
+    let dir = body_copy_fixture();
+    let base = dir.path();
+    let fixture = fingerprint(base, GRAPH, &[node("arm")]).unwrap();
+    let verified = fs::read(base.join(URDF_ASSET)).unwrap();
+    let copies = fixture.body_copies(&verified).unwrap();
+    assert_eq!(
+        copies.get(BODY_MESH).map(String::as_str),
+        Some(BODY_MESH_PIN)
+    );
+
+    // A mesh-free URDF on disk names no copy, but the verified bytes still do.
+    put(base, URDF_ASSET, ROBOT);
+    assert_eq!(fixture.body_copies(&verified).unwrap(), copies);
+    let mut room = MAX_ASSET_BYTES;
+    assert_eq!(
+        fixture.check_body_copies(base, &mut room, &verified),
+        Ok(())
+    );
+    fs::remove_file(base.join(BODY_MESH)).unwrap();
+    let mut room = MAX_ASSET_BYTES;
+    assert_eq!(
+        fixture.check_body_copies(base, &mut room, &verified),
+        Err("asset_unavailable")
+    );
+
+    // The fingerprint locates the URDF from the lock bytes it hashed.
+    assert_eq!(fixture.urdf_source, URDF_ASSET);
 }

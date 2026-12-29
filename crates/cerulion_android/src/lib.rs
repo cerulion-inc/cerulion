@@ -28,7 +28,7 @@ mod log;
 mod subscribe;
 
 /// Embedded runtime API and observable status types.
-pub use config::{LanAccessConfig, LogLevelConfig, RemoteRelay};
+pub use config::{LanAccessConfig, LogLevelConfig, RemoteRelay, RemoteTeleopConfig};
 /// Stable error-code constants.
 pub use error::{codes, EmbedError};
 /// TEST SEAM: install the logcat subscriber over a fake sink.

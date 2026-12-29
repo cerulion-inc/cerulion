@@ -7,9 +7,9 @@ publish = false
 
 # An app library that depends on a node crate the way an Android app does: as
 # a plain rlib with `default-features = false`. A build that does not also
-# select the node (`cargo build --workspace --exclude test_node_links_timer`)
-# compiles the node's C exports out of it; a plain workspace build selects both
-# and turns them back on. Built and inspected by
+# select the node (`cargo build -p test_node_links_host_app ...`)
+# compiles the node's C exports out of it; selecting the node directly turns
+# them back on. Built and inspected by
 # `crates/cerulion_cli_engine/tests/node_links_as_library_test.rs`.
 [lib]
 crate-type = ["cdylib", "rlib"]

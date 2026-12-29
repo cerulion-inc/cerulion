@@ -112,7 +112,7 @@ fn the_rclcpp_wall_timer_talker_is_named() {
     let (rout, _) = replay(&mut run, "talker", demo("talker"), &[], &log, "rep1");
     let v = verdict(&log);
     assert_eq!(v["verdict"], "diverged", "{v:#}");
-    assert_eq!(v["culprit"]["node"], "talker", "{v:#}");
+    assert_eq!(v["culprit"]["node"], "/talker", "{v:#}");
     assert_eq!(v["culprit"]["topic"], "/chatter", "{v:#}");
     assert!(
         stderr_of(&rout, "talker").contains("DIVERGED"),

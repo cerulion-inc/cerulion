@@ -368,15 +368,38 @@ fn init_tracing() {
 }
 
 async fn run(args: Args, rcp: Rcp) -> Result<(), RcpdError> {
+    let manifest = args.manifest.unwrap_or_default();
+    // Under RCP 1 the HTTP token is checked before any manifest or graph
+    // I/O, as it was before the RCP switch. Under RCP 2 the manifest is
+    // loaded first, so the operator-clear refusal comes before the HTTP
+    // token and gets its documented one-line refusal and exit 2. A manifest
+    // that fails to load keeps the earlier order: a missing token is
+    // reported first.
+    if !rcp.is_v2() && args.http.is_some() {
+        BearerToken::from_env_value(std::env::var(TOKEN_ENV).ok())?;
+    }
+    let loaded = match RcpManifest::load_full_for(&manifest, rcp) {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            // Body sources are resolved before the graph, so a Body error can
+            // hide the operator-clear refusal. If the manifest loads as it
+            // would without the Body and asks for operator clear, refuse that.
+            if rcp.is_v2() && RcpManifest::operator_clear_without_body(&manifest) {
+                return Err(RcpdError::Rcp2OperatorClear);
+            }
+            if rcp.is_v2() && args.http.is_some() {
+                BearerToken::from_env_value(std::env::var(TOKEN_ENV).ok())?;
+            }
+            return Err(e);
+        }
+    };
+    if rcp.is_v2() && loaded.limits.estop_clear == EstopClear::Operator {
+        return Err(RcpdError::Rcp2OperatorClear);
+    }
     let token = match args.http {
         Some(_) => Some(BearerToken::from_env_value(std::env::var(TOKEN_ENV).ok())?),
         None => None,
     };
-    let manifest = args.manifest.unwrap_or_default();
-    let loaded = RcpManifest::load_full_for(&manifest, rcp)?;
-    if rcp.is_v2() && loaded.limits.estop_clear == EstopClear::Operator {
-        return Err(RcpdError::Rcp2OperatorClear);
-    }
     let receipts = receipts_path(&manifest, args.receipts.as_deref());
     let eye_settings = eye_settings(&manifest, &loaded.eyes, &receipts)?;
     let manager = cerulion_core::TransportManager::init_default()?;

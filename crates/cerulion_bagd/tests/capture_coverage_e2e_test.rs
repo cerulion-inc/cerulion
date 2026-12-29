@@ -163,9 +163,8 @@ fn captures(dir: &Path) -> Vec<PathBuf> {
 
 /// Block until bagd's discovery RESCAN has ATTACHED a tap to `topic`.
 ///
-/// A rendezvous on the STATE the next publish depends on, never a sleep: a
-/// data-only tap requests no late-joiner history, so a frame committed before
-/// the tap attaches lands in no queue at all. Same helper, same reasoning, as
+/// Wait for the tap itself. A capture cannot rely on retained history
+/// for a frame sent before attachment. Same helper, same reasoning, as
 /// `discovery_e2e_test::await_discovered_tap` - copied rather than shared because
 /// each integration test binary compiles its own `mod common`, and hoisting a
 /// second harness into it for one caller buys nothing.

@@ -15,10 +15,10 @@
 //! ## Chain
 //!
 //! The team issuing CA certificate of each generation is self-signed by that
-//! generation's CA key. A node trusts it only when it arrives inside a
-//! [`SignedTeamTrustBundle`] whose signature chains through the online
-//! intermediate to the pinned [`crate::format::RootSet`]; the CA certificate's
-//! own signature only proves possession of the CA key.
+//! generation's CA key. [`verify_team_trust_bundle`] accepts a CA certificate
+//! only inside a [`SignedTeamTrustBundle`] whose signature chains through the
+//! online intermediate to the pinned [`crate::format::RootSet`];
+//! [`check_team_ca`] on its own only proves possession of the CA key.
 //!
 //! ## Statements
 //!
@@ -41,7 +41,7 @@ pub use statement::{
     verify_status_freshness, verify_status_list, verify_team_trust_bundle, DeviceStatus,
     RetiredGeneration, SignedStatusFreshness, SignedTeamStatusList, SignedTeamTrustBundle,
     StatusEntry, StatusFreshness, TeamStatusList, TeamTrustBundle, Verified, STATUS_FRESHNESS_KIND,
-    STATUS_LIST_KIND, TEAM_STATUS_DOMAIN, TEAM_TRUST_DOMAIN,
+    STATUS_LIST_KIND, TEAM_STATEMENT_VERSION, TEAM_STATUS_DOMAIN, TEAM_TRUST_DOMAIN,
 };
 pub use x509::{
     check_leaf, check_team_ca, issue_leaf, issue_team_ca, verify_leaf_issued_by, LeafFacts,

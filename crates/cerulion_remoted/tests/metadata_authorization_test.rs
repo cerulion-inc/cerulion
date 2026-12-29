@@ -49,7 +49,7 @@ fn public(key: &SigningKey) -> PublicKey {
 fn validity() -> Validity {
     Validity {
         not_before_ns: 0,
-        not_after_ns: 10_000_000,
+        not_after_ns: u64::MAX,
     }
 }
 fn intermediate() -> SignedIntermediateCert {
@@ -97,6 +97,9 @@ fn revoke(device: PublicKey) -> WireRequest {
         version: FORMAT_VERSION,
         robot: ROBOT,
         epoch: 1,
+        min_robot_epoch: 0,
+        pruned_before_ns: 0,
+        device_pruned_before_ns: 0,
         revoked_accounts: Vec::new(),
         revoked_devices: vec![device],
         issued_at_ns: NOW,

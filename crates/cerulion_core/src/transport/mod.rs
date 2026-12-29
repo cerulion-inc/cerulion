@@ -557,7 +557,7 @@ const INGRESS_ROUTE_APPARENT_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 /// The receive-queue depth an INGRESS route's iceoryx2 service is
 /// created with — the ceiling every consumer of that route inherits, including
-/// the recorder's `create_data_only_subscriber` tap, which passes
+/// the continuous recorder's data-only tap, which passes
 /// `buffer_size: None`.
 ///
 /// # Why ingress routes need their own rule
@@ -857,20 +857,55 @@ pub fn flashback_tap_buffer_depth(
     by_budget.clamp(FLASHBACK_TAP_BUFFER_DEPTH_FLOOR.min(ceiling), ceiling)
 }
 
-/// How a data-only tap picks its receive-queue depth.
+/// Upper bound on the iceoryx2 service buffer ceiling provisioned for a
+/// window-only Flashback topic.
 ///
-/// A THREE-way choice rather than an `Option<usize>`, because the third arm is a
-/// different KIND of request: `Fixed` names a depth the caller already decided,
-/// while `Budget` names a byte ceiling the transport prices against the topic's
-/// real slot layout — a decision only the transport can take, since the slice
-/// lives on the publisher's dynamic config.
+/// Matches [`INGRESS_ROUTE_BUFFER_DEPTH`] (1024): ~2 s of stall absorption at
+/// 500 Hz and ~1 s at 1 kHz, while keeping virtual SHM pools bounded.
+pub const FLASHBACK_TAP_BUFFER_CEILING_CAP: usize = INGRESS_ROUTE_BUFFER_DEPTH;
+
+/// Create-leg buffer floor for `External` topics in a window-only Flashback
+/// graph when no producer `max_slice_len` is declared in the graph.
 ///
-/// It is private: the choice is expressed by WHICH constructor a caller reaches
-/// for, which is what makes the `--record` / window-only mode gate structural.
-enum TapDepth {
-    /// The service ceiling — the deepest view the topic provisioned. The
-    /// explicit `--record` recorder's tap, lossless-by-provisioning.
+/// Matches [`RECORDING_TAP_BUFFER_DEPTH_FLOOR`] (64): 128 ms at 500 Hz and
+/// safe even if the external producer uses a 1 MiB bridge slice.
+pub const FLASHBACK_EXTERNAL_CREATE_BUFFER_FLOOR: usize = RECORDING_TAP_BUFFER_DEPTH_FLOOR;
+
+const _: () = assert!(
+    FLASHBACK_TAP_BUFFER_CEILING_CAP >= DEFAULT_SUBSCRIBER_BUFFER_SIZE,
+    "the Flashback service buffer ceiling cap must cover the stock subscriber buffer default"
+);
+const _: () = assert!(
+    FLASHBACK_EXTERNAL_CREATE_BUFFER_FLOOR >= DEFAULT_SUBSCRIBER_BUFFER_SIZE
+        && FLASHBACK_EXTERNAL_CREATE_BUFFER_FLOOR <= FLASHBACK_TAP_BUFFER_CEILING_CAP,
+    "the Flashback external create floor must stay within [DEFAULT_SUBSCRIBER_BUFFER_SIZE, FLASHBACK_TAP_BUFFER_CEILING_CAP]"
+);
+
+/// Service-level `subscriber_max_buffer_size` ceiling provisioned for a
+/// window-only Flashback topic whose publisher loans `max_slice_len`-byte
+/// slots under a per-topic tap budget of `budget_bytes`.
+///
+/// Bounded above by [`FLASHBACK_TAP_BUFFER_CEILING_CAP`] and by
+/// `budget_bytes / iceoryx2_slot_bytes(max_slice_len)`, and never below
+/// `DEFAULT_SUBSCRIBER_BUFFER_SIZE`. Huge-slice topics stay at the stock
+/// ceiling (16) so their SHM pools are not inflated, while small/medium kHz
+/// topics (such as 500 Hz telemetry) get up to 1024 slots so
+/// [`flashback_tap_buffer_depth`] is no longer clamped to 16.
+pub fn flashback_service_buffer_ceiling(budget_bytes: u64, max_slice_len: usize) -> usize {
+    flashback_tap_buffer_depth(
+        budget_bytes,
+        max_slice_len,
+        FLASHBACK_TAP_BUFFER_CEILING_CAP,
+    )
+    .max(DEFAULT_SUBSCRIBER_BUFFER_SIZE)
+}
+
+/// Queue depth and history policy selected by the data-only tap constructor.
+enum TapConfig {
+    /// The service ceiling with the service's default history.
     Ceiling,
+    /// The same queue depth, but only frames sent after attachment.
+    ContinuousRecording,
     /// An explicit depth, clamped into `1 ..= ceiling` (the liveness observer).
     Fixed(usize),
     /// A BYTE budget priced over [`iceoryx2_slot_bytes`]:
@@ -975,6 +1010,11 @@ pub enum FullQueueSend {
     /// the send skips a subscriber whose queue is full, and the recipient
     /// count it returns leaves that subscriber out.
     Discard,
+}
+
+enum SubscriberQueue {
+    ServicePolicy,
+    KeepLast,
 }
 
 /// Per-topic iceoryx2 SERVICE configuration,
@@ -1092,6 +1132,15 @@ pub struct TopicServiceConfig {
     /// below the floor still attaches and is warned about once. `None` (the
     /// default everywhere) changes nothing.
     pub create_history_floor: Option<usize>,
+    /// A CREATE-leg-only subscriber buffer ceiling floor: a service THIS
+    /// opener creates gets `subscriber_max_buffer_size >= floor` without
+    /// arming an open-time minimum buffer requirement on the open leg.
+    ///
+    /// Used for `External` topics in window-only Flashback graphs so a
+    /// consumer graph that boots before an external publisher creates the
+    /// service deep enough for the Flashback tap, while still attaching to
+    /// an already-existing service created at a smaller depth.
+    pub create_buffer_floor: Option<usize>,
     /// Service-level `max_subscribers`. `Some(n)`
     /// provisions the topic for at most `n` subscribers AND requires ≥ `n`
     /// when opening an existing service; `None` leaves the setter uncalled
@@ -1207,9 +1256,9 @@ pub struct TopicServiceConfig {
 fn below_create_floor_hint(kind: &str, slots: usize, floor: Option<usize>) -> String {
     match floor {
         Some(floor) if floor > slots => format!(
-            "; an earlier opener created this topic's service with {slots} {kind} \
-             slots, fewer than this opener's create floor of {floor}; stop that \
-             opener and start this one first to get {floor}"
+            "; this topic was created with {slots} {kind} slots, but this process \
+             asks for {floor}; stop every process using the topic, then start this \
+             one first to get {floor}"
         ),
         _ => String::new(),
     }
@@ -1389,6 +1438,39 @@ pub const MAX_REASONABLE_PORTS: usize = 4096;
 /// the topic carries it. A publisher created by a build without this mark
 /// reads as one that retains nothing.
 pub const RETAINING_PUBLISHER_NAME: &str = "cerulion.retains";
+
+/// Who feeds a data publisher, stated in its iceoryx2 port name.
+///
+/// The name is set when the port is created and leaves the service with it, so
+/// it belongs to one publisher id. The mirror and run-ingress markers belong to
+/// a topic and cannot say which of its publishers they cover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublisherRole {
+    /// A running graph's own declared network ingress.
+    RunIngress,
+    /// A mirror of another machine's topic.
+    NetworkMirror,
+    /// Any other publisher. An injector from a build without this mark reads
+    /// as one too, so check the markers before taking it for a local one.
+    Unmarked,
+}
+
+impl PublisherRole {
+    fn port_name(self) -> Option<&'static str> {
+        match self {
+            Self::RunIngress => Some("cerulion.run_ingress"),
+            Self::NetworkMirror => Some("cerulion.network_mirror"),
+            Self::Unmarked => None,
+        }
+    }
+
+    pub(crate) fn of_port_name(name: &str) -> Self {
+        [Self::RunIngress, Self::NetworkMirror]
+            .into_iter()
+            .find(|role| role.port_name() == Some(name))
+            .unwrap_or(Self::Unmarked)
+    }
+}
 
 /// Whether an iceoryx2 publisher port name is [`RETAINING_PUBLISHER_NAME`].
 pub(crate) fn publisher_name_retains(name: &str) -> bool {
@@ -1600,6 +1682,7 @@ impl TopicServiceConfig {
             create_publisher_floor: None,
             create_subscriber_floor: None,
             create_history_floor: None,
+            create_buffer_floor: None,
             max_subscribers,
             max_publishers,
             publisher_provisioning,
@@ -1703,13 +1786,18 @@ impl TopicServiceConfig {
 
     /// The `subscriber_max_buffer_size` for the CREATE leg: the open
     /// requirement raised to `(floor * 4).div_ceil(3)` when a
-    /// [`Self::create_history_floor`] is set.
+    /// [`Self::create_history_floor`] is set, and at least
+    /// [`Self::create_buffer_floor`] when set.
     pub(crate) fn create_subscriber_max_buffer_size(&self) -> usize {
-        match self.create_history_floor {
+        let from_history = match self.create_history_floor {
             Some(floor) if floor > 0 => {
                 self.subscriber_max_buffer_size.max((floor * 4).div_ceil(3))
             }
             _ => self.subscriber_max_buffer_size,
+        };
+        match self.create_buffer_floor {
+            Some(floor) => from_history.max(floor),
+            None => from_history,
         }
     }
 
@@ -1799,6 +1887,7 @@ impl TopicServiceConfig {
             create_publisher_floor: None,
             create_subscriber_floor: None,
             create_history_floor: None,
+            create_buffer_floor: None,
             max_subscribers: Some(MAX_SERVICE_REQUEST_CLIENTS),
             max_publishers: Some(MAX_SERVICE_REQUEST_CLIENTS),
             publisher_provisioning: PublisherProvisioning::Multi,
@@ -1829,6 +1918,7 @@ impl TopicServiceConfig {
             create_publisher_floor: None,
             create_subscriber_floor: None,
             create_history_floor: None,
+            create_buffer_floor: None,
             max_subscribers: None,
             max_publishers: Some(1),
             publisher_provisioning: PublisherProvisioning::SingleWriter,
@@ -2506,20 +2596,6 @@ impl LivelinessCleaner {
     pub(crate) fn call_count_handle(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.call_count)
     }
-}
-
-/// Who owns a network→local ingress bridge, which decides whether the bridge
-/// carries the shared-memory network mirror identity marker a topic observer
-/// routes on ([`TransportManager::is_network_mirror`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum IngressIdentity {
-    /// A shared desk mirror (`cerulion-netd`, the remote plane): marked, so an
-    /// automatic observer demands it through netd and a local-scope observer
-    /// refuses it.
-    NetworkMirror,
-    /// A graph's own per-run gateway re-injecting a declared `ingress:` topic:
-    /// unmarked, part of that run's local topic set.
-    RunGateway,
 }
 
 /// Singleton transport manager owning the iceoryx2 node.
@@ -3448,6 +3524,7 @@ impl TransportManager {
             history_size,
             topic_config,
             full_queue,
+            PublisherRole::Unmarked,
             &map_err,
         )
     }
@@ -3482,6 +3559,7 @@ impl TransportManager {
         history_size: usize,
         topic_config: TopicServiceConfig,
         full_queue: FullQueueSend,
+        role: PublisherRole,
         map_err: &impl Fn(String) -> TransportError,
     ) -> TransportResult<CerulionPublisher> {
         // Cross-graph same-topic guard: iceoryx2's port cap
@@ -3561,9 +3639,15 @@ impl TransportManager {
         // name, which other processes read from the service's dynamic config
         // (`topic_publisher_retain_marks`). The service history alone cannot
         // say it: it is the most any publisher on the topic may retain.
-        if history_size > 0 {
-            let name = PortName::new(RETAINING_PUBLISHER_NAME)
-                .map_err(|e| map_err(format!("retaining publisher port name: {e:?}")))?;
+        // An injector asks for no history, so its role never competes for the name.
+        let port_name = if history_size > 0 {
+            Some(RETAINING_PUBLISHER_NAME)
+        } else {
+            role.port_name()
+        };
+        if let Some(port_name) = port_name {
+            let name = PortName::new(port_name)
+                .map_err(|e| map_err(format!("publisher port name: {e:?}")))?;
             publisher_builder = publisher_builder.name(&name);
         }
         // On a service whose history is a create-leg floor (the
@@ -3835,6 +3919,7 @@ impl TransportManager {
             history_size,
             topic_config,
             FullQueueSend::ConfigDefault,
+            PublisherRole::Unmarked,
             &map_err,
         )
     }
@@ -3888,8 +3973,13 @@ impl TransportManager {
         topic: &str,
         max_slice_len: MaxSliceLen,
     ) -> TransportResult<CerulionPublisher> {
-        self.ingress_publisher_and_service(topic, max_slice_len, FullQueueSend::ConfigDefault)
-            .map(|(publisher, _data_service)| publisher)
+        self.ingress_publisher_and_service(
+            topic,
+            max_slice_len,
+            FullQueueSend::ConfigDefault,
+            PublisherRole::Unmarked,
+        )
+        .map(|(publisher, _data_service)| publisher)
     }
 
     /// [`Self::create_ingress_publisher`] with the publisher port's
@@ -3907,7 +3997,24 @@ impl TransportManager {
         max_slice_len: MaxSliceLen,
         full_queue: FullQueueSend,
     ) -> TransportResult<CerulionPublisher> {
-        self.ingress_publisher_and_service(topic, max_slice_len, full_queue)
+        self.ingress_publisher_and_service(
+            topic,
+            max_slice_len,
+            full_queue,
+            PublisherRole::Unmarked,
+        )
+        .map(|(publisher, _data_service)| publisher)
+    }
+
+    /// [`Self::create_ingress_publisher`] for a network injector, which states
+    /// its `role` in the port name.
+    fn injector_publisher(
+        &self,
+        topic: &str,
+        max_slice_len: MaxSliceLen,
+        role: PublisherRole,
+    ) -> TransportResult<CerulionPublisher> {
+        self.ingress_publisher_and_service(topic, max_slice_len, FullQueueSend::ConfigDefault, role)
             .map(|(publisher, _data_service)| publisher)
     }
 
@@ -3918,6 +4025,7 @@ impl TransportManager {
         topic: &str,
         max_slice_len: MaxSliceLen,
         full_queue: FullQueueSend,
+        role: PublisherRole,
     ) -> TransportResult<(CerulionPublisher, DataServiceFactory)> {
         // Loop refusal: this gateway must not both ANNOUNCE (egress-tap) and
         // INGRESS the same topic (re-inject → tap → egress → a remote
@@ -4008,6 +4116,7 @@ impl TransportManager {
             0, // history_size — ingress retains no late-joiner history
             topic_config,
             full_queue,
+            role,
             &map_err,
         )?;
         // A raw-INGRESS publisher wakes its FOREIGN consumers from
@@ -4217,8 +4326,8 @@ impl TransportManager {
     /// [`Self::create_ingress_injector`] with the injection publisher built
     /// by [`Self::create_ingress_publisher_with`] for `full_queue`. The
     /// injector also holds the topic's data service, so
-    /// [`IngressInjector::subscriber_count`] reads how many subscribers the
-    /// topic has attached.
+    /// [`IngressInjector::subscriber_count`] answers: it reads how many
+    /// subscribers the injection publisher is connected to.
     ///
     /// # Errors
     ///
@@ -4231,8 +4340,12 @@ impl TransportManager {
         max_slice_len: MaxSliceLen,
         full_queue: FullQueueSend,
     ) -> TransportResult<IngressInjector> {
-        let (publisher, data_service) =
-            self.ingress_publisher_and_service(topic, max_slice_len, full_queue)?;
+        let (publisher, data_service) = self.ingress_publisher_and_service(
+            topic,
+            max_slice_len,
+            full_queue,
+            PublisherRole::Unmarked,
+        )?;
         Ok(
             IngressInjector::new(topic.to_string(), expected_schema_hash, publisher)
                 .with_data_service(data_service),
@@ -4251,7 +4364,8 @@ impl TransportManager {
     ) -> TransportResult<IngressInjector> {
         let remote_lease = self.acquire_remote_topic_lease(topic)?;
         let marker = mirror_origin::MirrorOrigin::open(&self.node, topic)?;
-        let publisher = self.create_ingress_publisher(topic, max_slice_len)?;
+        let publisher =
+            self.injector_publisher(topic, max_slice_len, PublisherRole::NetworkMirror)?;
         Ok(IngressInjector::new_with_origin(
             topic.to_string(),
             expected_schema_hash,
@@ -4337,6 +4451,18 @@ impl TransportManager {
         mirror_origin::is_network_mirror(&self.node, topic, wait)
     }
 
+    /// Whether this topic has an active graph run-gateway ingress marker.
+    ///
+    /// Run-gateway ingress topics always also carry the required network mirror
+    /// marker ([`Self::is_network_mirror`] returns `true` and
+    /// [`Self::acquire_local_topic_lease`] refuses them). This open-only check
+    /// lets local CLI observers attach a read-only subscriber to a running
+    /// graph's declared ingress stream without creating a second writer or
+    /// granting a local-producer lease.
+    pub fn is_run_ingress(&self, topic: &str, wait: TeardownWait) -> TransportResult<bool> {
+        mirror_origin::is_run_ingress(&self.node, topic, wait)
+    }
+
     /// Hold an explicitly local observer's source local until its subscriber drops.
     /// Refuses a live network mirror; never starts a session or changes frame delivery.
     /// Marker listener quotas come from the native event configuration (default 16);
@@ -4399,26 +4525,21 @@ impl TransportManager {
         expected_schema_hash: u64,
         max_slice_len: MaxSliceLen,
     ) -> TransportResult<()> {
-        self.register_ingress_bridge(
-            topic,
-            expected_schema_hash,
-            max_slice_len,
-            IngressIdentity::NetworkMirror,
-        )
+        self.register_ingress_bridge(topic, expected_schema_hash, max_slice_len, false)
     }
 
     /// Register a network→local INGRESS bridge for a topic a graph's OWN
-    /// gateway declares under `ingress:`, WITHOUT the network mirror identity
-    /// marker [`Self::register_ingress_topic`] establishes.
+    /// gateway declares under `ingress:`.
     ///
-    /// The per-run strict gateway re-injects its declared ingress topics as part
-    /// of that run's topic set: `cerulion topic echo`/`hz`/`info` read them from
-    /// shared memory directly, in automatic and local scope alike, exactly like
-    /// a topic the run's nodes produce, and `topic list` shows them under LOCAL.
-    /// Only a shared desk mirror (the `cerulion-netd` demand plane, the remote
-    /// plane) carries the marker that routes automatic observers through netd
-    /// and makes local-scope observers refuse the topic. Same steps and errors
-    /// as [`Self::register_ingress_topic`]; the teardown is
+    /// Acquires the same required native mirror-origin identity marker as
+    /// [`Self::register_ingress_topic`] before its local re-injection publisher
+    /// becomes visible and retains it until after publisher teardown, so
+    /// another serving plane on this machine cannot treat the imported topic
+    /// as a local producer and re-export it. Also acquires the companion
+    /// run-ingress marker ([`Self::is_run_ingress`]) so local CLI observers can
+    /// attach a read-only subscriber to the graph's live stream without
+    /// granting a local-producer lease or opening a second writer. Same steps
+    /// and errors as [`Self::register_ingress_topic`]; the teardown is
     /// [`Self::unregister_ingress_topic`] for both.
     #[must_use = "ingress registration result must be checked"]
     pub fn register_run_ingress_topic(
@@ -4427,12 +4548,7 @@ impl TransportManager {
         expected_schema_hash: u64,
         max_slice_len: MaxSliceLen,
     ) -> TransportResult<()> {
-        self.register_ingress_bridge(
-            topic,
-            expected_schema_hash,
-            max_slice_len,
-            IngressIdentity::RunGateway,
-        )
+        self.register_ingress_bridge(topic, expected_schema_hash, max_slice_len, true)
     }
 
     fn register_ingress_bridge(
@@ -4440,7 +4556,7 @@ impl TransportManager {
         topic: &str,
         expected_schema_hash: u64,
         max_slice_len: MaxSliceLen,
-        identity: IngressIdentity,
+        run_owned: bool,
     ) -> TransportResult<()> {
         let Some(network) = self.network.as_ref() else {
             return Err(TransportError::InvalidTransportConfig {
@@ -4452,28 +4568,42 @@ impl TransportManager {
                 ),
             });
         };
+        // Compute canonical topic before acquiring any port or lease.
+        let canonical = network::canonical_topic(topic).into_owned();
         // Every remote input, including a declared run gateway, admits producer
         // scope before the watch or SHM publisher can reach another local run.
-        let remote_lease = Some(self.acquire_remote_topic_lease(topic)?);
+        let remote_lease = self.acquire_remote_topic_lease(topic)?;
         // Step 1: latched watch start (see ordering rationale in the doc).
         self.start_network_bridge_watch()?;
-        // Step 2: the identity marker (shared mirrors only), then the
-        // egress-suppressed local injection publisher.
-        let marker = match identity {
-            IngressIdentity::NetworkMirror => {
-                Some(mirror_origin::MirrorOrigin::open(&self.node, topic)?)
-            }
-            IngressIdentity::RunGateway => None,
+        // Step 2: acquire the required native mirror-origin marker (and, for a
+        // graph's own run gateway, the companion run-ingress marker) BEFORE the
+        // egress-suppressed local injection publisher becomes visible, and bundle
+        // them immediately into `IngressInjector` so publisher teardown always
+        // precedes releasing the markers and remote lease (even on error/unwind).
+        let marker = mirror_origin::MirrorOrigin::open(&self.node, topic)?;
+        let run_ingress = if run_owned {
+            Some(mirror_origin::RunIngressOrigin::open(&self.node, topic)?)
+        } else {
+            None
         };
-        let publisher = self.create_ingress_publisher(topic, max_slice_len)?;
-        // Step 3: zenoh subscriber + liveliness token + validate/re-inject.
-        network.register_ingress_with_scope(
-            topic,
+        let role = if run_owned {
+            PublisherRole::RunIngress
+        } else {
+            PublisherRole::NetworkMirror
+        };
+        let publisher = self.injector_publisher(topic, max_slice_len, role)?;
+        let mut injector = network::IngressInjector::new_with_origin(
+            canonical,
             expected_schema_hash,
             publisher,
-            marker,
-            remote_lease,
+            Some(marker),
         )
+        .with_remote_lease(remote_lease);
+        if let Some(run_ingress) = run_ingress {
+            injector = injector.with_run_ingress(run_ingress);
+        }
+        // Step 3: zenoh subscriber + liveliness token + validate/re-inject.
+        network.register_ingress_injector(topic, injector)
     }
 
     /// Tear down a network→local INGRESS bridge for `topic`
@@ -5188,6 +5318,26 @@ impl TransportManager {
         rmw_graph_registry::RmwGraphWriter::new(self.arc_self())
     }
 
+    /// Start watching cross-process rmw graph transitions on
+    /// `/__cerulion/rmw_graph/change`. Invokes `on_change` once per drained
+    /// batch of remote graph notifications. The listener opens synchronously
+    /// before this method returns so no transition after return is missed;
+    /// dropping the returned handle stops the watcher cleanly.
+    ///
+    /// # Errors
+    ///
+    /// [`TransportError`] if the change event service, its listener, or the
+    /// watcher thread cannot be created.
+    pub fn watch_rmw_graph_changes<F>(
+        &self,
+        on_change: F,
+    ) -> TransportResult<rmw_graph_registry::RmwGraphChangeWatcher>
+    where
+        F: Fn() + Send + 'static,
+    {
+        rmw_graph_registry::RmwGraphChangeWatcher::start(self.arc_self(), on_change)
+    }
+
     /// Gather the rmw `(topic, type_name)` pairs of every other live writer on
     /// THIS manager's namespace, for at most `window` (its `idle` bound with
     /// no new part, its `limit` in all). Pass this process's
@@ -5348,7 +5498,14 @@ impl TransportManager {
         topic_config: TopicServiceConfig,
         buffer_size: usize,
     ) -> TransportResult<CerulionSubscriber> {
-        self.create_subscriber_with_buffers_inner(topic, topic_config, buffer_size, true, None)
+        self.create_subscriber_with_buffers_inner(
+            topic,
+            topic_config,
+            buffer_size,
+            true,
+            None,
+            SubscriberQueue::ServicePolicy,
+        )
     }
 
     /// [`Self::create_subscriber_with_buffers`] with an explicit late-joiner
@@ -5371,6 +5528,27 @@ impl TransportManager {
             buffer_size,
             true,
             Some(history_request),
+            SubscriberQueue::ServicePolicy,
+        )
+    }
+
+    /// Like [`Self::create_subscriber_with_history_request`], but requires
+    /// the service to replace the oldest pending sample when the queue fills.
+    #[must_use = "subscriber creation result must be checked"]
+    pub fn create_keep_last_subscriber(
+        &self,
+        topic: &str,
+        topic_config: TopicServiceConfig,
+        buffer_size: usize,
+        history_request: usize,
+    ) -> TransportResult<CerulionSubscriber> {
+        self.create_subscriber_with_buffers_inner(
+            topic,
+            topic_config,
+            buffer_size,
+            true,
+            Some(history_request),
+            SubscriberQueue::KeepLast,
         )
     }
 
@@ -5402,7 +5580,14 @@ impl TransportManager {
         topic_config: TopicServiceConfig,
         buffer_size: usize,
     ) -> TransportResult<CerulionSubscriber> {
-        self.create_subscriber_with_buffers_inner(topic, topic_config, buffer_size, false, None)
+        self.create_subscriber_with_buffers_inner(
+            topic,
+            topic_config,
+            buffer_size,
+            false,
+            None,
+            SubscriberQueue::ServicePolicy,
+        )
     }
 
     fn create_subscriber_with_buffers_inner(
@@ -5412,6 +5597,7 @@ impl TransportManager {
         buffer_size: usize,
         with_listener: bool,
         history_request: Option<usize>,
+        queue: SubscriberQueue,
     ) -> TransportResult<CerulionSubscriber> {
         let topic_owned = topic.to_string();
         let map_err = move |reason: String| TransportError::SubscriberCreation {
@@ -5421,6 +5607,16 @@ impl TransportManager {
         self.validate_subscriber_buffer(buffer_size, topic_config, &map_err)?;
         let (data_service, event_service) =
             self.open_topic_services(topic, &map_err, topic_config)?;
+
+        // Only the service owner chose the overflow policy. Check the same
+        // handle we attach to, before a publisher can see this port.
+        if matches!(queue, SubscriberQueue::KeepLast)
+            && !data_service.static_config().has_safe_overflow()
+        {
+            return Err(TransportError::SafeOverflowRequired {
+                topic: topic.to_owned(),
+            });
+        }
 
         self.finish_subscriber(
             topic,
@@ -5536,15 +5732,14 @@ impl TransportManager {
     /// zero-copy SHM reader that opens ONLY the topic's data pub/sub service and
     /// registers NO event `Listener` or `Notifier`.
     ///
-    /// This is the record/replay tap's constructor and the STRUCTURAL
-    /// fix: a subscriber that never opens the event service registers no listener
+    /// This keeps the service's default history. A subscriber that never
+    /// opens the event service registers no listener
     /// connection there, so the publisher's notifier send loop finds zero tap
     /// connections → zero `SentSample` sends → zero failed sends, at default
     /// sysctls, under any drain stall or publish rate (see [`DataOnlySubscriber`]
-    /// for the full mechanism + safety argument). It replaces the listener-full
-    /// [`Self::create_subscriber_open_only`] at the `bagd` recorder and replay
-    /// capture tap sites; introspection (`topic echo`/`hz`/`info`), which genuinely
-    /// consumes its listener, keeps the open-only path.
+    /// for the full mechanism + safety argument). Introspection
+    /// (`topic echo`/`hz`/`info`) consumes its listener and keeps the
+    /// [`Self::create_subscriber_open_only`] path.
     ///
     /// Like [`Self::create_subscriber_open_only`] the data service is opened
     /// open-only (`.open()`, never `open_or_create`) — a missing topic dies
@@ -5554,7 +5749,17 @@ impl TransportManager {
     /// static config, removing any doubt about a phantom connection).
     #[must_use = "subscriber creation result must be checked"]
     pub fn create_data_only_subscriber(&self, topic: &str) -> TransportResult<DataOnlySubscriber> {
-        self.create_data_only_subscriber_inner(topic, TapDepth::Ceiling)
+        self.create_data_only_subscriber_inner(topic, TapConfig::Ceiling)
+    }
+
+    /// Open a continuous recording tap at full queue depth without retained frames.
+    #[doc(hidden)]
+    #[must_use = "subscriber creation result must be checked"]
+    pub fn create_continuous_recording_tap(
+        &self,
+        topic: &str,
+    ) -> TransportResult<DataOnlySubscriber> {
+        self.create_data_only_subscriber_inner(topic, TapConfig::ContinuousRecording)
     }
 
     /// [`Self::create_data_only_subscriber`] with an explicit
@@ -5598,7 +5803,7 @@ impl TransportManager {
         topic: &str,
         buffer_size: usize,
     ) -> TransportResult<DataOnlySubscriber> {
-        self.create_data_only_subscriber_inner(topic, TapDepth::Fixed(buffer_size))
+        self.create_data_only_subscriber_inner(topic, TapConfig::Fixed(buffer_size))
     }
 
     /// A data-only tap whose depth is
@@ -5606,7 +5811,7 @@ impl TransportManager {
     /// the service ceiling.
     ///
     /// This is the **window-only** Flashback recorder's constructor, and it is a
-    /// SEPARATE entry point on purpose. `create_data_only_subscriber` serves an
+    /// SEPARATE entry point on purpose. `create_continuous_recording_tap` serves an
     /// explicit `--record` recorder, whose ceiling-deep tap is the replay-grade
     /// loss boundary sized from a measured drain stall; switching THAT
     /// constructor would be an ungated flag-day on it. The mode gate is
@@ -5643,13 +5848,13 @@ impl TransportManager {
         topic: &str,
         budget_bytes: u64,
     ) -> TransportResult<DataOnlySubscriber> {
-        self.create_data_only_subscriber_inner(topic, TapDepth::Budget(budget_bytes))
+        self.create_data_only_subscriber_inner(topic, TapConfig::Budget(budget_bytes))
     }
 
     fn create_data_only_subscriber_inner(
         &self,
         topic: &str,
-        depth: TapDepth,
+        config: TapConfig,
     ) -> TransportResult<DataOnlySubscriber> {
         let topic_owned = topic.to_string();
         let map_err = move |reason: String| TransportError::SubscriberCreation {
@@ -5684,21 +5889,21 @@ impl TransportManager {
             })?;
         wire_header_attribute::check_opened(topic, data_service.attributes()).map_err(&map_err)?;
 
-        // Subscriber port only (`TapDepth::Ceiling` → the service ceiling, the
-        // deepest view the recording tap provisioned; the liveness sampling
-        // observer asks for a shallow one and the window-only Flashback recorder
-        // asks for a budgeted one). NO listener, NO notifier.
         let ceiling = data_service.static_config().subscriber_max_buffer_size();
         let mut subscriber_builder = data_service.subscriber_builder();
-        match depth {
-            TapDepth::Ceiling => {}
-            TapDepth::Fixed(requested) => {
+        match config {
+            TapConfig::Ceiling => {}
+            TapConfig::ContinuousRecording => {
+                // iceoryx2 can deliver history on the next send even without a notifier.
+                subscriber_builder = subscriber_builder.history_request(0);
+            }
+            TapConfig::Fixed(requested) => {
                 // Clamp into the service's legal range — see the
                 // `create_data_only_subscriber_with_buffer` docs.
                 subscriber_builder =
                     subscriber_builder.buffer_size(requested.clamp(1, ceiling.max(1)));
             }
-            TapDepth::Budget(budget_bytes) => {
+            TapConfig::Budget(budget_bytes) => {
                 // The slice is a PUBLISHER property; read it live off the handle
                 // this tap already holds. MAX across publishers — the tap can be
                 // handed a chunk from any of them. The SAME read the tap's own
@@ -6451,8 +6656,14 @@ impl TransportManager {
     /// processes on this host (iceoryx2's service registry is global).
     /// Returns 0 when the topic's service does not exist yet.
     ///
-    /// Backs `rmw_service_server_is_available` (a service
-    /// server is a subscriber on the request topic).
+    /// The service counts a subscriber the moment it claims its slot, a moment
+    /// before a publisher that already exists can send to it. A sender that
+    /// waits on this count and then sends once can reach nobody; wait on the
+    /// publisher's own count instead
+    /// ([`CerulionPublisher::connected_subscribers`],
+    /// [`ServiceClient::server_count`](service::ServiceClient::server_count),
+    /// [`IngressInjector::subscriber_count`]). This count is the right one for
+    /// "is anything subscribed on this host", which needs no publisher.
     pub fn topic_subscriber_count(&self, topic: &str) -> usize {
         self.topic_port_count(topic, false)
     }
@@ -6580,9 +6791,9 @@ impl TransportManager {
         classify_producer_probe(probe)
     }
 
-    /// One entry per publisher attached to `topic`'s data service right now,
-    /// in every process: `true` when that publisher carries
-    /// [`RETAINING_PUBLISHER_NAME`] (it asked for history of its own).
+    /// The publisher id of every publisher attached to `topic`'s data service
+    /// right now, in every process. The ids are iceoryx2 `UniquePublisherId`
+    /// values, the same value a received frame reports as its origin.
     ///
     /// An empty list when the service does not exist, and when it exists with
     /// no publisher.
@@ -6592,7 +6803,29 @@ impl TransportManager {
     /// [`TransportError::TopicPublishers`], naming the cause, when the topic
     /// is not a valid service name, the service cannot be opened for a reason
     /// other than not existing, or it states another wire header version.
-    pub fn topic_publisher_retain_marks(&self, topic: &str) -> TransportResult<Vec<bool>> {
+    pub fn topic_publisher_ids(&self, topic: &str) -> TransportResult<Vec<u128>> {
+        self.map_topic_publishers(topic, |details| details.publisher_id.value())
+    }
+
+    /// The [`PublisherRole`] of every publisher [`Self::topic_publisher_ids`]
+    /// lists.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::topic_publisher_ids`].
+    pub fn topic_publisher_roles(&self, topic: &str) -> TransportResult<Vec<PublisherRole>> {
+        self.map_topic_publishers(topic, |details| {
+            PublisherRole::of_port_name(details.publisher_name.as_str())
+        })
+    }
+
+    fn map_topic_publishers<T>(
+        &self,
+        topic: &str,
+        mut map: impl FnMut(
+            &iceoryx2::service::dynamic_config::publish_subscribe::PublisherDetails,
+        ) -> T,
+    ) -> TransportResult<Vec<T>> {
         use iceoryx2::service::builder::publish_subscribe::PublishSubscribeOpenError;
         let map_err = |reason: String| TransportError::TopicPublishers {
             topic: topic.to_string(),
@@ -6611,16 +6844,34 @@ impl TransportManager {
             Ok(service) => {
                 wire_header_attribute::check_opened(topic, service.attributes())
                     .map_err(map_err)?;
-                let mut marks = Vec::new();
+                let mut out = Vec::new();
                 service.dynamic_config().list_publishers(|details| {
-                    marks.push(publisher_name_retains(details.publisher_name.as_str()));
+                    out.push(map(details));
                     CallbackProgression::Continue
                 });
-                Ok(marks)
+                Ok(out)
             }
             Err(PublishSubscribeOpenError::DoesNotExist) => Ok(Vec::new()),
             Err(e) => Err(map_err(format!("{e}"))),
         }
+    }
+
+    /// One entry per publisher attached to `topic`'s data service right now,
+    /// in every process: `true` when that publisher carries
+    /// [`RETAINING_PUBLISHER_NAME`] (it asked for history of its own).
+    ///
+    /// An empty list when the service does not exist, and when it exists with
+    /// no publisher.
+    ///
+    /// # Errors
+    ///
+    /// [`TransportError::TopicPublishers`], naming the cause, when the topic
+    /// is not a valid service name, the service cannot be opened for a reason
+    /// other than not existing, or it states another wire header version.
+    pub fn topic_publisher_retain_marks(&self, topic: &str) -> TransportResult<Vec<bool>> {
+        self.map_topic_publishers(topic, |details| {
+            publisher_name_retains(details.publisher_name.as_str())
+        })
     }
 
     /// One entry per publisher attached to `topic`'s data service right now,
@@ -6767,6 +7018,7 @@ impl TransportManager {
             create_publisher_floor: None,
             create_subscriber_floor: None,
             create_history_floor: None,
+            create_buffer_floor: None,
             max_subscribers: None,
             max_publishers: None,
             // A default opener owns nothing — External is the declared
@@ -6977,6 +7229,13 @@ impl TransportManager {
         if topic_config.subscriber_max_buffer_size == 0 {
             return Err(OpenServicesFailure::from(map_err(
                 "topic_config.subscriber_max_buffer_size must be >= 1 (iceoryx2 \
+                 would silently clamp a zero ceiling to 1)"
+                    .to_string(),
+            )));
+        }
+        if topic_config.create_buffer_floor == Some(0) {
+            return Err(OpenServicesFailure::from(map_err(
+                "topic_config.create_buffer_floor must be >= 1 when set (iceoryx2 \
                  would silently clamp a zero ceiling to 1)"
                     .to_string(),
             )));
@@ -7998,6 +8257,37 @@ mod tap_depth_tests {
         // the floor rather than a depth that can never receive.
         assert_eq!(flashback_tap_buffer_depth(0, 256, 4096), 2);
     }
+
+    #[test]
+    fn flashback_service_buffer_ceiling_raises_small_topics_and_stays_bounded() {
+        const BUDGET: u64 = 64 * 1024 * 1024;
+
+        // 500 Hz telemetry (e.g. /go2/lowstate ~1 KiB): capped at
+        // FLASHBACK_TAP_BUFFER_CEILING_CAP (1024), not clamped to 16.
+        assert_eq!(
+            flashback_service_buffer_ceiling(BUDGET, 1024),
+            FLASHBACK_TAP_BUFFER_CEILING_CAP
+        );
+        // 64 KiB slice: 64 MiB / (64 KiB + 48) = 1023.
+        assert_eq!(flashback_service_buffer_ceiling(BUDGET, 64 * 1024), 1023);
+        // 1 MiB slice: 64 MiB / (1 MiB + 48) = 63.
+        assert_eq!(flashback_service_buffer_ceiling(BUDGET, 1024 * 1024), 63);
+        // Huge slices (16 MiB, 128 MiB): stay at the stock 16 floor so camera
+        // pools are not inflated beyond the stock default.
+        assert_eq!(
+            flashback_service_buffer_ceiling(BUDGET, 16 * 1024 * 1024),
+            DEFAULT_SUBSCRIBER_BUFFER_SIZE
+        );
+        assert_eq!(
+            flashback_service_buffer_ceiling(BUDGET, 128 * 1024 * 1024),
+            DEFAULT_SUBSCRIBER_BUFFER_SIZE
+        );
+        // Even an extreme budget stays capped at FLASHBACK_TAP_BUFFER_CEILING_CAP.
+        assert_eq!(
+            flashback_service_buffer_ceiling(u64::MAX, 256),
+            FLASHBACK_TAP_BUFFER_CEILING_CAP
+        );
+    }
 }
 
 /// The node-name refusal — the classifier, the message it renders, and
@@ -8249,6 +8539,21 @@ mod tests {
             assert!(!publisher_name_retains(other), "{other:?}");
         }
         assert!(PortName::new(RETAINING_PUBLISHER_NAME).is_ok());
+    }
+
+    #[test]
+    fn a_publisher_role_is_read_back_from_its_own_port_name_only() {
+        for (role, name) in [
+            (PublisherRole::RunIngress, "cerulion.run_ingress"),
+            (PublisherRole::NetworkMirror, "cerulion.network_mirror"),
+        ] {
+            assert_eq!(role.port_name(), Some(name));
+            assert_eq!(PublisherRole::of_port_name(name), role);
+            assert!(PortName::new(name).is_ok());
+        }
+        for other in ["", RETAINING_PUBLISHER_NAME, "cerulion.run_ingress "] {
+            assert_eq!(PublisherRole::of_port_name(other), PublisherRole::Unmarked);
+        }
     }
 
     /// The startup sweep's FAILED-removal arm is the only surface of a fault
@@ -9217,6 +9522,7 @@ mod tests {
             create_publisher_floor: None,
             create_subscriber_floor: None,
             create_history_floor: None,
+            create_buffer_floor: None,
             max_subscribers: Some(99),
             max_publishers: Some(99),
             // Deliberately WRONG intent in the seed: for_topology must
@@ -9434,6 +9740,18 @@ mod tests {
             cfg.create_subscriber_max_buffer_size(),
             DEFAULT_SUBSCRIBER_BUFFER_SIZE
         );
+
+        // create_buffer_floor raises the CREATE leg only and composes via max
+        // with both subscriber_max_buffer_size and create_history_floor.
+        cfg.create_history_floor = None;
+        cfg.create_buffer_floor = Some(64);
+        assert_eq!(
+            cfg.subscriber_max_buffer_size, DEFAULT_SUBSCRIBER_BUFFER_SIZE,
+            "create_buffer_floor must not arm an open requirement"
+        );
+        assert_eq!(cfg.create_subscriber_max_buffer_size(), 64);
+        cfg.subscriber_max_buffer_size = 128;
+        assert_eq!(cfg.create_subscriber_max_buffer_size(), 128);
     }
 
     /// `create_borrow_floor` raises ONLY the create leg — the open
@@ -9592,6 +9910,7 @@ mod tests {
             create_publisher_floor: None,
             create_subscriber_floor: None,
             create_history_floor: None,
+            create_buffer_floor: None,
             max_subscribers: None,
             max_publishers: None,
             publisher_provisioning: PublisherProvisioning::SingleWriter,

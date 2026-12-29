@@ -17,6 +17,10 @@ const MANIFEST: &str = "rcp.yaml";
 const CARD: &str = "body/robot-card.yaml";
 const URDF: &str = "body/robot.urdf";
 const ASSETS: &str = "assets.lock";
+const CARGO_CONFIG_DIR: &str = ".cargo";
+const PYTHON_VERSION: &str = "sim/.python-version";
+// Where the SO-101 lock keeps the URDF that the fetcher copies to `body/`.
+const SO101_URDF_SOURCE: &str = "so_arm100/Simulation/SO101/so101_new_calib.urdf";
 const MAX_ENTRIES: usize = 4096;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ASSET_BYTES: u64 = 256 * 1024 * 1024;
@@ -83,6 +87,8 @@ struct Fixture {
     urdf_pin: String,
     // Each fetched file's path under the workspace, with its pin.
     assets: BTreeMap<String, String>,
+    // The fetched URDF, at `assets/<dest>/<path>`.
+    urdf_source: String,
 }
 
 impl Fixture {
@@ -106,6 +112,7 @@ impl Fixture {
             return Err("asset_entry_limit");
         }
         let mut room = MAX_ASSET_BYTES;
+        let mut urdf = None;
         for (path, pin) in &self.assets {
             let entry = safe_entry(base, path)
                 .filter(fs::Metadata::is_file)
@@ -118,8 +125,62 @@ impl Fixture {
             if bytes.len() as u64 != entry.len() || !sha256_hex(&bytes).eq_ignore_ascii_case(pin) {
                 return Err("asset_changed");
             }
+            if *path == self.urdf_source {
+                urdf = Some(bytes);
+            }
+        }
+        // The mesh list comes from the URDF bytes just checked against their
+        // pin, not from a second read that could see a different file.
+        let urdf = urdf.ok_or("asset_unavailable")?;
+        self.check_body_copies(base, &mut room, &urdf)
+    }
+
+    // The fetcher copies the URDF and each mesh it names beside
+    // `body/robot.urdf`, at the same path relative to the copy. Each mesh copy
+    // must be there and hold the pinned bytes of the file it was copied from.
+    fn check_body_copies(
+        &self,
+        base: &Path,
+        room: &mut u64,
+        urdf: &[u8],
+    ) -> Result<(), &'static str> {
+        for (copy, pin) in self.body_copies(urdf)? {
+            let entry = safe_entry(base, &copy)
+                .filter(fs::Metadata::is_file)
+                .ok_or("asset_unavailable")?;
+            *room = room.checked_sub(entry.len()).ok_or("asset_size_limit")?;
+            let mut bytes = Vec::new();
+            File::open(base.join(&copy))
+                .and_then(|file| file.take(entry.len() + 1).read_to_end(&mut bytes))
+                .map_err(|_| "asset_unavailable")?;
+            if bytes.len() as u64 != entry.len() || !sha256_hex(&bytes).eq_ignore_ascii_case(&pin) {
+                return Err("asset_changed");
+            }
         }
         Ok(())
+    }
+
+    // Each mesh copy's path under `body/`, with the pin of its source.
+    // `urdf` holds the verified bytes of the fetched URDF at `urdf_source`.
+    fn body_copies(&self, urdf: &[u8]) -> Result<BTreeMap<String, String>, &'static str> {
+        let source_dir = self
+            .urdf_source
+            .rsplit_once('/')
+            .map(|(dir, _)| dir)
+            .ok_or("assets_lock_urdf_pin")?;
+        let text = std::str::from_utf8(urdf).map_err(|_| "asset_unavailable")?;
+        let document = roxmltree::Document::parse(text).map_err(|_| "asset_unavailable")?;
+        let mut copies = BTreeMap::new();
+        for mesh in document
+            .descendants()
+            .filter(|node| node.is_element() && node.tag_name().name() == "mesh")
+        {
+            let name = mesh.attribute("filename").ok_or("asset_unavailable")?;
+            let (source, copy) = mesh_paths(source_dir, name).ok_or("asset_unavailable")?;
+            let pin = self.assets.get(&source).ok_or("asset_unavailable")?;
+            copies.insert(copy, pin.clone());
+        }
+        Ok(copies)
     }
 }
 
@@ -130,6 +191,8 @@ fn fingerprint(base: &Path, graph: &str, nodes: &[DeclaredNode]) -> Result<Fixtu
             graph,
             CARD,
             ASSETS,
+            "Cargo.toml",
+            "Cargo.lock",
             "sim/pyproject.toml",
             "sim/uv.lock",
         ]
@@ -148,6 +211,25 @@ fn fingerprint(base: &Path, graph: &str, nodes: &[DeclaredNode]) -> Result<Fixtu
         collect(base, root, &mut remaining, &mut files)?;
     }
     collect(base, "scene".to_owned(), &mut remaining, &mut files)?;
+    // Cargo configuration can change what the node crates build. A workspace
+    // without `.cargo/` is fine; one with it hashes every file there.
+    match fs::symlink_metadata(base.join(CARGO_CONFIG_DIR)) {
+        Ok(_) => collect(
+            base,
+            CARGO_CONFIG_DIR.to_owned(),
+            &mut remaining,
+            &mut files,
+        )?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err("fixture_entry_unavailable"),
+    }
+    match fs::symlink_metadata(base.join(PYTHON_VERSION)) {
+        Ok(_) => {
+            files.insert(PYTHON_VERSION.to_owned());
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err("fixture_entry_unavailable"),
+    }
 
     // Domain, big-endian u32 version and file count, then pairs of path and
     // bytes, each prefixed with its big-endian u64 length.
@@ -156,6 +238,7 @@ fn fingerprint(base: &Path, graph: &str, nodes: &[DeclaredNode]) -> Result<Fixtu
     record.extend((files.len() as u32).to_be_bytes());
     let mut hashes = [None, None, None, None];
     let mut assets = None;
+    let mut urdf_path = None;
     for path in files {
         if !safe_entry(base, &path).is_some_and(|entry| entry.is_file()) {
             return Err("fixture_entry_unavailable");
@@ -178,6 +261,8 @@ fn fingerprint(base: &Path, graph: &str, nodes: &[DeclaredNode]) -> Result<Fixtu
         if path == ASSETS {
             hashes[3] = Some(pinned_urdf(&bytes).ok_or("assets_lock_urdf_pin")?);
             assets = Some(pinned_assets(&bytes).ok_or("assets_lock_pins")?);
+            // Where the fetched URDF is, from the same lock bytes the digest covers.
+            urdf_path = Some(urdf_source(&bytes).ok_or("assets_lock_urdf_pin")?);
         }
         for field in [path.as_bytes(), &bytes] {
             record.extend((field.len() as u64).to_be_bytes());
@@ -189,6 +274,7 @@ fn fingerprint(base: &Path, graph: &str, nodes: &[DeclaredNode]) -> Result<Fixtu
     else {
         return Err("fixture_witness_missing");
     };
+    let urdf_source = urdf_path.ok_or("fixture_witness_missing")?;
     Ok(Fixture {
         digest: sha256_hex(&record),
         manifest,
@@ -196,6 +282,7 @@ fn fingerprint(base: &Path, graph: &str, nodes: &[DeclaredNode]) -> Result<Fixtu
         card,
         urdf_pin,
         assets,
+        urdf_source,
     })
 }
 
@@ -290,6 +377,70 @@ fn pinned_urdf(bytes: &[u8]) -> Option<String> {
     let pin = sources.next()?.files.urdf?;
     (sources.next().is_none() && pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit()))
         .then(|| pin.to_ascii_lowercase())
+}
+
+// The fetched URDF's path under the workspace. A lock that names it in a
+// top-level `urdf` field (`<dest>/<path>`) uses that; the SO-101 lock does not,
+// and keeps it at `SO101_URDF_SOURCE`.
+fn urdf_source(bytes: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Lock {
+        urdf: Option<String>,
+    }
+    let named = serde_json::from_slice::<Lock>(bytes).ok()?.urdf;
+    let path = named.as_deref().unwrap_or(SO101_URDF_SOURCE);
+    let parts: Vec<_> = path.split('/').collect();
+    (parts.len() >= 2 && parts.iter().all(|part| component(part))).then(|| format!("assets/{path}"))
+}
+
+// The part of a `package://` path inside the package folder. The path may
+// start with folders above the package, as `robots/panda_description/meshes/`
+// does for the package folder `.../robots/panda_description`.
+// The fetched file a URDF mesh filename names, and where the fetcher copies it
+// under `body/`. A relative name is resolved against the URDF's folder. A
+// `package://<package>/<path>` name is resolved against the package folder,
+// the folder above the URDF's folder.
+fn package_relative<'a>(package_dir: &str, path: &'a str) -> Option<&'a str> {
+    let inside = package_dir.split_once('/')?.1;
+    let mut prefix = inside;
+    loop {
+        if let Some(rest) = path.strip_prefix(prefix).and_then(|r| r.strip_prefix('/')) {
+            return Some(rest);
+        }
+        prefix = prefix.split_once('/')?.1;
+    }
+}
+
+fn mesh_paths(source_dir: &str, filename: &str) -> Option<(String, String)> {
+    let (base, relative) = match filename.split_once("://") {
+        None => (source_dir.to_owned(), filename),
+        Some(("package", rest)) => {
+            let (_, path) = rest.split_once('/')?;
+            let package_dir = source_dir.rsplit_once('/')?.0;
+            (package_dir.to_owned(), package_relative(package_dir, path)?)
+        }
+        Some(_) => return None,
+    };
+    let depth = base.split('/').count();
+    let mut parts: Vec<&str> = base.split('/').collect();
+    for part in relative.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.len() <= 2 {
+                    return None;
+                }
+                parts.pop();
+            }
+            part if component(part) => parts.push(part),
+            _ => return None,
+        }
+    }
+    if parts.len() <= depth {
+        return None;
+    }
+    let copy = parts[depth..].join("/");
+    Some((parts.join("/"), format!("body/{copy}")))
 }
 
 // Every file the lock pins, at `assets/<dest>/<path>` where the fetcher

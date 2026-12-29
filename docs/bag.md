@@ -590,6 +590,33 @@ REFUSED (not played):
 Silence here would be the worst outcome: a viewer showing one topic and no
 explanation for the missing one.
 
+### Recorded RCP command channels are refused BY NAME
+
+Plain `cerulion bag play` publishes directly into the live shared-memory
+namespace. If a `std_msgs/String` channel (decided from its effective published
+schema hash, including hash `0` placeholders, never from the recorded schema
+name) carries any recorded RCP command envelope (a top-level JSON object with
+`tool` and `args` keys), the player refuses the **entire channel** by name,
+prints why, and plays the remaining channels:
+
+```
+REFUSED (not played):
+  /arm/rcp/command: channel carries recorded RCP command frames; plain `cerulion bag play` refuses
+        command channels so a recording cannot move a live robot driver or release its e-stop.
+        Use `cerulion bag play <BAG> --resim all` to re-execute the recorded graph on a private
+        shared-memory namespace (a node that drives hardware directly still does so during a
+        resim, so devices must be safe to drive or disconnected).
+```
+
+Refusal applies to every frame on a flagged channel regardless of topic name,
+whether a live producer or subscriber is currently attached, or whether
+`--start-offset` / `--duration` excludes the command frame. `cerulion bag info
+--json` also excludes refused RCP command channels from its
+`play_recorded_messages` assessment. Use `cerulion bag play <BAG> --resim all`
+to re-execute the recorded graph on a private shared-memory namespace, bearing
+in mind that a node driving hardware directly still does so during a resim, so
+devices must be safe to drive or disconnected.
+
 ### Timing
 
 Recorded stamps come from the **producing process's clock**, and stamps from
@@ -671,6 +698,32 @@ summary still reports slipped frames; those are the structural case above.
 The player retains no late-joiner history. A viewer that attaches mid-run sees
 what is published *after* it attaches; `--loop` gives it the next pass.
 
+### Rejected frames and exit status
+
+When `cerulion bag play` finishes with 0 frames published across all selected
+topics and at least one frame rejected, it prints the summary table, prints an
+error naming each topic with rejected frames and why, and exits **1**. For a
+channel whose recorded schema hash is 0, the error
+says the channel records schema hash 0, so no type was recorded for it, and the
+frames failed wire validation against hash 0. Hash 0 does not say how it arose:
+the bag may have been opened before the topic sent anything, or the publisher
+may stamp hash 0 itself; for other rejections, it says the frames failed wire validation against
+the channel's recorded schema hash. Frames that cannot be decoded as Cerulion wire
+frames (too short for the header, an unparseable header, or `total_size`
+different from the frame length) are reported as decode failures instead,
+because their schema hash was never compared. One exception: on a channel
+rewritten from an earlier schema hash, a frame whose header hash differs from
+the recorded hash is refused before its size is checked, so it is reported as a
+schema mismatch even if it is malformed. A topic with both schema hash
+mismatches and undecodable frames lists each cause with its own frame count.
+A mix of a fully rejected topic and empty
+(0-frame) topics with nothing published still exits 1.
+
+When at least one frame is published (partial rejection), `cerulion bag play`
+keeps exit **0** and prints a `warning:` line in the summary naming any topic
+where 0 frames were played and at least one was rejected, with the same reason.
+`--topics` scopes the check to the selected topics.
+
 ### A non-finalized bag is refused
 
 Playback needs the summary footer a clean recorder shutdown writes. A bag from a
@@ -732,14 +785,14 @@ limits).
 | ros2 | cerulion | Notes |
 |---|---|---|
 | `ros2 bag record <topics>` | same | |
-| `-a` / `--all` | `-a` / `--all` | Cerulion's internal channels (`__cerulion/*`, `/bagd/*`) and `cerulion-netd` MIRRORS of other robots' topics are never auto-selected. |
-| `-e` / `--regex` | `-e` / `--regex` | |
+| `-a` / `--all` | `-a` / `--all` | Topics that appear after recording starts are recorded too, from the moment the recorder attaches. Cerulion's internal channels (`__cerulion/*`, `/bagd/*`) and `cerulion-netd` MIRRORS of other robots' topics are never auto-selected. |
+| `-e` / `--regex` | `-e` / `--regex` | The pattern is applied once, when recording starts. Topics that appear later are not added. |
 | `-x` / `--exclude` | `-x` / `--exclude` | Narrows any selection, including an explicit list. |
 | `-o` / `--output` | `-o` / `--out` | |
 | `-b` / `--max-bag-size` | *(not mirrored)* | One recording is one file. Size-cap rotation is not supported: it would produce N sibling files with the coverage/health manifests in only the last one, so `bag info` on any earlier file would report a recorder that "never measured what else was live", false of a recording that measured it one file along. |
 | `-d` / `--max-bag-duration` | *(not mirrored)* | Neither splitting flag is mirrored. `--duration` STOPS the recording; it does not split it. |
 | `--storage` | *(not mirrored)* | Cerulion writes MCAP and nothing else. |
-| `--compression-*` | *(not mirrored)* | Cerulion bags are always uncompressed; the reader refuses a compressed chunk rather than mis-indexing it. |
+| `--compression-*` | `--compression none` (default) or `--compression zstd` | Controls MCAP chunk compression. Cerulion does not accept the ROS 2 flags. The reader enforces decompression limits for Zstd chunks and rejects other compression formats, including LZ4. |
 | `--max-cache-size`, `--polling-interval`, `--no-discovery`, `--snapshot-mode`, `--qos-profile-overrides-path` | *(not mirrored)* | No Cerulion equivalent. |
 
 Exactly ONE topic source is allowed: positional names, `-a`, or `-e`.
@@ -774,13 +827,13 @@ viewed but not re-executed.
 
 | Behaviour | Why |
 |---|---|
-| The topic set is what the run **DECLARES** | `--all` would sweep in a co-tenant graph, an external publisher or another bridge. |
+| With `--run` alone, the run's declared outputs are the starting set | Live discovery can add other eligible topics, including topics from another graph on the same machine. |
 | A declared topic with **no producer** costs that topic only | A graph legitimately holds outputs that have not fired yet; refusing the run over one would make the flag unusable. It is named on stdout and recorded in `record_coverage.json` as `declared_not_live`. |
 | **Zero** live declared topics REFUSES | Nothing about the run would be captured, so a bag would be worse than the refusal. |
-| **Live-service discovery is ON** | The declared set is inferred from the graph's outputs, which need not include every live producer. `CERULION_RECORD_DISCOVERY=off` opts out. |
+| Discovery is on by default when the run supplies the topic set | Set `CERULION_RECORD_DISCOVERY=off` to keep that set fixed. `--run` with `--all` keeps discovery on too. If you supply topics or `--regex`, your selection takes precedence and discovery stays off. |
 | Several live runs and no id REFUSES | Recording the wrong run looks exactly like recording the right one. |
 | **No** live run records standalone, loudly | An earlier `graph run` publishes no run record and is indistinguishable from no run. |
-| Every channel is `attached_late` | The recording starts where it attached; nothing before it is recoverable. |
+| Declared taps on a running graph are marked `attached_late` | Continuous recording excludes frames sent before each tap connects. A topic found in the initial scan can already be live even if its marker is false. |
 
 **Scheduler trace.** Every MULTI-PROCESS `graph run` creates its per-rank trace
 rings, recording or not, and declares them in its `run.json` as it creates
@@ -956,19 +1009,26 @@ Consequences, stated plainly:
   graph, its env and the scheduler trace. Use `cerulion graph run --record` for
   a replay-grade bag.
 
-A topic that is silent through the whole `--schema-wait-ms` window gets a
-hash-0 placeholder, permanently for that bag: MCAP channels are immutable once
-written.
+A topic without a valid wire header through the whole `--schema-wait-ms` window
+has its channel registration deferred until its first valid frame arrives, at
+which point it is registered with its real wire schema hash and resolved name.
+If no valid wire header arrives before a normal stop, finalize registers a
+hash-0 placeholder channel (with 0 messages if silent, or any headerless frames
+it received), whereas a recording whose recorder was killed (`SIGKILL`) does
+not list topics that never received a valid frame.
 
-### Loss is reported, never hidden
+### What sequence gaps tell you
 
-A data-only tap has no listener, so it is never sent late-joiner history: it
-records only what is published after it attaches. The summary reports bagd's own
-per-topic accounting, rendered from its **per-tap** health record so that:
+Continuous recording requests zero history from each publisher. It excludes
+retained frames sent before the recorder connected to that topic. For example,
+if a publisher sent `/tf_static` or the robot description only at startup,
+the bag may lack that state. Start recording before the first publication or
+republish the state after the recorder connects.
 
-- a **selected-but-silent** topic still gets a row (you can tell "never
-  selected" from "selected but nothing arrived"; on a `-a` capture that is the
-  difference between a working robot and a dead sensor);
+The summary reports what the recorder observed on each topic:
+
+- a **selected-but-silent** topic still gets a row. Zero frames means the
+  recorder observed none. It does not prove the publisher sent nothing;
 - a topic whose loss detection was **disabled** shows `?` rather than `0`.
   bagd zeroes the counters as unattributable when a wire-sequence anomaly
   disables gap detection, and when a topic is declared multi-publisher it never
@@ -976,9 +1036,24 @@ per-topic accounting, rendered from its **per-tap** health record so that:
   never happened, so each says why: *UNKNOWN, not zero* / *UNKNOWN by
   construction*.
 
-The bag carries the full detail (including first/last sequence and the
-reconciliation terms) in its `__cerulion/record_health.json` attachment, which
-the summary always names.
+The summary names the bag's `__cerulion/record_health.json` attachment, which
+includes `first_seq`, `last_seq`, and the reconciliation terms.
+
+When gap detection is armed, zero detected gaps means the recorder found no
+skips between the sequence numbers it observed. `last_seq` is the last
+sequence the recorder observed, not the last sequence the publisher sent.
+A short-lived local replacement publisher can exit before an already attached
+recorder receives its final sample. Without a later sequence to reveal the
+gap, `frames_lost` and `gap_events` can both stay at zero.
+
+When you control the publishers, finish publishing but keep them alive.
+Press Ctrl-C in `cerulion bag record` and wait for the `bag record finalized:`
+summary before stopping those publishers. The summary does not confirm that
+the final sample arrived. A delay or a publisher's recipient count does not
+prove delivery. To verify capture, check the finalized MCAP for the expected
+final payload on that topic. Identify the payload independently of the
+recording, using a value that distinguishes the final sample from earlier
+samples and samples from other publishers.
 
 ---
 
@@ -1067,11 +1142,27 @@ better answer; migration is for a recording of something you cannot do again.
 cannot answer **"what existed, and did I tap it?"**. A bag can finalize with
 `frames_lost = 0`, truthfully, while live producers stream outside the tapped
 set entirely and contribute no loss to count.
+`frames_lost` also counts
+headerless frames (frames with no valid wire header) that a deferred topic
+received after its 4 MiB staging buffer filled with headerless frames and
+before its first valid frame arrived. Those frames are dropped so the recorder
+can reach the valid frame and register the topic with its real schema, and the
+count makes that loss visible.
 
 So every finalized bag carries a second, separate attachment:
 `__cerulion/record_coverage.json`.
 
 ### What it says
+
+With live discovery enabled, a new topic can join an open recording. Its tap
+receives only frames published after it attaches. The recorder uses the first
+frame with a valid wire header to register the channel before writing its
+messages. If no such frame arrives before shutdown, its channel has a
+placeholder schema.
+
+Older recordings can report `appeared_after_bag_creation`, as in the example
+below. That recorder could not add a channel after opening the file. The
+missing frames are not recoverable from that bag.
 
 ```jsonc
 {
@@ -1095,10 +1186,11 @@ So every finalized bag carries a second, separate attachment:
 - **`source`**: `declared` (the caller named it) vs `discovered` (live-service
   enumeration found it). A discovered tap is attach-mode by construction, so it
   learns its schema from the first frame.
-- **`attached_late`**: the tap attached *after* the recording started, so its
-  topic is covered only from that instant. A data-only tap requests no
-  late-joiner history, so there is no mechanism by which it could be otherwise;
-  the marker exists so the row cannot be read as full coverage.
+- **`attached_late`**: the tap joined after recording started or the recorder
+  joined a running graph. The marker does not count missing frames. Even a
+  topic present at startup may have published before the recorder connected.
+  Continuous recording excludes those earlier frames. A window-only Flashback
+  may include retained frames, but cannot guarantee the start of the stream.
 - **`untapped`**: every live producer that is NOT in the bag, with its reason:
   `excluded_internal`, `remote_mirror`, `budget_exhausted`,
   `appeared_after_bag_creation`, `attach_failed`. The first two are exclusions
@@ -1116,13 +1208,14 @@ So every finalized bag carries a second, separate attachment:
 
 ### How to read it
 
-`cerulion bag info` prints it:
+For the older manifest above, `cerulion bag info` prints the following.
+The advice about widening the window applies to the older recorder:
 
 ```
 record coverage: 2 topic(s) tapped (1 declared, 1 discovered); live-service enumeration RAN.
 TOPIC                                       FRAMES  TAPPED VIA
 /imu                                           400  declared
-/lowstate                                       91  discovered  [attached after the recording started — no back-fill]
+/lowstate                                       91  discovered  [attached after the recording started; no back-fill guaranteed]
 coverage: INCOMPLETE — 1 live producer(s) existed that this bag does NOT contain:
   /camera/h264                             appeared_after_bag_creation
   appeared_after_bag_creation: MCAP channels are registered when the bag is created and are immutable afterwards, so a producer that appears later can be given no channel. Hold bag creation open longer by setting `CERULION_RECORD_DISCOVERY_SETTLE_MS=<ms>` in the recording's environment — that reaches every path, including `cerulion graph run --record`, which builds the recorder's command line itself. `cerulion bagd --discovery-settle-ms <ms>` is the same knob for a recorder you invoke by hand.
@@ -1133,25 +1226,34 @@ per-topic coverage detail (incl. each untapped topic's full reason) is in the ba
 That block is the renderer's own output for the manifest above it, kept in step
 by `bag_cmd::tests::the_bag_info_example_in_docs_bag_md_is_what_the_renderer_prints`.
 Two rows carry more than their tag when they have more to say: a `remote_mirror`
-names the origin robot, and an `attach_failed` carries the transport's own
-message: the tag alone does not distinguish two robots' mirrors, nor slot
-exhaustion from a service that vanished.
+names the origin robot or says `origin unavailable` if discovery found only
+the transport marker. It means that a mirror was seen, so the topic stays
+excluded for the rest of the recording. It does not say that the topic's current
+producer is a mirror. An `attach_failed` carries the message: the tap could not
+be opened, or it ended because the source of its frames could not be proven. In
+the second case the topic can also be listed as tapped, with the frames recorded
+before it ended.
 
 A bag with **no** manifest predates the manifest itself, and `bag info` says so
 explicitly: an absence of information, never a clean bill of health. A bag that
 is not finalized says something different again: its attachment index is
 missing, so the manifest could not be *looked at* (it may well be in the file).
 
-### `bag record` opts OUT of discovery
+### When the recorder adds topics
 
-Discovery defaults ON for the `--topics-json` path (`graph run --record`), whose
-tap set is INFERRED from the graph's declared outputs, which need not name
-every live producer. It defaults OFF for `cerulion bag record`, which owns
-its own selection policy: `--topic` is an explicit list an auto-add would
-overrule, and `--all` / `--regex` already enumerate the live topic set
-themselves (applying the same excluded-prefix list and the same netd-mirror
-fold). Such a bag records `enumerated: false`, so a reader is told that its
-empty `untapped` list is not a coverage claim.
+By default, `cerulion graph run --record` and `cerulion bag record --run`
+start from the graph's declared outputs and look for other live topics.
+`cerulion bag record --all` starts from every live local topic. All three
+keep looking after the file opens. A directly invoked `cerulion bagd` does
+the same with `--topics-json`. `--exclude` also applies to topics found later.
+If the recorder finds a topic it cannot add, it names the topic in a warning
+and in `record_coverage.json`.
+
+If you name topics or use `--regex`, `bag record` selects topics
+at startup and does not add new ones later. This also applies with `--run`.
+For example, `cerulion bag record --run /odom /tf` takes the run's identity
+but records only the two named topics. For `bagd`, use `--topic` for a fixed
+selection.
 
 ### Turning discovery OFF
 
@@ -1163,14 +1265,9 @@ recorder:
 | `CERULION_RECORD_DISCOVERY=off` | **Every** path, including `cerulion graph run --record` |
 | `cerulion bagd --no-live-discovery` | Only a `cerulion bagd` you invoke **yourself** |
 
-The flag is the more obvious of the two and is unreachable from the one path
-where discovery is ON by default: `graph run --record` builds the recorder's
-command line internally (`--out`, `--topics-json`, `--ring`, `--ready-file`,
-`--attach`, and optionally `--iox2-config` / `--schema-catalog`, nothing else),
-so there is nowhere to type it. That is why the environment switch exists; it
-mirrors `CERULION_NETWORK=off` and `CERULION_TOPIC_LIVENESS=off`. Only the exact
-value `off` disables; anything else is a **loud** warn and leaves the command
-line's own decision standing, so a typo cannot quietly turn coverage off.
+Use the environment switch for `graph run --record` and `bag record --run`.
+Neither accepts the `bagd` flag. Only the exact value `off` disables discovery.
+Any other value prints a warning and leaves the selection rule in effect.
 
 The same asymmetry applies to the discovery SETTLE window (how long bag creation
 is held open for the live topic set to stop changing):
@@ -1197,7 +1294,7 @@ DRIVERS and how each input queued its frames.
 | `trace_format` | "Can this binary decode my trace records at all?" A reader refuses a bag stamped ABOVE its own supported version, rather than decoding a stream it does not understand |
 | `coordination` | "Which execution contract was I recorded under?": `lockstep` or `free_run` |
 | `node_external` | "Which of my nodes ran as `external` (driver) nodes?": a map of node id to `true` or `false`, one entry for every node of the recorded graph but its `ros2:` entries, `true` where the loaded node declared the `external` policy. A resim judges drivers by it and refuses a build that declares any node differently (exit 2, naming each node). ABSENT on a bag recorded before the key existed: the build you replay declares the drivers, and a warning says so. A value that is not such a map (`null` included), or one that names a node the embedded graph does not run or leaves one out, is refused with exit 2. A Cerulion older than the key reads the bag and ignores it |
-| `node_inputs` | "How did each of my inputs queue its frames?": a map of node id to a map of input name to `{"backpressure": ..., "depth": ...}`, one entry for every node of the recorded graph but its `ros2:` entries, holding every input the graph wires it. `backpressure` is `block`, `drop_oldest` or `sample(N)` and `depth` the queue depth, as the run read the input: the graph's `backpressure:` and `depth:` keys where it sets them, the node's `#[input]` declaration otherwise. A `--verify` resim allows for a `block` input holding its producer only where this map names the input `block` at the depth the build you replay gives it; any other input's slot is judged as if nothing held its producer. ABSENT on a bag recorded before the key: a `block` input counts only where the embedded graph sets both `backpressure: block` and `depth:` for it. A value that is not such a map counts as absent. A Cerulion older than the key reads the bag and ignores it |
+| `node_inputs` | "How did each of my inputs queue its frames?": a map of node id to a map of input name to `{"backpressure": ..., "depth": ...}`, one entry for every node of the recorded graph but its `ros2:` entries, holding every input the graph wires it. `backpressure` is `block`, `drop_oldest` or `sample(N)` and `depth` the queue depth, as the run read the input: the graph's `backpressure:` and `depth:` keys where it sets them, the node's `#[input]` declaration otherwise. A `--verify` resim allows for a `block` input holding a producer in its own worker process only where this map names the input `block` at the depth the build you replay gives it; any other such input's slot is judged as if nothing held its producer. A `block` input in another worker process stands its producer down whatever this map says, by the split-edge rules of [`docs/replay_determinism_footguns.md`](replay_determinism_footguns.md). ABSENT on a bag recorded before the key: a `block` input counts only where the embedded graph sets both `backpressure: block` and `depth:` for it. A value that is not such a map counts as absent. A Cerulion older than the key reads the bag and ignores it |
 
 `recorder.json` also carries `env_names_left_out`: how many environment
 variables the bag's `env.json` left out because their name is not valid UTF-8,
@@ -1227,6 +1324,21 @@ units runs them in one worker process and stamps `free_run`, one rank per unit.
 The variable is an execution-mode switch rather than a tuning knob; see
 [`docs/multi_process.md`](multi_process.md) for the contract. All four rows
 describe current behaviour.
+
+**A bag from a newer Cerulion is refused with the upgrade remedy.** A resim
+refuses (exit 2) a bag stamped with a `trace_format` above the highest this
+build reads, and a bag whose `coordination` stamp this build does not know at
+a format it reads, before it reads the bag's graph or any trace record. The
+message says a newer Cerulion recorded the bag, adds
+the bag's `cerulion_version` in parentheses when it is a plain version token
+(ASCII letters, digits, `.`, `-` and `+`, at most 64 bytes) whose
+`MAJOR.MINOR.PATCH` is above this build's, names the format
+or the stamp and this Cerulion's version, and ends
+`Upgrade Cerulion to replay it.` The recording is sound, and an upgraded
+Cerulion replays it. On 2.1.0 or an earlier release the same refusal names the
+newer scheduler-trace format, or the unknown `coordination` stamp, and then
+calls the recording corrupt or hand-edited and says to re-record it. That
+recording is sound too: upgrade Cerulion to replay it.
 
 
 **A stamp never under-claims, which means every bag this build writes with a
@@ -1554,8 +1666,8 @@ did before format 10. A reader below 10 reads past the flag and would judge a
 node stopped before the checkpoint as one that owed fires, so the stamp moves
 and that reader refuses the bag. A later section version can define more flag
 bits, which this build reads past; a change to what they mean for a resim
-comes with a new `trace_format`, which this build refuses with "upgrade to
-replay it".
+comes with a new `trace_format`, which this build refuses with "Upgrade
+Cerulion to replay it."
 
 ### Window heads (`trace_format` 11)
 
@@ -1613,16 +1725,16 @@ compared, because a resim never gives a driver its device. A stop the resim
 makes in a short rank's tolerated ragged tail is tolerated with the re-fire
 that made it, under the same window as the fire comparison.
 
-A NODE-STOP record whose cause is none of the three is refused (exit 2). In a
-bag stamped past the formats this build reads, a newer or foreign writer added
-the cause, and the resim refuses it as it refuses an unknown record kind,
-saying to upgrade cerulion. In a bag stamped 12 or below, the cause cannot be
-a newer writer's, since a format at or below this build's defines no other
-cause, so the bag is corrupt (`bag internal consistency check failed`).
+A NODE-STOP record whose cause is none of the three is refused (exit 2). For
+a bag stamped past the formats this build reads, the resim never reaches its
+records: `cerulion bag play --resim` refuses it by its format first, saying a
+newer Cerulion recorded it and to upgrade. In a bag stamped 12 or below, the cause
+cannot be a newer writer's, since a format at or below this build's defines no
+other cause, so the bag is corrupt (`bag internal consistency check failed`).
 A Flashback capture that holds one is not resimmable, and its
-`anchor.resimmable_reason` reads the capture's own stamp the same way: a newer
-or foreign writer's cause, with the upgrade remedy, past the formats this
-build reads, and a corrupt trace at 12 or below.
+`anchor.resimmable_reason` reads the capture's own stamp: a newer or foreign
+writer's cause, with the upgrade remedy, past the formats this build reads,
+and a corrupt trace at 12 or below.
 Four more stop records are refused before the first replayed step as a
 corrupt bag (`bag internal consistency check failed`, exit 2): one stamped
 with a rank the bag has no trace manifest for, and three shapes no recorder
@@ -1769,17 +1881,18 @@ Two consequences worth stating plainly:
 
 ### What `bag info` / the `bag play` banner report
 
-Each channel resolves to exactly one of SEVEN readings (six markers plus the
+Each channel resolves to exactly one of EIGHT readings (seven markers plus the
 unmarked case), and they are kept apart because they mean different things and
 carry different remedies:
 
-| Reading | Meaning | Renders? |
+| Reading | Meaning | Renders if the viewer resolves the frame's schema hash? |
 |---|---|---|
 | (no marker) | The hash resolves against THIS machine's own corpus | yes |
-| `[from the bag's own schema records]` | This machine never compiled it; the bag brought the definition | yes: `bag play` hands it to the viewer |
+| `[from the bag's own schema records]` | This machine never compiled it; the bag brought the definition | Only if the viewer can also resolve its nested types. A workspace override of a built-in dependency can prevent rendering. |
 | `[defined by the bag, but the viewer cannot use that form]` | The definition is workspace-YAML. `topic echo` / `bag info` read it; `cerulion-vizd` parses only ROS `.msg` (the YAML parser lives in the CLI engine, which the daemon must not depend on) | decodes, does not render: express the type as a `.msg` and re-record |
 | `[defined by the bag under a BUILT-IN name — the viewer refuses it]` | The bag carries a definition under a name that is ALSO a built-in; the viewer refuses to guess which one is meant | no: rename the type, or re-record against the built-in |
 | `[named, but this build cannot decode it]` | The bag says what the type is and carries no text, and this build's copy hashes differently, a corpus skew | no |
+| `[no schema recorded (placeholder hash 0)]` | The channel descriptor carries schema hash 0, so no type was recorded for it: either the bag was opened before the topic sent anything, or the publisher stamps hash 0 itself. `cerulion bag play` rejects frames whose wire hash differs from 0 and plays frames that carry hash 0 | only if its frames were rejected: record again with a longer `cerulion bag record --schema-wait-ms` (default 2000), or start the recording while the topic is publishing |
 | `[hash resolves to nothing here]` | Nothing local knows it and the bag says nothing about it | no: re-record so the bag carries the definitions, or point `DDS_BRIDGE_CONFIG` at a `msg_dirs` |
 | `[no Cerulion descriptor — unplayable]` | The channel carries no Cerulion descriptor at all, so there is no hash to resolve and the route is refused outright. Deliberately NOT folded in with the row above: that row's remedy is about resolving a hash, and cannot help a channel that has none | no: the channel was not recorded through Cerulion |
 
@@ -1789,6 +1902,13 @@ different definitions of one type name, which is exactly the shape that renders
 nothing while looking fine.
 
 ### How a played bag reaches the viewer
+
+The marker `[from the bag's own schema records]` tells you where the CLI found
+the definition. The viewer must also resolve the frame's schema hash. For
+example, if a custom message uses a workspace override of a built-in type,
+the viewer can accept the outer message but keep its own built-in definition.
+The resulting layout can have a different hash. Give the override its own
+package name and update the outer message before recording again.
 
 `cerulion-vizd` builds its `FrameWalker` at daemon boot from
 `native_ros2_messages::BUILTIN_MSGS` plus, if `DDS_BRIDGE_CONFIG` is set, that
@@ -1800,11 +1920,11 @@ it does so quietly: vizd attaches `ok: true`, `cerulion viz` prints
 `warn!` per unknown hash in `vizd.log`.
 
 So vizd takes a `schemas` control request that side-loads definitions into that
-walker, and `bag play` offers the bag's definitions over it while it plays:
+walker, and `bag play` offers the `.msg` definitions for selected topics and their dependencies:
 
 ```
 cerulion bag play go2.mcap        # publishes, and keeps offering its definitions
-cerulion viz /lowstate            # spawns vizd if needed; it learns the type and renders
+cerulion viz /lowstate            # starts vizd if needed; rendering requires a matching schema hash
 ```
 
 The offer REPEATS (every 2 s) rather than firing once, because of the order the
@@ -1826,13 +1946,14 @@ holding those `.msg` files, or point `DDS_BRIDGE_CONFIG` at a config whose
 
 | Limit | Why | Remedy |
 |---|---|---|
+| [A recording can miss its final sample with no detected gap](#what-sequence-gaps-tell-you) | A gap needs a later observed sequence. | Press Ctrl-C in `cerulion bag record` and wait for `bag record finalized:` before stopping publishers you control. Check the expected final payload in the finalized MCAP when it matters. |
 | Playback is not confined to this machine: its frames reach every consumer of those topics here, and while `cerulion-netd` exports one of those topics for another run, every machine netd serves receives that topic's frames too | Playback publishes onto this machine's shared-memory namespace under the recorded topic names, so whatever reads those topics on this machine receives the frames, netd's egress included; under `CERULION_LAN_ACCESS=open` netd also serves any live topic a peer demands by name, and `cerulion-remoted` streams any topic a paired desk with observe access demands; a `cerulion graph run` with an enabled `network:` block runs its own gateway, which serves the topics its `egress:` marks `external: true`, and a `cerulion graph run`, `cerulion node run` or `cerulion ros2 attach` that cannot use `cerulion-netd` runs its own permissive gateway, which serves any live topic a peer demands by name | To keep a bag's frames on this machine, play it while no Cerulion process here serves topics to the network: no `cerulion-vizd` unless it was started with exactly `CERULION_NETD_NETWORK=off`, no `cerulion-netd` unless it was started that way, no `cerulion-remoted`, and every `cerulion graph run`, `cerulion node run` and `cerulion ros2 attach` here running local-only (`--local` on `graph run` and `node run`, or `CERULION_NETWORK=off` for any of them). `cerulion viz` starts vizd; it runs until it is sent SIGINT or SIGTERM and starts `cerulion-netd` again within seconds of netd stopping, so stop vizd before netd. With neither daemon running, `CERULION_NETD_NETWORK=off CERULION_VIZD_NETWORK=off cerulion viz <TOPIC>` starts both local-only, and `cerulion topic echo --local` starts no daemon. A networked `cerulion graph run`, `cerulion node run` or `cerulion ros2 attach`, `cerulion viz`, and `cerulion topic` and `cerulion schema info` commands that reach the network start netd when it is not running; it then stays up until nothing has been connected to it for its idle grace (30 s by default; each `daemon.netd` check of `cerulion doctor` restarts that wait), and never exits on its own if it was started with `CERULION_NETD_LISTEN` set |
 | Inter-topic alignment comes from file position, so it is accurate to the recorder's flush window (~100 ms), not better | Cross-channel stamp comparison is the forbidden operation: stamps from different producers share no number line | None: inherent to the design |
 | A channel behind by more than 16 of its own deltas fast-forwards at up to 4x its recorded rate until it catches up | The deficit is carried in full so alignment is preserved; only the RATE is bounded, using the channel's own cadence. Routine write-batching deficits fall inside the free window and cost no wall time | None: inherent to the trade-off (the alternative is an unbounded backlog dump) |
 | The 4x bound does not apply to a channel whose consecutive stamps are identical | There is no recorded cadence to divide; such frames publish as fast as the loop runs | None: faithful to the recording (it says those frames were simultaneous) |
 | bagd's **declared** tap attach is all-or-nothing, so the preflight narrows but cannot close the exit-between-probe-and-attach window | The preflight probe is itself a TOCTOU: a producer can exit between it and bagd's own attach. (A DISCOVERED tap is deliberately not all-or-nothing: an inference is not a request, so its failed open is ledgered as `attach_failed` and retried, never fatal) | None: the declared attach fails as a whole, so start the recorder once every declared producer is stable |
-| **With discovery ON** (`graph run --record`, or a hand-run `cerulion bagd` that was given `--topics-json`): a producer that appears AFTER the bag is created is NAMED, not recorded, and that is permanent | MCAP channels are registered when the bag is created and are immutable afterwards (`BagWriter::create` takes the complete topic list up front, and rotation reuses that set verbatim), so a topic discovered later can be given no channel. Discovery closes the window BEFORE creation (bagd enumerates the live service directory, re-enumerates whenever the kernel reports that directory changed, and HOLDS bag creation open while discovery is still finding things) and reports whatever falls outside it: the topic lands in `record_coverage.json` as `appeared_after_bag_creation`, `cerulion bag info` prints it, and the run's terminal line escalates to a WARN | Widen the pre-creation window: `CERULION_RECORD_DISCOVERY_SETTLE_MS=<ms>` on every path (including `graph run --record`, which builds bagd's argv itself), or `cerulion bagd --discovery-settle-ms <ms>` on one you launch by hand. **Not** `--schema-wait-timeout-ms`, which is a force-create deadline for schema learning, not a hold-open. A producer that appears after the bag is created cannot be added to that bag |
-| **With discovery OFF** (which is `cerulion bag record` always, and any recorder run under `CERULION_RECORD_DISCOVERY=off`), a topic that appears mid-recording is neither recorded NOR named | `bag record` sets `discover_live = false` (it owns its own selection policy), and that flag short-circuits discovery entirely, so nothing is watching for the topic and there is nothing to write into `untapped` either. The bag records `enumerated: false`, which is the accurate form of "nobody looked", but it cannot name what it did not look for | Nothing widens a window that is not open. Re-run the capture with the producer already live, or use `graph run --record` (where discovery is on) if you need the recorder to pick up producers that register after it arms. `--discovery-settle-ms` is **inert** here: the hold is released immediately when discovery is off |
+| **With discovery on**, a topic that starts later can miss its first frames | Discovery continues after the file opens. Continuous recording requests zero history. The recorder adds the channel to the open file and marks the topic `attached_late` in `record_coverage.json` | If the first frame matters, wait for the recorder to attach before publishing. The settle window controls initial file creation only |
+| **With discovery off**, the recorder does not add new topics after startup | The topic set is fixed. An empty `untapped` list with `enumerated: false` does not mean every live topic was recorded. | To pick up new topics, use `graph run --record`, `bag record --all`, or let `bag record --run` select the run's topics, with `CERULION_RECORD_DISCOVERY` unset. The settle interval has no effect when discovery is off. |
 | A non-finalized bag cannot be played | The zero-copy frame walk needs the summary footer | None: only a finalized bag is playable |
 | A type NEITHER this machine NOR the bag defines still renders nothing | Nothing anywhere knows it: the bag can only carry what its recording machine could resolve | Re-record from a workspace that holds the `.msg` files |
 | A replay of a free-run recording holds each rank's reads, the recorded frames it consumes and each pass's recorded schedule in memory, up to `--verifier-record-budget` records of each (default 3000000), so over the read log or the frames a rank whose recorded reads it feeds or gates is refused (exit 2) before its first step, and any other rank runs with its re-derivation verdict stood down. A lockstep recording is not limited | The replay plans those reads from the recording before the first step. `--duration` limits the read-log count to the steps inside its window, but the frame index still covers the whole recording | Raise `--verifier-record-budget <COUNT>` (about 330 bytes of memory for each read), bound the replay with `--duration`, or replay a shorter recording. The refusal names the count, the budget and, for the reads, the step and time at which the rank ran past it. Which ranks a replay feeds or gates is under "Read identity" above |

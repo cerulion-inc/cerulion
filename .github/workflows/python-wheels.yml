@@ -1,0 +1,483 @@
+name: Python wheels
+
+on:
+  pull_request:
+    paths:
+      - "crates/cerulion_py/**"
+      - ".github/workflows/python-wheels.yml"
+      - "docs/python.md"
+      - "docs/rcp.md"
+      - "LICENSE"
+      - "docs/legal/**"
+      - "tools/release/about.toml"
+      - "tools/release/about.hbs"
+  push:
+    tags:
+      - "python-v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: python-wheels-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  third-party-licenses:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: "1.95.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        with:
+          toolchain: "1.95.0"
+      - run: cargo install cargo-about --version 0.9.2 --locked --features cli
+      - working-directory: crates/cerulion_py
+        run: |
+          cargo about generate -c ../../tools/release/about.toml --locked --fail \
+            -o THIRD-PARTY-LICENSES.md ../../tools/release/about.hbs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: third-party-licenses
+          path: crates/cerulion_py/THIRD-PARTY-LICENSES.md
+          if-no-files-found: error
+
+  build-wheels:
+    name: Build wheel (${{ matrix.platform }})
+    needs: third-party-licenses
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: manylinux_2_28_x86_64
+            os: ubuntu-22.04
+            rust_target: x86_64-unknown-linux-gnu
+            manylinux: "2_28"
+          - platform: manylinux_2_28_aarch64
+            os: ubuntu-22.04-arm
+            rust_target: aarch64-unknown-linux-gnu
+            manylinux: "2_28"
+          - platform: macosx_11_0_arm64
+            os: macos-15
+            rust_target: aarch64-apple-darwin
+            manylinux: "off"
+    env:
+      RUSTUP_TOOLCHAIN: "1.95.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        with:
+          toolchain: "1.95.0"
+          targets: ${{ matrix.rust_target }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: third-party-licenses
+          path: crates/cerulion_py
+      - name: Build cp311-abi3 wheel (Python 3.11-3.14)
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          maturin-version: "1.16.0"
+          working-directory: crates/cerulion_py
+          target: ${{ matrix.rust_target }}
+          manylinux: ${{ matrix.manylinux }}
+          rust-toolchain: "1.95.0"
+          args: --release --locked -i python3.11 --out dist
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.10"
+      - name: Build cp310 wheel (Python 3.10, non-abi3)
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          maturin-version: "1.16.0"
+          working-directory: crates/cerulion_py
+          target: ${{ matrix.rust_target }}
+          manylinux: ${{ matrix.manylinux }}
+          rust-toolchain: "1.95.0"
+          args: --release --locked --no-default-features -i python3.10 --out dist
+      - name: Build interop fixture
+        working-directory: crates/cerulion_py
+        env:
+          # The manylinux container can leave root-owned files in the wheel build directory.
+          CARGO_TARGET_DIR: ${{ runner.temp }}/fixture-target
+        run: cargo build --release --locked -p cerulion_py_fixtures
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel-${{ matrix.platform }}
+          path: crates/cerulion_py/dist/*.whl
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fixture-${{ matrix.platform }}
+          path: ${{ runner.temp }}/fixture-target/release/cerulion_py_fixture
+          if-no-files-found: error
+
+  assemble:
+    needs: build-wheels
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: wheel-*
+          path: native-wheels
+      - run: python -m pip install 'pip>=25.1' 'wheel>=0.45,<1' 'packaging>=24' 'twine>=6' 'pytest>=8,<9' --upgrade
+      - run: python -m pytest crates/cerulion_py/scripts/test_wheel_set.py -q
+      - name: Assemble and verify release wheels
+        shell: bash
+        run: |
+          shopt -s nullglob
+          mkdir dist checksums
+          for platform in manylinux_2_28_x86_64 manylinux_2_28_aarch64 macosx_11_0_arm64; do
+            files=( "native-wheels/wheel-$platform/"* )
+            if [ "${#files[@]}" -ne 2 ]; then
+              echo "::error::Expected two wheel artifacts (cp311-abi3 and cp310) for $platform, got ${#files[@]}"
+              exit 1
+            fi
+            for file in "${files[@]}"; do
+              if [[ "$file" != *.whl ]] || [ ! -f "$file" ]; then
+                echo "::error::Unexpected wheel artifact for $platform: $file"
+                exit 1
+              fi
+              cp "$file" dist/
+            done
+          done
+
+          export SOURCE_DATE_EPOCH
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          script=crates/cerulion_py/scripts/wheel_set.py
+          python "$script" derive-pure dist/*-cp311-abi3-manylinux_2_28_x86_64.whl --out-dir dist
+          args=( --crate-dir crates/cerulion_py --root-dir . --require-third-party-inventory )
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/tags/python-v* ]]; then
+            if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+              echo "::error::$GITHUB_REF_NAME ($GITHUB_SHA) is not an ancestor of origin/main"
+              exit 1
+            fi
+            args+=( --expect-version "${GITHUB_REF_NAME#python-v}" )
+          fi
+          python "$script" verify dist "${args[@]}"
+          python -m twine check --strict dist/*.whl
+          (cd dist && sha256sum -- *.whl) > checksums/SHA256SUMS.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-release-wheels
+          path: dist/*.whl
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-release-sha256
+          path: checksums/SHA256SUMS.txt
+          if-no-files-found: error
+
+  smoke-native:
+    name: Smoke test (${{ matrix.platform.name }}, Python ${{ matrix.python-version }})
+    needs: assemble
+    runs-on: ${{ matrix.platform.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - name: ubuntu-22.04 x86_64
+            tag: manylinux_2_28_x86_64
+            os: ubuntu-22.04
+            image: ubuntu:22.04
+          - name: ubuntu-22.04 aarch64
+            tag: manylinux_2_28_aarch64
+            os: ubuntu-22.04-arm
+            image: ubuntu:22.04
+          - name: ubuntu-24.04 x86_64
+            tag: manylinux_2_28_x86_64
+            os: ubuntu-24.04
+            image: ubuntu:24.04
+          - name: ubuntu-24.04 aarch64
+            tag: manylinux_2_28_aarch64
+            os: ubuntu-24.04-arm
+            image: ubuntu:24.04
+          - name: macos-15 arm64
+            tag: macosx_11_0_arm64
+            os: macos-15
+            image: ""
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: python-release-wheels
+          path: ${{ runner.temp }}/wheels
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fixture-${{ matrix.platform.tag }}
+          path: ${{ runner.temp }}/fixture
+      - name: Install by name and run native tests
+        shell: bash
+        env:
+          CERULION_PY_FIXTURE: ${{ runner.temp }}/fixture/cerulion_py_fixture
+          CONTAINER_IMAGE: ${{ matrix.platform.image }}
+          EXPECTED_PLATFORM: ${{ matrix.platform.tag }}
+          PYTHON_VERSION: ${{ matrix.python-version }}
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          unset PYTHONPATH
+          cd "$RUNNER_TEMP"
+          chmod +x "$CERULION_PY_FIXTURE"
+
+          if [ -n "$CONTAINER_IMAGE" ]; then
+            # Run Linux wheel installs inside a clean Ubuntu container without Rust.
+            python -m pip download --only-binary=:all: -d deps wheels/*py3-none-any.whl
+            python -m pip download --only-binary=:all: -d test-deps 'pytest>=8,<9'
+            PYTHON_BIN="$(command -v python)"
+            PYTHON_ROOT="$(python -c 'import sys; print(sys.base_prefix)')"
+            docker run --rm --shm-size=512m \
+              --user "$(id -u):$(id -g)" \
+              -e HOME=/tmp \
+              -e PYTHONDONTWRITEBYTECODE=1 \
+              -e EXPECTED_PLATFORM \
+              -e PYTHON_VERSION \
+              -e PYTHON_BIN="$PYTHON_BIN" \
+              -e LD_LIBRARY_PATH="$PYTHON_ROOT/lib" \
+              -e CERULION_PY_FIXTURE=/smoke/fixture/cerulion_py_fixture \
+              -v "$PYTHON_ROOT:$PYTHON_ROOT:ro" \
+              -v "$RUNNER_TEMP:/smoke" \
+              -v "$GITHUB_WORKSPACE:/workspace:ro" \
+              "$CONTAINER_IMAGE" \
+              bash -euo pipefail -c '
+                grep -E "^(PRETTY_NAME|VERSION_ID)=" /etc/os-release
+                echo "ARCH=$(uname -m)"
+                if command -v cargo >/dev/null 2>&1 || command -v rustc >/dev/null 2>&1 || command -v rustup >/dev/null 2>&1; then
+                  echo "Expected a clean container without Rust (cargo/rustc/rustup)" >&2
+                  exit 1
+                fi
+                cd /smoke
+                "$PYTHON_BIN" -m venv smoke-venv
+                py=/smoke/smoke-venv/bin/python
+                "$py" -m pip install --no-index --find-links /smoke/wheels --find-links /smoke/deps --report /smoke/report.json cerulion
+                "$py" -m pip check
+                "$py" -c "
+          import json, os
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          installs = {e[\"metadata\"][\"name\"].lower(): e for e in json.loads(Path(\"/smoke/report.json\").read_text(encoding=\"utf-8\"))[\"install\"]}
+          selected = urlsplit(installs[\"cerulion\"][\"download_info\"][\"url\"]).path
+          expected_abi = \"cp310-cp310\" if os.environ[\"PYTHON_VERSION\"] == \"3.10\" else \"cp311-abi3\"
+          assert selected.endswith(f\"-{expected_abi}-\" + os.environ[\"EXPECTED_PLATFORM\"] + \".whl\"), selected
+          assert \"numpy\" in installs
+          "
+                "$py" -m pip install --no-index --find-links /smoke/test-deps "pytest>=8,<9"
+                tests=/workspace/crates/cerulion_py/tests
+                "$py" -m pytest -p no:cacheprovider -q \
+                  "$tests/test_packaging.py" "$tests/test_rcp_client.py" "$tests/test_roundtrip.py" \
+                  "$tests/test_bag.py" "$tests/test_transport_async.py" \
+                  "$tests/test_schemas.py" "$tests/test_docs.py"
+              '
+
+            so="$(find smoke-venv -name '_native*.so' -print -quit)"
+            [ -n "$so" ] || { echo "Native extension missing from venv" >&2; exit 1; }
+            dyn_syms="$(nm -D --defined-only "$so")"
+            leaked="$(grep -E 'iceoryx2|__internal_default_logger' <<< "$dyn_syms" || true)"
+            if [ -n "$leaked" ]; then
+              echo "Wheel exports hidden transport symbols:" >&2
+              printf '%s\n' "$leaked" >&2
+              exit 1
+            fi
+          else
+            python -m venv smoke-venv
+            py=./smoke-venv/bin/python
+            "$py" -m pip download --only-binary=:all: -d deps wheels/*py3-none-any.whl
+            "$py" -m pip install --no-index --find-links wheels --find-links deps --report report.json cerulion
+            "$py" -m pip check
+            "$py" - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from urllib.parse import urlsplit
+
+          installs = {entry["metadata"]["name"].lower(): entry for entry in json.loads(Path("report.json").read_text(encoding="utf-8"))["install"]}
+          selected = urlsplit(installs["cerulion"]["download_info"]["url"]).path
+          expected_abi = "cp310-cp310" if os.environ["PYTHON_VERSION"] == "3.10" else "cp311-abi3"
+          assert selected.endswith(f"-{expected_abi}-" + os.environ["EXPECTED_PLATFORM"] + ".whl"), selected
+          assert "numpy" in installs
+          PY
+
+            "$py" -m pip install 'pytest>=8,<9'
+            tests="$GITHUB_WORKSPACE/crates/cerulion_py/tests"
+            "$py" -m pytest -p no:cacheprovider -q \
+              "$tests/test_packaging.py" "$tests/test_rcp_client.py" "$tests/test_roundtrip.py" \
+              "$tests/test_bag.py" "$tests/test_transport_async.py" \
+              "$tests/test_schemas.py" "$tests/test_docs.py"
+          fi
+      - name: Import RCP from a native wheel without NumPy
+        if: matrix.python-version == '3.11'
+        shell: bash
+        env:
+          CONTAINER_IMAGE: ${{ matrix.platform.image }}
+          EXPECTED_PLATFORM: ${{ matrix.platform.tag }}
+        run: |
+          unset PYTHONPATH
+          cd "$RUNNER_TEMP"
+          if [ -n "$CONTAINER_IMAGE" ]; then
+            PYTHON_BIN="$(command -v python)"
+            PYTHON_ROOT="$(python -c 'import sys; print(sys.base_prefix)')"
+            docker run --rm \
+              --user "$(id -u):$(id -g)" \
+              -e HOME=/tmp \
+              -e EXPECTED_PLATFORM \
+              -e PYTHON_BIN="$PYTHON_BIN" \
+              -e LD_LIBRARY_PATH="$PYTHON_ROOT/lib" \
+              -v "$PYTHON_ROOT:$PYTHON_ROOT:ro" \
+              -v "$RUNNER_TEMP:/smoke" \
+              "$CONTAINER_IMAGE" \
+              bash -euo pipefail -c '
+                grep -E "^(PRETTY_NAME|VERSION_ID)=" /etc/os-release
+                echo "ARCH=$(uname -m)"
+                if command -v cargo >/dev/null 2>&1 || command -v rustc >/dev/null 2>&1 || command -v rustup >/dev/null 2>&1; then
+                  echo "Expected a clean container without Rust (cargo/rustc/rustup)" >&2
+                  exit 1
+                fi
+                cd /smoke
+                "$PYTHON_BIN" -m venv no-deps
+                py=/smoke/no-deps/bin/python
+                "$py" -m pip install --no-index --no-deps /smoke/wheels/*-cp311-abi3-"$EXPECTED_PLATFORM".whl
+                "$py" -c "
+          from importlib.util import find_spec
+          import cerulion
+          from cerulion.rcp import RcpClient
+          assert find_spec(\"numpy\") is None
+          assert cerulion.RcpClient is RcpClient
+          try:
+              cerulion.connect
+          except ModuleNotFoundError as exc:
+              assert exc.name == \"numpy\"
+              assert \"python -m pip install \x27numpy>=1.26\x27\" in str(exc)
+          else:
+              raise AssertionError(\"Native client access must ask for NumPy\")
+          "
+              '
+          else
+            python -m venv no-deps
+            py=./no-deps/bin/python
+            "$py" -m pip install --no-index --no-deps wheels/*-cp311-abi3-"$EXPECTED_PLATFORM".whl
+            "$py" - <<'PY'
+          from importlib.util import find_spec
+
+          import cerulion
+          from cerulion.rcp import RcpClient
+
+          assert find_spec("numpy") is None
+          assert cerulion.RcpClient is RcpClient
+          try:
+              cerulion.connect
+          except ModuleNotFoundError as exc:
+              assert exc.name == "numpy"
+              assert "python -m pip install 'numpy>=1.26'" in str(exc)
+          else:
+              raise AssertionError("Native client access must ask for NumPy")
+          PY
+          fi
+
+  smoke-pure:
+    name: Smoke test (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    needs: assemble
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, macos-15-intel]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+          architecture: x64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: python-release-wheels
+          path: ${{ runner.temp }}/wheels
+      - name: Install by name and run portable tests
+        shell: bash
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          unset PYTHONPATH
+          cd "$RUNNER_TEMP"
+          python -m venv smoke-venv
+          if [ "$RUNNER_OS" = Windows ]; then
+            py=./smoke-venv/Scripts/python.exe
+          else
+            py=./smoke-venv/bin/python
+          fi
+
+          "$py" -m pip install --no-index --find-links wheels --report report.json cerulion
+          "$py" -m pip check
+          "$py" - <<'PY'
+          import json
+          from importlib.util import find_spec
+          from pathlib import Path
+          from urllib.parse import urlsplit
+
+          import cerulion
+          from cerulion.rcp import RcpClient
+
+          installs = {entry["metadata"]["name"].lower(): entry for entry in json.loads(Path("report.json").read_text(encoding="utf-8"))["install"]}
+          selected = urlsplit(installs["cerulion"]["download_info"]["url"]).path
+          assert selected.endswith("-py3-none-any.whl"), selected
+          assert find_spec("numpy") is None
+          assert cerulion.RcpClient is RcpClient
+          assert not hasattr(cerulion, "connect")
+          PY
+
+          "$py" -m pip install 'pytest>=8,<9'
+          tests="$GITHUB_WORKSPACE/crates/cerulion_py/tests"
+          "$py" -m pytest -p no:cacheprovider -q "$tests/test_packaging.py" "$tests/test_rcp_client.py"
+
+  publish-pypi:
+    name: Publish wheels to PyPI
+    needs: [assemble, smoke-native, smoke-pure]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/python-v') && github.repository == 'cerulion-inc/cerulion'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    environment:
+      name: pypi
+      url: https://pypi.org/project/cerulion/
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: python-release-wheels
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: python-release-sha256
+          path: checksums
+      - name: Check release wheel hashes
+        shell: bash
+        run: |
+          cd dist
+          sha256sum --strict -c ../checksums/SHA256SUMS.txt
+          shopt -s nullglob
+          wheels=( *.whl )
+          [ "${#wheels[@]}" -eq 7 ] && [ "$(wc -l < ../checksums/SHA256SUMS.txt)" -eq 7 ]
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/
+          print-hash: true

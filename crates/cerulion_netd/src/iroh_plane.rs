@@ -104,6 +104,7 @@ use cerulion_wireclient::protocol::{
     decode_first_reply, is_unpaired_refusal, StreamPreamble, WireRequest, WireResponse,
 };
 use tokio::runtime::{Handle, Runtime};
+use tokio::sync::watch;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 
@@ -117,6 +118,13 @@ use crate::wan::{WanRegistry, WanRobot};
 /// loud rather than pin every other control op. Overridable via
 /// [`IrohMirrorPlane::with_dial_timeout`] (tests shorten it).
 pub const DEFAULT_WAN_DIAL_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long a release's undemand may still run once its outbound server stops.
+/// The undemand is one control round trip on an established connection, so a
+/// live robot answers within a round-trip time, well under this; a robot that
+/// died without closing never does, and the server's drop then waits at most
+/// this long for each release in flight instead of the 15 s dial timeout.
+const RELEASE_STOP_ALLOWANCE: Duration = Duration::from_secs(1);
 
 enum PlaneRuntime {
     Owned(Runtime),
@@ -291,6 +299,10 @@ pub struct IrohMirrorPlane {
     /// shared push substrate can consult it as a synchronous gate.
     missing_cache_noted: Arc<std::sync::Mutex<HashSet<String>>>,
     shared_control: Option<crate::shared_endpoint::SharedMirrorPlane>,
+    /// On a plane serving an outbound control client: turns true, or loses its
+    /// sender, when that server stops. An in-flight demand, probe, catalog or
+    /// schema query is then abandoned.
+    owner_stop: Option<watch::Receiver<bool>>,
 }
 
 impl IrohMirrorPlane {
@@ -354,6 +366,7 @@ impl IrohMirrorPlane {
             epoch_pushes: Arc::new(AsyncMutex::new(HashMap::new())),
             missing_cache_noted: Arc::new(std::sync::Mutex::new(HashSet::new())),
             shared_control: None,
+            owner_stop: None,
         }
     }
 
@@ -377,6 +390,14 @@ impl IrohMirrorPlane {
         state.shared_endpoint = true;
         drop(state);
         Ok(plane)
+    }
+
+    /// Abandon an in-flight demand, probe, catalog or schema query as soon as
+    /// `stop` turns true or its sender drops: the outbound server that owns
+    /// this plane is shutting down.
+    pub(crate) fn with_owner_stop(mut self, stop: watch::Receiver<bool>) -> Self {
+        self.owner_stop = Some(stop);
+        self
     }
 
     /// Consume through the serving host's endpoint without binding another one.
@@ -679,7 +700,7 @@ impl IrohMirrorPlane {
         if let Some(control) = &self.shared_control {
             return control.probe(robot, timeout);
         }
-        self.rt.block_on(async {
+        let probe = async {
             match tokio::time::timeout(timeout, async {
                 let mut state = self.inner.lock().await;
                 let wan = self
@@ -712,7 +733,10 @@ impl IrohMirrorPlane {
                     reason: "robot reachability check exceeded its time budget".into(),
                 }),
             }
-        })
+        };
+        self.rt
+            .block_on(self.until_owner_stops("probe", robot, None, probe))
+            .unwrap_or_else(|| Err(crate::shared_endpoint::OWNER_STOPPING.to_owned()))
     }
 
     /// Fetch fresh authorized metadata after enrollment and the cached epoch push.
@@ -739,7 +763,7 @@ impl IrohMirrorPlane {
         if let Some(control) = &self.shared_control {
             return control.catalog(robot, timeout);
         }
-        self.rt.block_on(async {
+        let catalog = async {
             tokio::time::timeout(timeout, async {
                 let mut state = self.inner.lock().await;
                 let endpoint = self.query_endpoint(&mut state).await?;
@@ -778,7 +802,10 @@ impl IrohMirrorPlane {
             })
             .await
             .map_err(|_| "robot catalog query exceeded its time budget".to_owned())?
-        })
+        };
+        self.rt
+            .block_on(self.until_owner_stops("catalog", robot, None, catalog))
+            .unwrap_or_else(|| Err(crate::shared_endpoint::OWNER_STOPPING.to_owned()))
     }
 
     /// Fetch the schema for a topic after enrollment and the cached epoch push.
@@ -793,7 +820,7 @@ impl IrohMirrorPlane {
         if let Some(control) = &self.shared_control {
             return control.schema(robot, topic, timeout);
         }
-        self.rt.block_on(async {
+        let schema = async {
             tokio::time::timeout(timeout, async {
                 let mut state = self.inner.lock().await;
                 let endpoint = self.query_endpoint(&mut state).await?;
@@ -827,7 +854,10 @@ impl IrohMirrorPlane {
             })
             .await
             .map_err(|_| "robot schema query exceeded its time budget".to_owned())?
-        })
+        };
+        self.rt
+            .block_on(self.until_owner_stops("schema", robot, Some(topic), schema))
+            .unwrap_or_else(|| Err(crate::shared_endpoint::OWNER_STOPPING.to_owned()))
     }
 
     async fn query_endpoint(&self, state: &mut IrohState) -> Result<Endpoint, String> {
@@ -1527,7 +1557,18 @@ impl IrohMirrorPlane {
         // `is_allowed` predicate on the ROBOT serving plane). A robot ABSENT from the WAN
         // registry falls through to `dial_robot`'s "not configured" error unchanged (it
         // never dials anyway), so the gate is scoped to registered robots.
-        let mut st = self.inner.lock().await;
+        //
+        // Once the owning outbound server stops, only the waits that change nothing
+        // yet are abandoned: the lock, the endpoint bind, the dial and the demand. A
+        // retirement always runs to its end, also one that starts after the stop, so
+        // a removed connection never leaves its readers' provenance behind.
+        let stopping = || crate::shared_endpoint::OWNER_STOPPING.to_owned();
+        let Some(mut st) = self
+            .until_owner_stops("demand", &key.robot, Some(&key.topic), self.inner.lock())
+            .await
+        else {
+            return Err(stopping());
+        };
         if st.account_invalidated {
             return Err("WAN account changed; recreate the account plane before dialing".into());
         }
@@ -1575,7 +1616,15 @@ impl IrohMirrorPlane {
         let endpoint = match &st.endpoint {
             Some(e) => e.clone(),
             None => {
-                let e = self.build_desk_endpoint().await?;
+                let e = self
+                    .until_owner_stops(
+                        "demand",
+                        &key.robot,
+                        Some(&key.topic),
+                        self.build_desk_endpoint(),
+                    )
+                    .await
+                    .unwrap_or_else(|| Err(stopping()))?;
                 st.endpoint = Some(e.clone());
                 e
             }
@@ -1583,7 +1632,15 @@ impl IrohMirrorPlane {
         if let std::collections::hash_map::Entry::Vacant(entry) =
             st.robots.entry((key.robot.clone(), key.observer))
         {
-            let robot_conn = self.dial_robot(&endpoint, &key.robot).await?;
+            let robot_conn = self
+                .until_owner_stops(
+                    "demand",
+                    &key.robot,
+                    Some(&key.topic),
+                    self.dial_robot(&endpoint, &key.robot),
+                )
+                .await
+                .unwrap_or_else(|| Err(stopping()))?;
             entry.insert(robot_conn);
         }
 
@@ -1596,9 +1653,23 @@ impl IrohMirrorPlane {
                 connection: robot_conn,
                 completed: false,
             };
-            let result = self.demand_topic(guard.connection, key, schema_hash).await;
-            guard.completed = true;
-            result
+            // An abandoned demand leaves the guard incomplete: it poisons and closes
+            // the connection, which the failure arm below then retires in full.
+            let demanded = self
+                .until_owner_stops(
+                    "demand",
+                    &key.robot,
+                    Some(&key.topic),
+                    self.demand_topic(guard.connection, key, schema_hash),
+                )
+                .await;
+            match demanded {
+                Some(result) => {
+                    guard.completed = true;
+                    result
+                }
+                None => Err(stopping()),
+            }
         };
         if result.is_err() {
             // A failed demand must leave NO orphaned connection: drop it when it is
@@ -1645,6 +1716,64 @@ impl IrohMirrorPlane {
             }
         }
         result
+    }
+
+    /// `work`, abandoned the moment the owning outbound server stops: `None`
+    /// then, logged at info. Dropping `work` drops its dial or closes the
+    /// connection it holds (`CloseOnDrop`, `DemandGuard`) at once instead of
+    /// after its timeout, so a peer that died without closing cannot hold the
+    /// shutdown. A plane with no owner runs `work` to its end. Never wrap a
+    /// retirement in it: a retirement dropped between removing a connection and
+    /// unregistering its readers' provenance leaves that provenance behind.
+    async fn until_owner_stops<T>(
+        &self,
+        operation: &'static str,
+        robot: &str,
+        topic: Option<&str>,
+        work: impl Future<Output = T>,
+    ) -> Option<T> {
+        let Some(mut stop) = self.owner_stop.clone() else {
+            return Some(work.await);
+        };
+        tokio::select! {
+            biased;
+            // A dropped sender also ends the wait: the server is gone.
+            _ = stop.wait_for(|stopping| *stopping) => {
+                tracing::info!(
+                    robot = %robot,
+                    topic = topic.unwrap_or_default(),
+                    operation,
+                    "cerulion-netd: outbound call cancelled by shutdown"
+                );
+                None
+            }
+            result = work => Some(result),
+        }
+    }
+
+    /// [`Self::undemand_topic`], held to [`RELEASE_STOP_ALLOWANCE`] once the
+    /// owning outbound server stops: an undemand that can still finish gets that
+    /// long, and `None` means it was dropped mid round trip. A plane with no
+    /// owner waits for the undemand's own bound.
+    async fn undemand_until_owner_stops(
+        &self,
+        robot_conn: &mut RobotConn,
+        topic: &str,
+    ) -> Option<Result<(), String>> {
+        let Some(mut stop) = self.owner_stop.clone() else {
+            return Some(self.undemand_topic(robot_conn, topic).await);
+        };
+        let undemand = self.undemand_topic(robot_conn, topic);
+        tokio::pin!(undemand);
+        tokio::select! {
+            biased;
+            result = &mut undemand => return Some(result),
+            // A dropped sender also starts the allowance: the server is gone.
+            _ = stop.wait_for(|stopping| *stopping) => {}
+        }
+        tokio::time::timeout(RELEASE_STOP_ALLOWANCE, undemand)
+            .await
+            .ok()
     }
 
     /// Check a pinned demand without waiting behind another WAN operation.
@@ -1799,12 +1928,27 @@ impl IrohMirrorPlane {
             .robots
             .get_mut(&(key.robot.clone(), key.observer))
             .expect("connection present (checked above)");
-        if let Err(e) = self.undemand_topic(robot_conn, &key.topic).await {
-            tracing::warn!(
+        match self
+            .undemand_until_owner_stops(robot_conn, &key.topic)
+            .await
+        {
+            Some(Ok(())) => {}
+            Some(Err(e)) => tracing::warn!(
                 robot = %key.robot, topic = %key.topic, error = %e,
                 "cerulion-netd: iroh undemand failed (the robot may drop its tap on connection \
                  close) — continuing teardown"
-            );
+            ),
+            None => {
+                // The abandoned round trip leaves the control framing desynced.
+                robot_conn.control_poisoned = true;
+                tracing::info!(
+                    robot = %key.robot,
+                    topic = %key.topic,
+                    allowance_ms = RELEASE_STOP_ALLOWANCE.as_millis() as u64,
+                    "cerulion-netd: outbound undemand abandoned by shutdown; \
+                     the robot drops its tap when the connection closes"
+                );
+            }
         }
         if robot_conn.readers.is_empty() {
             let _ = robot_conn.control_send.finish();
@@ -1970,6 +2114,8 @@ impl MirrorPlane for IrohMirrorPlane {
                     reason,
                 });
         }
+        // `ensure_async` abandons its own waits once the owner stops and always
+        // finishes a retirement it started.
         self.rt
             .block_on(self.ensure_async(key, schema_hash))
             .map_err(|reason| MirrorError::Iroh {

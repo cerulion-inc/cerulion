@@ -13,7 +13,7 @@ export RUSTUP_TOOLCHAIN=1.95.0          # everything in this workspace
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo deny --config ../../tools/release/deny.toml check advisories licenses bans sources
-maturin develop --release               # in a venv
+maturin develop --release # py3.10: --no-default-features
 cargo test -p cerulion_py_fixtures
 cargo build --release -p cerulion_py_fixtures
 cd /tmp && CERULION_PY_FIXTURE=<abs>/crates/cerulion_py/target/release/cerulion_py_fixture \
@@ -46,7 +46,7 @@ cd /tmp && CERULION_PY_FIXTURE=<abs>/crates/cerulion_py/target/release/cerulion_
   instances; never construct `Message(...)` directly. Built-in `<pkg>.py`/`.pyi` and `__init__.pyi` are
   GENERATED (`_stubs.write_builtin_stubs`, pinned by `test_msgs.py`): regenerate after corpus/renderer edits.
 - Embedded nodes use ONE CPython per process (GIL serialized; no Python threads, fork or
-  signal handlers). Rebuild `fixtures/pynodes/*` separate cdylib workspaces after changes.
+  signal handlers). Rebuild `fixtures/pynodes/*` workspace cdylib members after changes.
 
 `src/` (native module: session, publisher, subscriber, frame, typed, bag, errors), `python/cerulion/`
 (facade), `fixtures/` (Rust interop binary), `tests/` (pytest), `scripts/` (e2e). User doc:

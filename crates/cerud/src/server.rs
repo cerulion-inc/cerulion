@@ -25,7 +25,7 @@
 //! `Mutex` serializes each `record` (read-prev-hash → write → advance) as one
 //! atomic critical section; the interleaved entries still form one valid chain.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::authz::{Authorizer, AuthzDecision};
 use crate::error::{CerudError, CerudResult};
@@ -34,7 +34,41 @@ use crate::protocol::{
 };
 use crate::receipt::{args_digest, ReceiptLog, ReceiptOutcome};
 use crate::transport::{CallerIdentity, OpsConnection, OpsListener};
-use crate::verbs::VerbRegistry;
+use crate::verbs::{ExecutionContext, VerbRegistry};
+
+/// Guard held while an accepted ops request is being decoded or dispatched.
+pub struct RequestAdmissionGuard(Option<Box<dyn FnOnce() + Send>>);
+
+impl RequestAdmissionGuard {
+    /// Create a guard that runs `on_drop` when dropped.
+    pub fn new(on_drop: impl FnOnce() + Send + 'static) -> Self {
+        Self(Some(Box::new(on_drop)))
+    }
+}
+
+impl Drop for RequestAdmissionGuard {
+    fn drop(&mut self) {
+        if let Some(on_drop) = self.0.take() {
+            on_drop();
+        }
+    }
+}
+
+/// Tracks accepted ops requests from frame read through verb dispatch so a
+/// host's graceful shutdown drain does not treat an already-read request
+/// between `read_frame` and verb entry as idle.
+pub trait RequestAdmissionTracker: Send + Sync {
+    /// Called immediately after a complete request frame is read, before
+    /// decoding the verb name. Dropped right after decode if
+    /// [`Self::keep_for_verb`] returns `false`, or kept across authorization
+    /// and verb execution if it returns `true`.
+    fn on_frame_read(&self) -> Option<RequestAdmissionGuard>;
+
+    /// Whether to keep the admission guard alive across authorization and verb
+    /// execution for `verb`. Return `false` for unrelated or slow verbs so
+    /// they never stall shutdown.
+    fn keep_for_verb(&self, verb: &str) -> bool;
+}
 
 /// The ops server: an authorizer, a verb registry, and the hash-chained receipt
 /// sink (behind a brief-append [`Mutex`] so one `Arc<OpsServer>` serves sessions
@@ -49,6 +83,9 @@ pub struct OpsServer {
     /// never holds it, so it never delays another session's receipt (and never
     /// the `engage-estop` safety floor)..
     receipts: Mutex<ReceiptLog>,
+    admission_tracker: Option<Arc<dyn RequestAdmissionTracker>>,
+    #[cfg(any(test, feature = "test-seam"))]
+    before_decode_for_test: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl OpsServer {
@@ -66,7 +103,36 @@ impl OpsServer {
             authorizer,
             verbs,
             receipts: Mutex::new(receipts),
+            admission_tracker: None,
+            #[cfg(any(test, feature = "test-seam"))]
+            before_decode_for_test: None,
         }
+    }
+
+    /// Attach a [`RequestAdmissionTracker`] that observes accepted sessions
+    /// from queue/read through verb execution.
+    pub fn with_admission_tracker(mut self, tracker: Arc<dyn RequestAdmissionTracker>) -> Self {
+        self.admission_tracker = Some(tracker);
+        self
+    }
+
+    /// Test-only: invoke `hook` immediately after `protocol::read_frame`
+    /// returns and before decoding the request frame.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-seam"))]
+    pub fn with_before_decode_for_test(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.before_decode_for_test = Some(hook);
+        self
+    }
+
+    /// Acquire a session-level admission guard from the attached
+    /// [`RequestAdmissionTracker`], if any, before queuing the session onto a
+    /// blocking worker so graceful shutdown drains do not observe a queued or
+    /// buffered session as idle.
+    pub fn begin_session_admission(&self) -> Option<RequestAdmissionGuard> {
+        self.admission_tracker
+            .as_ref()
+            .and_then(|t| t.on_frame_read())
     }
 
     /// Accept and fully serve connections one at a time until the listener
@@ -94,16 +160,75 @@ impl OpsServer {
     /// Serve one connection: handshake, then the request loop until the peer
     /// closes. `&self` (the only mutable state is the receipt sink's brief-append
     /// `Mutex`), so many sessions run concurrently over one `Arc<OpsServer>`.
-    pub fn serve_connection(&self, mut conn: OpsConnection) -> CerudResult<()> {
+    pub fn serve_connection(&self, conn: OpsConnection) -> CerudResult<()> {
+        self.serve_connection_with_context(conn, ExecutionContext::default())
+    }
+
+    /// Serve one connection with an explicit per-session [`ExecutionContext`].
+    pub fn serve_connection_with_context(
+        &self,
+        conn: OpsConnection,
+        ctx: ExecutionContext,
+    ) -> CerudResult<()> {
+        self.serve_connection_with_admission(conn, ctx, None)
+    }
+
+    /// Serve one connection with an explicit per-session [`ExecutionContext`]
+    /// and an optional pre-acquired [`RequestAdmissionGuard`] (from
+    /// [`Self::begin_session_admission`]).
+    ///
+    /// Holding the admission guard across `handshake`, `read_frame`, and
+    /// `decode` ensures a session queued on the blocking pool or draining
+    /// buffered channel bytes after endpoint close is never treated as idle by
+    /// a shutdown drain, while dropping the guard right after `decode` when
+    /// `keep_for_verb` is `false` ensures shutdown never waits on an unrelated
+    /// slow verb. Re-acquiring the next guard immediately after
+    /// `handle_request` (before dropping the previous guard and before
+    /// encoding/writing the response) prevents an untracked zero gap across
+    /// response write when another tracked frame is already buffered.
+    ///
+    /// By design, bytes pipelined behind an already-executing non-tracked verb
+    /// are untracked while that verb runs so shutdown never waits on a slow
+    /// unrelated verb.
+    pub fn serve_connection_with_admission(
+        &self,
+        mut conn: OpsConnection,
+        mut ctx: ExecutionContext,
+        mut admission_guard: Option<RequestAdmissionGuard>,
+    ) -> CerudResult<()> {
+        if admission_guard.is_none() {
+            admission_guard = self.begin_session_admission();
+        }
         self.handshake(&mut conn)?;
         loop {
+            if admission_guard.is_none() {
+                admission_guard = self.begin_session_admission();
+            }
             let frame = match protocol::read_frame(&mut conn.stream) {
                 Ok(f) => f,
                 Err(CerudError::ConnectionClosed) => return Ok(()),
                 Err(e) => return Err(e),
             };
+            #[cfg(any(test, feature = "test-seam"))]
+            if let Some(hook) = &self.before_decode_for_test {
+                hook();
+            }
             let request: Request = protocol::decode(&frame)?;
-            let response = self.handle_request(&conn.caller, &request);
+            if !self
+                .admission_tracker
+                .as_ref()
+                .is_some_and(|t| t.keep_for_verb(&request.verb))
+            {
+                drop(admission_guard.take());
+            }
+            ctx.request_read_at = Some(std::time::Instant::now());
+            let response = self.handle_request(&conn.caller, &request, &ctx);
+            // Re-acquire the next guard BEFORE dropping the previous one so
+            // the in-flight count never drops to zero across encode/write_frame
+            // when another tracked request is already buffered on the stream.
+            let next_guard = self.begin_session_admission();
+            drop(admission_guard);
+            admission_guard = next_guard;
             let payload = protocol::encode(&response)?;
             protocol::write_frame(&mut conn.stream, &payload)?;
         }
@@ -167,7 +292,12 @@ impl OpsServer {
     /// mutating verb the INTENT receipt is written BEFORE the side effect, so a
     /// failed intent write means the side effect never runs (fail-closed), and
     /// a crash after the effect still leaves the intent on disk.
-    fn handle_request(&self, caller: &CallerIdentity, req: &Request) -> Response {
+    fn handle_request(
+        &self,
+        caller: &CallerIdentity,
+        req: &Request,
+        ctx: &ExecutionContext,
+    ) -> Response {
         let digest = args_digest(&req.args);
 
         // Receipt writes go through `record_receipt`, which locks the shared
@@ -228,7 +358,7 @@ impl OpsServer {
         //    proof IS the authenticated peer key (the remote-plane pairing/claim
         //    bootstrap verbs) can bind the transport-authenticated identity; a
         //    caller-agnostic verb ignores it via the default delegation.
-        let (outcome, response) = match handler.execute_with_caller(caller, &req.args) {
+        let (outcome, response) = match handler.execute_with_context(caller, &req.args, ctx) {
             Ok(value) => (
                 ReceiptOutcome::Ok,
                 Response::Ok {
