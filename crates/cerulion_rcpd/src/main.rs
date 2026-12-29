@@ -378,7 +378,7 @@ async fn run(args: Args, rcp: Rcp) -> Result<(), RcpdError> {
     if !rcp.is_v2() && args.http.is_some() {
         BearerToken::from_env_value(std::env::var(TOKEN_ENV).ok())?;
     }
-    let loaded = match RcpManifest::load_full_for(&manifest, rcp) {
+    let (loaded, body_section) = match RcpManifest::load_before_body(&manifest, rcp) {
         Ok(loaded) => loaded,
         Err(e) => {
             if rcp.is_v2() && args.http.is_some() {
@@ -390,6 +390,17 @@ async fn run(args: Args, rcp: Rcp) -> Result<(), RcpdError> {
     if rcp.is_v2() && loaded.limits.estop_clear == EstopClear::Operator {
         return Err(RcpdError::Rcp2OperatorClear);
     }
+    // Body sources are resolved after the operator-clear refusal, so a
+    // missing or invalid Body does not replace that refusal.
+    let loaded = match loaded.with_body_sources(&manifest, rcp, body_section) {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            if rcp.is_v2() && args.http.is_some() {
+                BearerToken::from_env_value(std::env::var(TOKEN_ENV).ok())?;
+            }
+            return Err(e);
+        }
+    };
     let token = match args.http {
         Some(_) => Some(BearerToken::from_env_value(std::env::var(TOKEN_ENV).ok())?),
         None => None,

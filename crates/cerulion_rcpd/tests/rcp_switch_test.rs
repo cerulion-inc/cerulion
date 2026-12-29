@@ -1006,6 +1006,41 @@ fn rcp2_operator_clear_refusal_precedes_the_http_token_check() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("bearer token"));
 }
 
+/// docs/rcp.md, RCP version switch: the RCP 2 operator refusal comes before the Body sources are resolved.
+#[test]
+#[serial]
+fn rcp2_operator_clear_refusal_precedes_body_source_errors() {
+    let (dir, _, m, r, estop) = env(
+        "rcp2_op_body",
+        "limits:\n  estop_clear: operator\nbody: {card: body/missing-card.yaml, urdf: body/missing.urdf}\n",
+    );
+    let out = run_bin(&m, &r, "2");
+    assert_eq!((out.status.code(), out.stdout.is_empty()), (Some(2), true));
+    assert_eq!(stderr_lines(&out), vec![OP_REFUSAL]);
+    assert!(!estop.exists());
+
+    let mut http = bin_cmd(&m, &r, Some(OsStr::new("2")));
+    let out = http
+        .arg("--http")
+        .env_remove("CERULION_RCP_TOKEN")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!((out.status.code(), out.stdout.is_empty()), (Some(2), true));
+    assert_eq!(stderr_lines(&out), vec![OP_REFUSAL]);
+
+    // With the agent setting, the missing Body source is still the refusal.
+    let agent = dir.path().join("agent.yaml");
+    let text = std::fs::read_to_string(&m)
+        .unwrap()
+        .replace("estop_clear: operator", "estop_clear: agent");
+    std::fs::write(&agent, text).unwrap();
+    let out = run_bin(&agent, &dir.path().join("agent/r.jsonl"), "2");
+    assert_ne!(out.status.code(), Some(0));
+    assert_ne!(stderr_lines(&out), vec![OP_REFUSAL]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("missing-card.yaml"));
+}
+
 /// docs/rcp.md, RCP version switch: under RCP 1, `--http` without a token refuses with the
 /// missing-token error before the manifest is read. The manifest path is a FIFO with no writer,
 /// so a read of it would block instead of returning.

@@ -229,6 +229,31 @@ pub struct LoadedManifest {
     pub body: Option<Arc<BodyView>>,
 }
 
+impl LoadedManifest {
+    /// Resolve the Body sources returned by [`RcpManifest::load_before_body`].
+    ///
+    /// # Errors
+    ///
+    /// A Body error if the section or a source is invalid.
+    pub fn with_body_sources(
+        mut self,
+        path: &Path,
+        rcp: Rcp,
+        section: Option<serde_yaml::Value>,
+    ) -> Result<Self, RcpdError> {
+        let base = path.parent().unwrap_or_else(|| Path::new(""));
+        let body = resolve_body(path, base, section, rcp)?;
+        if body.is_some() && self.tools.iter().any(|tool| tool.name == DESCRIBE_ROBOT) {
+            return Err(body_error(
+                path,
+                "`describe_robot` is built in and cannot be declared with a Body",
+            ));
+        }
+        self.body = body.map(Arc::new);
+        Ok(self)
+    }
+}
+
 /// The manifest as the one-shot commands (`jev`, `--verify-bag`) load it:
 /// [`RcpManifest::load_settings`].
 #[derive(Debug, Clone, PartialEq)]
@@ -402,6 +427,44 @@ impl RcpManifest {
             eyes,
             body: body.map(Arc::new),
         })
+    }
+
+    /// Load the manifest without resolving the Body sources, and return the
+    /// `body` section so the caller can resolve it later with
+    /// [`LoadedManifest::with_body_sources`]. Under RCP 1 a `body` key is
+    /// refused here, as [`Self::load_full_for`] refuses it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::load`], or the RCP 1 `body` refusal.
+    pub fn load_before_body(
+        path: &Path,
+        rcp: Rcp,
+    ) -> Result<(LoadedManifest, Option<serde_yaml::Value>), RcpdError> {
+        let mut manifest = Self::read(path)?;
+        let section = manifest.body.take();
+        if !rcp.is_v2() && section.is_some() {
+            return Err(body_error(path, BODY_REQUIRES_RCP2));
+        }
+        let journal = manifest.journal.clone();
+        let limits = manifest.limits;
+        let state = manifest.state.clone();
+        let tools = manifest.tools.clone();
+        let eyes = manifest.eyes.clone();
+        let base = path.parent().unwrap_or_else(|| Path::new(""));
+        let identity = manifest.resolve(base)?;
+        Ok((
+            LoadedManifest {
+                identity,
+                journal,
+                limits,
+                state,
+                tools,
+                eyes,
+                body: None,
+            },
+            section,
+        ))
     }
 
     /// Load the manifest for a one-shot command (`jev`, `--verify-bag`).
