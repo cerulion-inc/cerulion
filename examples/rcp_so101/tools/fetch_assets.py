@@ -7,13 +7,16 @@ the lock pins (each source's LICENSE is one of its files) and lands under
 digest is kept. A download that does not match is not written, any older file
 at that path is deleted, and the run fails. The robot URDF is then copied to
 `body/robot.urdf`, with each mesh it names at the same path relative to it
-(`body/assets/`), so a URDF loader finds them.
+(`body/assets/`), so a URDF loader finds them. The meshes are published first
+and the URDF last. Runs on the same workspace are serialized.
 """
 
+import fcntl
 import hashlib
 import json
-import shutil
+import os
 import sys
+import tempfile
 import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path, PurePosixPath
@@ -36,6 +39,21 @@ def under_assets(dest, path):
 
 
 def fetch(root):
+    # Lock the workspace directory itself, so concurrent runs are serialized
+    # without creating a lock file. The OS releases the lock if the process dies.
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            fetch_locked(root)
+        except BaseException:
+            remove_inconsistent_body(root)
+            raise
+    finally:
+        os.close(fd)
+
+
+def fetch_locked(root):
     lock = json.loads((root / "assets.lock").read_text(encoding="utf-8"))
     pinned = set()
     for source in lock["sources"]:
@@ -61,14 +79,41 @@ def fetch(root):
                 target.unlink(missing_ok=True)
                 raise FetchError(f"{url}: sha256 {got} is not the pinned {digest}; nothing was kept at {rel}")
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(data)
+            refuse_symlink(root, rel)
+            fd, name = tempfile.mkstemp(prefix=".fetch-", dir=target.parent)
+            tmp = Path(name)
+            try:
+                with os.fdopen(fd, "wb") as out:
+                    os.fchmod(out.fileno(), 0o644)
+                    out.write(data)
+                os.replace(tmp, target)
+            finally:
+                tmp.unlink(missing_ok=True)
             print(f"fetched {rel}")
     copies = body_copies(root, pinned)
     for dst in copies.values():
         refuse_symlink(root, dst)
-    for src, dst in copies.items():
-        (root / dst).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(root / src, root / dst)
+    # Stage the complete set in the ignored assets/ folder before changing body/.
+    with tempfile.TemporaryDirectory(prefix=".fetch-body-", dir=root / "assets") as tmp:
+        staged = {}
+        for i, (src, dst) in enumerate(copies.items()):
+            path = Path(tmp, str(i))
+            path.write_bytes((root / src).read_bytes())
+            path.chmod(0o644)
+            staged[dst] = path
+        changed = [dst for dst, path in staged.items()
+                   if not (root / dst).is_file() or (root / dst).read_bytes() != path.read_bytes()]
+        meshes = [dst for dst in changed if dst != URDF_TO]
+        if meshes:
+            # body/robot.urdf marks a complete installation, so withdraw the old
+            # one before changing any mesh beside it and publish the new one last.
+            refuse_symlink(root, URDF_TO)
+            (root / URDF_TO).unlink(missing_ok=True)
+        order = meshes + ([URDF_TO] if meshes or URDF_TO in changed else [])
+        for dst in order:
+            refuse_symlink(root, dst)
+            (root / dst).parent.mkdir(parents=True, exist_ok=True)
+            os.replace(staged[dst], root / dst)
     print(f"copied  {URDF_TO} and {len(copies) - 1} meshes beside it")
 
 
@@ -80,6 +125,39 @@ def refuse_symlink(root, rel):
         path = path / part
         if path.is_symlink():
             raise FetchError(f"refusing to use the symbolic link at {path.relative_to(root)}")
+
+
+def remove_inconsistent_body(root):
+    """After a failed run, withdraw an installed URDF unless every file beside
+    it matches the files assets.lock pins."""
+    urdf = root / URDF_TO
+    try:
+        refuse_symlink(root, URDF_TO)
+        if not urdf.exists():
+            return
+        try:
+            lock = json.loads((root / "assets.lock").read_text(encoding="utf-8"))
+            digests = {under_assets(source["dest"], path): digest.lower()
+                       for source in lock["sources"] for path, digest in source["files"].items()}
+            copies = {URDF_TO: URDF_FROM}
+            for mesh in ET.parse(urdf).getroot().iter("mesh"):
+                name = PurePosixPath(mesh.get("filename", ""))
+                copies[Path(URDF_TO.parent, *name.parts)] = Path(URDF_FROM.parent, *name.parts)
+            for dst, src in copies.items():
+                refuse_symlink(root, dst)
+                path = root / dst
+                if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digests.get(src):
+                    break
+            else:
+                return
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, ET.ParseError, FetchError):
+            # The installed set cannot be verified; a later reader must not
+            # mistake a partial one for a complete installation.
+            pass
+        urdf.unlink(missing_ok=True)
+    except (OSError, FetchError):
+        # Never follow a symbolic link or mask the error that failed the fetch.
+        return
 
 
 def body_copies(root, pinned):

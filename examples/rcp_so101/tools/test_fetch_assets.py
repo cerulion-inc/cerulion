@@ -6,10 +6,14 @@ Run from the workspace root:
     python3 -B -I -m unittest discover -s tools -v
 """
 
+import fcntl
 import http.client
+import io
 import json
 import os
+import shutil
 import sys
+import threading
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -163,6 +167,193 @@ class Fetch(unittest.TestCase):
         (self.root / "body").symlink_to(outside, target_is_directory=True)
         self.assertEqual(self.run_with({URDF_PATH: URDF_SHA}), 1)
         self.assertEqual(list(outside.iterdir()), [])
+
+
+    def prepare_meshes(self):
+        (self.upstream / URDF_PATH).write_bytes(MESH_URDF)
+        (self.upstream / MESH_PATH).parent.mkdir(exist_ok=True)
+        (self.upstream / MESH_PATH).write_bytes(MESH)
+        return {URDF_PATH: MESH_URDF_SHA, MESH_PATH: MESH_SHA}
+
+    def leftovers(self):
+        return sorted(str(p.relative_to(self.root)) for p in self.root.rglob(".fetch-*"))
+
+    def test_a_failed_fetch_keeps_the_asset_of_a_concurrent_successful_fetch(self):
+        files = {URDF_PATH: URDF_SHA}
+        lock = {"sources": [{"url": self.upstream.as_uri() + "/{path}", "dest": "so_arm100", "files": files}]}
+        (self.root / "assets.lock").write_text(json.dumps(lock))
+        real_open = fetch_assets.urllib.request.urlopen
+        real_flock = fcntl.flock
+        for kind in ("error", "mismatch"):
+            for initial in (None, b"stale\n"):
+                with self.subTest(kind=kind, initial=initial):
+                    shutil.rmtree(self.root / "assets", ignore_errors=True)
+                    shutil.rmtree(self.root / "body", ignore_errors=True)
+                    target = self.root / "assets/so_arm100" / URDF_PATH
+                    if initial is not None:
+                        target.parent.mkdir(parents=True)
+                        target.write_bytes(initial)
+                    progressed = threading.Event()
+                    result = {}
+
+                    def second():
+                        try:
+                            result["status"] = fetch_assets.main(self.root)
+                        finally:
+                            progressed.set()
+
+                    other = threading.Thread(target=second)
+
+                    def flock(fd, operation):
+                        if threading.current_thread() is other:
+                            try:
+                                return real_flock(fd, operation | fcntl.LOCK_NB)
+                            except BlockingIOError:
+                                progressed.set()
+                        return real_flock(fd, operation)
+
+                    def urlopen(url, **kwargs):
+                        if threading.current_thread() is other:
+                            return real_open(url, **kwargs)
+                        other.start()
+                        self.assertTrue(progressed.wait(timeout=10))
+                        if kind == "error":
+                            raise OSError("download failed")
+                        return io.BytesIO(b"wrong bytes\n")
+
+                    with mock.patch.object(fcntl, "flock", flock), \
+                            mock.patch.object(fetch_assets.urllib.request, "urlopen", urlopen), \
+                            redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                        status = fetch_assets.main(self.root)
+                        if other.ident is not None:
+                            other.join(timeout=10)
+                    self.assertFalse(other.is_alive())
+                    self.assertEqual(status, 1)
+                    self.assertEqual(result.get("status"), 0)
+                    self.assertTrue(target.is_file())
+                    self.assertEqual(target.read_bytes(), URDF)
+                    self.assertEqual((self.root / "body/robot.urdf").read_bytes(), URDF)
+
+    def test_a_failed_mesh_copy_publishes_no_urdf_on_a_fresh_install(self):
+        files = self.prepare_meshes()
+        (self.root / "body").mkdir()
+        (self.root / "body/assets").write_bytes(b"not a directory\n")
+        self.assertEqual(self.run_with(files), 1)
+        self.assertFalse((self.root / "body/robot.urdf").exists())
+        self.assertEqual(self.leftovers(), [])
+
+    def test_a_failed_staging_leaves_body_unchanged(self):
+        files = self.prepare_meshes()
+        real_read = Path.read_bytes
+        mesh_source = self.root / "assets/so_arm100" / MESH_PATH
+        for rerun in (False, True):
+            with self.subTest(rerun=rerun):
+                if rerun:
+                    self.assertEqual(self.run_with(files), 0)
+                reads = []
+
+                def read_bytes(path):
+                    if path == mesh_source:
+                        reads.append(path)
+                        # The fetch hashes the cached mesh; staging reads it next.
+                        if len(reads) == (2 if rerun else 1):
+                            raise OSError("mesh read failed")
+                    return real_read(path)
+
+                with mock.patch.object(Path, "read_bytes", read_bytes):
+                    self.assertEqual(self.run_with(files), 1)
+                self.assertEqual(self.leftovers(), [])
+                if rerun:
+                    self.assertEqual((self.root / "body/robot.urdf").read_bytes(), MESH_URDF)
+                    self.assertEqual((self.root / "body/assets/base.stl").read_bytes(), MESH)
+                else:
+                    self.assertFalse((self.root / "body/robot.urdf").exists())
+
+    def test_a_failed_rerun_does_not_leave_the_old_urdf_beside_a_missing_or_different_mesh(self):
+        files = self.prepare_meshes()
+        body_urdf = self.root / "body/robot.urdf"
+        body_mesh = self.root / "body/assets/base.stl"
+        for previous in (None, b"older mesh\n"):
+            with self.subTest(previous=previous):
+                self.assertEqual(self.run_with(files), 0)
+                body_mesh.unlink()
+                if previous is not None:
+                    body_mesh.write_bytes(previous)
+                real_replace = os.replace
+
+                def fail_mesh(src, dst, *args, **kwargs):
+                    if Path(dst) == body_mesh:
+                        raise OSError("mesh publish failed")
+                    return real_replace(src, dst, *args, **kwargs)
+
+                def fail_copy(src, dst, *args, **kwargs):
+                    if Path(dst) == body_mesh:
+                        raise OSError("mesh publish failed")
+                    return real_copy(src, dst, *args, **kwargs)
+
+                real_copy = shutil.copyfile
+                with mock.patch.object(os, "replace", fail_mesh), mock.patch.object(shutil, "copyfile", fail_copy):
+                    self.assertEqual(self.run_with(files), 1)
+                self.assertFalse(body_urdf.exists())
+                self.assertEqual(self.leftovers(), [])
+                # A later download failure also withdraws an inconsistent URDF.
+                body_urdf.write_bytes(MESH_URDF)
+                (self.root / "assets/so_arm100" / URDF_PATH).unlink()
+                (self.upstream / URDF_PATH).unlink()
+                self.assertEqual(self.run_with(files), 1)
+                self.assertFalse(body_urdf.exists())
+                (self.upstream / URDF_PATH).write_bytes(MESH_URDF)
+        self.assertEqual(self.run_with(files), 0)
+        self.assertEqual(body_urdf.read_bytes(), MESH_URDF)
+        self.assertEqual(body_mesh.read_bytes(), MESH)
+
+    def test_body_publishes_meshes_before_the_urdf_without_changing_hard_links(self):
+        files = self.prepare_meshes()
+        (self.root / "body/assets").mkdir(parents=True)
+        outside_urdf = self.root.parent / "outside.urdf"
+        outside_mesh = self.root.parent / "outside.stl"
+        outside_urdf.write_bytes(b"old urdf\n")
+        outside_mesh.write_bytes(b"old mesh\n")
+        os.link(outside_urdf, self.root / "body/robot.urdf")
+        os.link(outside_mesh, self.root / "body/assets/base.stl")
+        seen = []
+        real_replace = os.replace
+
+        def replace(src, dst, *args, **kwargs):
+            if Path(dst) == self.root / "body/robot.urdf":
+                seen.append((self.root / "body/assets/base.stl").read_bytes())
+            return real_replace(src, dst, *args, **kwargs)
+
+        with mock.patch.object(os, "replace", replace):
+            self.assertEqual(self.run_with(files), 0)
+        self.assertEqual(seen, [MESH])
+        self.assertEqual(outside_urdf.read_bytes(), b"old urdf\n")
+        self.assertEqual(outside_mesh.read_bytes(), b"old mesh\n")
+        self.assertEqual((self.root / "body/robot.urdf").read_bytes(), MESH_URDF)
+        self.assertEqual(self.leftovers(), [])
+
+    def test_a_failed_asset_write_leaves_no_partial_asset(self):
+        target = self.root / "assets/so_arm100/LICENSE"
+        real_replace = os.replace
+
+        def fail(src, dst, *args, **kwargs):
+            if Path(dst) == target:
+                raise OSError("write failed")
+            return real_replace(src, dst, *args, **kwargs)
+
+        real_write = Path.write_bytes
+
+        def partial_write(path, data):
+            if path == target:
+                real_write(path, data[:2])
+                raise OSError("write failed")
+            return real_write(path, data)
+
+        with mock.patch.object(os, "replace", fail), mock.patch.object(Path, "write_bytes", partial_write):
+            self.assertEqual(self.run_with({"LICENSE": LICENSE_SHA, URDF_PATH: URDF_SHA}), 1)
+        self.assertFalse(target.exists())
+        self.assertFalse((self.root / "body").exists())
+        self.assertEqual(self.leftovers(), [])
 
 
 if __name__ == "__main__":
