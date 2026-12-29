@@ -388,30 +388,21 @@ impl ServerHandler for RcpServer {
         let is_estop = request.name == crate::tools::ESTOP_TOOL;
         // Warnings about dropped headers wait until the call returns, so a
         // blocked stderr cannot hold an `estop` before its latch closes.
-        let mut dropped: Vec<(&'static str, std::borrow::Cow<'static, str>)> = Vec::new();
+        let mut dropped_caller = None;
+        let mut dropped_gen = None;
+        let mut dropped_lease = None;
         let caller = match remote_caller(&context) {
             Ok(caller) => caller,
             Err(error) if is_estop => {
-                dropped.push((
-                    "ignoring malformed or repeated caller header on estop",
-                    error.message,
-                ));
-                context
-                    .extensions
-                    .get::<hyper::http::request::Parts>()
-                    .and_then(|parts| parts.extensions.get::<crate::http::HttpPeer>())
-                    .filter(|peer| !peer.0.ip().is_loopback())
-                    .map(|_| "http:remote".to_string())
+                dropped_caller = Some(error.message);
+                Some("http:unknown".to_string())
             }
             Err(error) => return Err(error),
         };
         let estop_gen = match remote_estop_gen(&context) {
             Ok(estop_gen) => estop_gen,
             Err(error) if is_estop => {
-                dropped.push((
-                    "ignoring malformed or repeated e-stop generation header on estop",
-                    error.message,
-                ));
+                dropped_gen = Some(error.message);
                 None
             }
             Err(error) => return Err(error),
@@ -419,23 +410,36 @@ impl ServerHandler for RcpServer {
         let lease = match remote_lease(&context, || host.stamp_arrival()) {
             Ok(lease) => lease,
             Err(error) if is_estop => {
-                dropped.push((
-                    "ignoring malformed or repeated control-lease header on estop",
-                    error.message,
-                ));
+                dropped_lease = Some(error.message);
                 None
             }
             Err(error) => return Err(error),
         };
-        let result = scope_tool_call(
+        let call = scope_tool_call(
             caller,
             estop_gen,
             lease,
             host.call(&request.name, request.arguments),
-        )
-        .await;
-        for (message, error) in dropped {
-            tracing::warn!(error = %error, "{message}");
+        );
+        let result = if dropped_gen.is_some() {
+            crate::caller::unreadable_estop_gen_scope(call).await
+        } else {
+            call.await
+        };
+        if let Some(error) = dropped_caller {
+            tracing::warn!(error = %error, "ignoring malformed or repeated caller header on estop");
+        }
+        if let Some(error) = dropped_gen {
+            tracing::warn!(
+                error = %error,
+                "ignoring malformed or repeated e-stop generation header on estop"
+            );
+        }
+        if let Some(error) = dropped_lease {
+            tracing::warn!(
+                error = %error,
+                "ignoring malformed or repeated control-lease header on estop"
+            );
         }
         Ok(result.into())
     }

@@ -178,6 +178,7 @@ impl EstopGeneration {
 tokio::task_local! {
     static CALLER: String;
     static ESTOP_GEN: EstopGeneration;
+    static UNREADABLE_ESTOP_GEN: ();
     static LEASE_DIRECTIVE: LeaseDirective;
 }
 
@@ -199,6 +200,17 @@ pub async fn scope<F: Future>(caller: String, fut: F) -> F::Output {
 /// Run `fut` with `generation` as the remote e-stop generation.
 pub async fn estop_gen_scope<F: Future>(generation: EstopGeneration, fut: F) -> F::Output {
     ESTOP_GEN.scope(generation, fut).await
+}
+
+/// Run `fut` as an `estop` whose [`ESTOP_GEN_HEADER`] was repeated or
+/// malformed, so it has no known place in the remote order.
+pub(crate) async fn unreadable_estop_gen_scope<F: Future>(fut: F) -> F::Output {
+    UNREADABLE_ESTOP_GEN.scope((), fut).await
+}
+
+/// Whether the call in scope carried an unreadable e-stop generation.
+pub(crate) fn unreadable_estop_gen() -> bool {
+    UNREADABLE_ESTOP_GEN.try_with(|()| ()).is_ok()
 }
 
 /// Run `fut` with `directive` as the remote control-lease admission directive.

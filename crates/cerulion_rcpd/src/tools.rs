@@ -406,6 +406,11 @@ pub struct ToolHost {
     /// admission. Lock order when both locks are taken is strictly
     /// `latch_io` then `remote_gen`.
     remote_gen: Mutex<RemoteEstopEpoch>,
+    /// Set when an `estop` carried an unreadable generation. While set, only
+    /// a clear with neither a generation nor a remote caller is admitted, and
+    /// that clear resets it. Kept apart from `RemoteEstopEpoch` so an epoch
+    /// switch preserves it. Accessed only under the `remote_gen` lock.
+    needs_local_clear: AtomicBool,
     /// How many times `estop` has been called; a clear refuses when it moved
     /// between the clear's request and the clear taking effect.
     engages: AtomicU64,
@@ -561,6 +566,7 @@ impl ToolHost {
             rcp: Rcp::V1,
             latch_io: Mutex::new(()),
             remote_gen: Mutex::new(RemoteEstopEpoch::default()),
+            needs_local_clear: AtomicBool::new(false),
             engages: AtomicU64::new(0),
             fencing_state: Mutex::new(FencingHighWater::default()),
             lease_clock_ns: None,
@@ -1012,12 +1018,29 @@ impl ToolHost {
             self.latch.store(true, Ordering::SeqCst);
             true
         } else {
+            let _state = self.require_local_clear_if_unreadable();
             // Count the engage, then close the latch, before anything that can
             // fail or wait.
             self.engages.fetch_add(1, Ordering::SeqCst);
             self.latch.store(true, Ordering::SeqCst);
             true
         }
+    }
+
+    /// When the `estop` in scope carried an unreadable generation, require a
+    /// local clear and return the `remote_gen` guard to engage under, so no
+    /// clear takes effect between the two.
+    fn require_local_clear_if_unreadable(
+        &self,
+    ) -> Option<std::sync::MutexGuard<'_, RemoteEstopEpoch>> {
+        crate::caller::unreadable_estop_gen().then(|| {
+            let state = self
+                .remote_gen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.needs_local_clear.store(true, Ordering::SeqCst);
+            state
+        })
     }
 
     fn superseded_estop_refusal(&self, digest: &str) -> CallToolResult {
@@ -1151,8 +1174,11 @@ impl ToolHost {
             }
         }
         // Closed again under the lock: a clear that opened the latch after
-        // the lock-free close has released the lock by now.
+        // the lock-free close has released the lock by now. A local clear in
+        // that gap also reset `needs_local_clear`, so set that again too.
+        let _state = self.require_local_clear_if_unreadable();
         self.latch.store(true, Ordering::SeqCst);
+        drop(_state);
         let latch_file_error = if matches!(self.latch_file.try_exists(), Ok(true)) {
             None
         } else {
@@ -1185,6 +1211,8 @@ impl ToolHost {
         let _io = self.latch_io.lock().unwrap_or_else(PoisonError::into_inner);
         let caller = crate::caller::current();
         let remote_gen = crate::caller::estop_gen();
+        let remote_clear = remote_gen.is_some() || crate::caller::remote().is_some();
+        let held = || remote_clear && self.needs_local_clear.load(Ordering::SeqCst);
         let record = |outcome: ReceiptOutcome| {
             self.receipts
                 .try_record(&caller, ESTOP_CLEAR_TOOL, digest, outcome)
@@ -1195,6 +1223,7 @@ impl ToolHost {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             self.engages.load(Ordering::SeqCst) != seen
+                || held()
                 || remote_gen.is_some_and(|generation| {
                     state.epoch == generation.epoch && state.max_engage_seq > generation.seq
                 })
@@ -1253,6 +1282,7 @@ impl ToolHost {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let overtaken_during_io = self.engages.load(Ordering::SeqCst) != seen
+            || held()
             || remote_gen.is_some_and(|generation| {
                 state.epoch == generation.epoch && state.max_engage_seq > generation.seq
             });
@@ -1281,6 +1311,8 @@ impl ToolHost {
             } else {
                 state.cleared_through_seq = state.cleared_through_seq.max(generation.seq);
             }
+        } else if !remote_clear {
+            self.needs_local_clear.store(false, Ordering::SeqCst);
         }
         let was_engaged = self.latch.swap(false, Ordering::SeqCst);
         drop(state);

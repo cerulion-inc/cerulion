@@ -749,3 +749,195 @@ async fn other_tools_and_non_exact_estop_names_still_reject_malformed_headers() 
 
     h.shutdown().await;
 }
+
+type Headers<'a> = &'a [(&'a str, &'a str)];
+
+const DESK: (&str, &str) = (CALLER_HEADER, "iroh:ab12/account:cd34");
+const OPAQUE: Headers = &[(ESTOP_GEN_HEADER, "not-a-gen")];
+
+fn gen_header(epoch: u64, seq: u64) -> String {
+    format!("{epoch:016x}:{seq}")
+}
+
+impl Harness {
+    async fn payload(&self, tool: &str, headers: Headers<'_>) -> Value {
+        let reply = self
+            .call_tool(30, tool, json!({ "reason": "order" }), headers)
+            .await;
+        tool_result_payload(&reply.jsonrpc())
+    }
+
+    async fn engage(&self, headers: Headers<'_>) {
+        let payload = self.payload(ESTOP_TOOL, headers).await;
+        assert_eq!(payload["estopped"], json!(true), "{payload}");
+    }
+
+    async fn assert_clears(&self, headers: Headers<'_>) {
+        let payload = self.payload(ESTOP_CLEAR_TOOL, headers).await;
+        assert_eq!(payload["estopped"], json!(false), "{headers:?}: {payload}");
+        assert!(!self.latch.exists());
+    }
+
+    /// The clear is refused as overtaken and changes neither the latch, its
+    /// file, nor what the graph has received.
+    async fn assert_held(&self, headers: Headers<'_>) {
+        let frames = self.graph.frames();
+        let payload = self.payload(ESTOP_CLEAR_TOOL, headers).await;
+        assert_eq!(
+            payload["error"]["code"],
+            json!("estop_overtaken"),
+            "{headers:?}: {payload}"
+        );
+        assert_eq!(payload["estopped"], json!(true), "{payload}");
+        assert!(self.latch.exists(), "{headers:?}: latch file must stay");
+        assert_eq!(self.graph.frames(), frames, "{headers:?}: no clear frame");
+        let entries = cerud::receipt::read_all(&self.receipts).expect("receipts");
+        let last = entries.last().expect("clear receipt");
+        assert_eq!(last.verb, ESTOP_CLEAR_TOOL);
+        assert_eq!(
+            last.outcome,
+            cerud::receipt::ReceiptOutcome::Error("estop_overtaken".into())
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tagged_clear_cannot_open_a_latch_engaged_with_unreadable_generation() {
+    let (one, two, three) = (gen_header(1, 1), gen_header(1, 2), gen_header(1, 3));
+    let (one, two, three) = (one.as_str(), two.as_str(), three.as_str());
+    let cases: [Headers; 4] = [
+        OPAQUE,
+        &[(ESTOP_GEN_HEADER, "0000000000000000:2")],
+        &[(ESTOP_GEN_HEADER, two), (ESTOP_GEN_HEADER, two)],
+        &[(ESTOP_GEN_HEADER, two), (ESTOP_GEN_HEADER, three)],
+    ];
+    for headers in cases {
+        let h = Harness::start("held_stale").await;
+        h.engage(&[(ESTOP_GEN_HEADER, one)]).await;
+        h.engage(headers).await;
+        h.assert_held(&[(ESTOP_GEN_HEADER, one)]).await;
+        h.assert_held(&[(ESTOP_GEN_HEADER, three)]).await;
+        h.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn clear_hold_survives_a_tagged_estop_in_another_epoch() {
+    let h = Harness::start("held_epoch").await;
+    h.engage(OPAQUE).await;
+    // With no generation seen before, any epoch's tagged clear is refused.
+    h.assert_held(&[(ESTOP_GEN_HEADER, &gen_header(7, 0))])
+        .await;
+
+    let next = gen_header(8, 1);
+    h.engage(&[(ESTOP_GEN_HEADER, &next)]).await;
+    h.assert_held(&[(ESTOP_GEN_HEADER, &next)]).await;
+    h.engage(&[]).await;
+    h.assert_held(&[(ESTOP_GEN_HEADER, &gen_header(9, 1))])
+        .await;
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn untagged_clear_naming_a_caller_cannot_end_the_hold() {
+    let h = Harness::start("held_caller").await;
+    h.engage(OPAQUE).await;
+    // What cerulion-remoted forwards for a desk while its own latch is clear.
+    h.assert_held(&[DESK, (LEASE_CLEAR_GEN_HEADER, "0")]).await;
+    h.assert_held(&[(CALLER_HEADER, "iroh:ab12")]).await;
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_clear_ends_the_hold_and_restores_remote_clears() {
+    let h = Harness::start("held_recover").await;
+    let tag = gen_header(5, 4);
+    let remote: Headers = &[DESK, (ESTOP_GEN_HEADER, &tag)];
+
+    h.engage(OPAQUE).await;
+    h.assert_held(remote).await;
+
+    // A failed local clear leaves the hold in place.
+    let bad = h
+        .call_tool(40, ESTOP_CLEAR_TOOL, json!({ "unknown": 1 }), &[])
+        .await;
+    assert_eq!(
+        tool_result_payload(&bad.jsonrpc())["error"]["code"],
+        json!("invalid_args")
+    );
+    std::fs::remove_file(&h.latch).expect("remove latch file");
+    std::fs::create_dir(&h.latch).expect("undeletable latch path");
+    let failed = h.payload(ESTOP_CLEAR_TOOL, &[]).await;
+    assert_eq!(failed["error"]["code"], json!("clear_failed"), "{failed}");
+    std::fs::remove_dir(&h.latch).expect("remove directory");
+    std::fs::write(&h.latch, "order\n").expect("restore latch file");
+    h.assert_held(remote).await;
+
+    h.assert_clears(&[]).await;
+    let frames = h.graph.frames();
+    assert_eq!(frames.last().expect("frame")["tool"], json!("estop_clear"));
+
+    // The refused clears recorded nothing, so the same generation now engages.
+    h.engage(remote).await;
+    h.assert_clears(remote).await;
+
+    // An ordinary untagged estop sets no hold.
+    h.engage(&[(CALLER_HEADER, "bad caller value")]).await;
+    h.assert_clears(&[DESK]).await;
+    h.engage(&[]).await;
+    h.assert_clears(&[(ESTOP_GEN_HEADER, &gen_header(5, 5))])
+        .await;
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn estop_with_unreadable_caller_is_recorded_as_unknown() {
+    let too_long = "c".repeat(201);
+    let cases: [Headers; 5] = [
+        &[(CALLER_HEADER, "leaked marker")],
+        &[(CALLER_HEADER, "leaked;marker")],
+        &[(CALLER_HEADER, too_long.as_str())],
+        &[(CALLER_HEADER, "leaked-one"), (CALLER_HEADER, "leaked-two")],
+        &[(CALLER_HEADER, "leaked-one"), (CALLER_HEADER, "leaked-one")],
+    ];
+    for headers in cases {
+        let h = Harness::start("unknown_caller").await;
+        let reply = h.call_tool(10, ESTOP_TOOL, json!({}), headers).await;
+        let payload = tool_result_payload(&reply.jsonrpc());
+        assert_eq!(payload["graph_acknowledged"], json!(true), "{payload}");
+
+        let entries = cerud::receipt::read_all(&h.receipts).expect("receipts");
+        let seen: Vec<_> = entries
+            .iter()
+            .map(|e| (e.verb.as_str(), e.caller.as_str(), e.outcome.clone()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (
+                    "estop",
+                    "http:unknown",
+                    cerud::receipt::ReceiptOutcome::Intent
+                ),
+                ("estop", "http:unknown", cerud::receipt::ReceiptOutcome::Ok),
+            ]
+        );
+        let frames = h.graph.estop_frames();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["caller"], json!("http:unknown"));
+        let log = std::fs::read_to_string(&h.receipts).expect("receipt log");
+        for text in [reply.body, log, frames[0].to_string()] {
+            assert!(!text.contains("leaked"), "raw caller echoed: {text}");
+            assert!(!text.contains(&too_long), "raw caller echoed: {text}");
+        }
+        h.shutdown().await;
+    }
+
+    // An absent caller keeps the local default.
+    let h = Harness::start("absent_caller").await;
+    h.engage(&[]).await;
+    let entries = cerud::receipt::read_all(&h.receipts).expect("receipts");
+    assert!(entries.iter().all(|e| e.caller == "rcp-agent"));
+    assert!(h.graph.estop_frames()[0].get("caller").is_none());
+    h.shutdown().await;
+}
