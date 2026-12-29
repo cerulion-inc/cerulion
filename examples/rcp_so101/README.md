@@ -230,8 +230,11 @@ generation is exhausted.
 `hold` and `estop` freeze the joints at the latest measured pose and preempt
 the active move, even if the command names an older generation. Until that
 target is staged or a later move is admitted, the pose follows newer
-feedback, and the stop's unsent replies cite an observation of that sample. An e-stop
-rejects further moves until a clear names its current generation. If either
+feedback, and the stop's unsent replies cite an observation of that sample.
+A change of latch state or generation ends that for earlier replies: they
+keep their own latch state and generation and cite an observation from
+before the change. A `hold` accepted before the first measurement reports
+`holding` once feedback arrives. An e-stop rejects further moves until a clear names its current generation. If either
 input loses a frame, the driver freezes at the newest measured pose, including
 any feedback retained in that batch. A dropped frame or unreadable command
 latches a new generation and requires a clear from a later input batch. An

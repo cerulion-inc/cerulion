@@ -56,10 +56,11 @@ pub(crate) struct Outputs {
     pub(crate) outcomes: Vec<Outcome>,
     /// These replies describe a freeze.
     pub(crate) froze: bool,
-    /// An unsent freeze settled on this observation and motion.
-    pub(crate) settled: Option<(u64, StopMotion)>,
-    /// A move ended the unsent freeze.
-    pub(crate) resumed: bool,
+    /// An unsent freeze settled on this observation and stop status.
+    pub(crate) settled: Option<(u64, StopStatus)>,
+    /// An admitted move or a change of latch state or generation detaches
+    /// earlier replies from the unsent freeze.
+    pub(crate) detached: bool,
 }
 
 impl Driver {
@@ -94,12 +95,7 @@ impl Driver {
             Command::EstopClear {
                 stop_generation, ..
             } => {
-                // A retained clear may have crossed a stop that was lost in this batch.
-                if fenced
-                    || !self.latched()
-                    || stop_generation != self.generation
-                    || self.generation == u64::MAX
-                {
+                if !self.clears(stop_generation, fenced) {
                     return self.rejected(call_id, "estop_overtaken");
                 }
                 self.state = self.held_state();
@@ -129,7 +125,9 @@ impl Driver {
         self.state = if latch || self.latched() {
             State::Latched
         } else {
-            self.held_state()
+            // An accepted hold stands even before the first sample, which
+            // then becomes the held pose.
+            State::Holding
         };
         self.freeze();
         let observation = self.observe();
@@ -171,23 +169,58 @@ impl Driver {
         };
         Outputs {
             observation,
-            settled: Some((self.observation_seq, self.stop_motion())),
+            settled: Some((self.observation_seq, self.stop_status())),
             ..Outputs::default()
         }
     }
 
-    pub(crate) fn admits(&self, input: &Input) -> bool {
-        match input {
-            Input::Command(CommandFrame {
-                command:
-                    Command::MoveJoints {
-                        targets,
-                        stop_generation,
-                    },
-                ..
-            }) => self.admit(*stop_generation, targets.clone()).is_ok(),
-            _ => false,
+    /// Before `input` admits a move or changes the latch state or generation,
+    /// settle earlier replies under the state they were issued in and detach
+    /// them. A reply never cites an observation of another stop.
+    pub(crate) fn close_before(
+        &mut self,
+        input: &Input,
+        fenced: bool,
+        moved: bool,
+    ) -> Option<Outputs> {
+        let now = (self.latched(), self.generation);
+        let closes = match input {
+            Input::JointState(_) => false,
+            Input::FrameDropped | Input::CommandUnreadable(_) => {
+                now != (true, self.next_generation())
+            }
+            Input::Command(CommandFrame { command, .. }) => match command {
+                Command::MoveJoints {
+                    targets,
+                    stop_generation,
+                } => self.admit(*stop_generation, targets.clone()).is_ok(),
+                Command::Hold { stop_generation } => *stop_generation > self.generation,
+                Command::Estop {
+                    stop_generation, ..
+                } => {
+                    let next = stop_generation.unwrap_or_else(|| self.next_generation());
+                    now != (true, self.generation.max(next))
+                }
+                Command::EstopClear {
+                    stop_generation, ..
+                } => self.clears(*stop_generation, fenced),
+            },
+        };
+        if !closes {
+            return None;
         }
+        let mut closed = if moved {
+            self.settle()
+        } else {
+            Outputs::default()
+        };
+        closed.detached = true;
+        Some(closed)
+    }
+
+    fn clears(&self, generation: u64, fenced: bool) -> bool {
+        // A retained clear may have crossed a stop that was lost in this batch.
+        !fenced && self.latched() && generation == self.generation && generation != u64::MAX
     }
 
     fn admit(
@@ -369,18 +402,21 @@ impl Driver {
         outcome: OutcomeKind,
         reason: Option<&str>,
     ) -> Outcome {
-        let motion = self.stop_motion();
         Outcome {
             call_id,
             outcome,
             reason: reason.map(str::to_owned),
             observation_seq: self.observation_seq,
             joints: None,
-            stop: StopStatus {
-                latched: self.latched(),
-                generation: self.generation,
-                motion,
-            },
+            stop: self.stop_status(),
+        }
+    }
+
+    pub(crate) fn stop_status(&self) -> StopStatus {
+        StopStatus {
+            latched: self.latched(),
+            generation: self.generation,
+            motion: self.stop_motion(),
         }
     }
 
