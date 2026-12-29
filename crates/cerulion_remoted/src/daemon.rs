@@ -720,11 +720,13 @@ pub(crate) async fn serve_core(
     // under the SAME e-stop lease as the ops verbs.
     let rcpd = rcp.as_ref().map(|link| link.addr);
     let rcp = match (rcp, estop_lease) {
-        (Some(link), Some(lease)) => Some(Arc::new(RcpPlane::new(
-            link,
-            classify.shared().clone(),
-            lease,
-        ))),
+        (Some(link), Some(lease)) => {
+            let mut plane = RcpPlane::new(link, classify.shared().clone(), lease);
+            if let Some(estop) = rcpd_estop.clone() {
+                plane = plane.with_rcpd_estop(estop);
+            }
+            Some(Arc::new(plane))
+        }
         _ => None,
     };
     tracing::info!(
