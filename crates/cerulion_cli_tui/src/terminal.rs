@@ -18,6 +18,10 @@ pub type Tui = Terminal<CrosstermBackend<Stdout>>;
 /// raw mode is disabled before returning the error.
 pub fn init() -> io::Result<Tui> {
     enable_raw_mode()?;
+    init_after_raw_mode()
+}
+
+pub(crate) fn init_after_raw_mode() -> io::Result<Tui> {
     let mut stdout = io::stdout();
     if let Err(e) = execute!(stdout, EnterAlternateScreen, EnableMouseCapture) {
         let _ = disable_raw_mode();

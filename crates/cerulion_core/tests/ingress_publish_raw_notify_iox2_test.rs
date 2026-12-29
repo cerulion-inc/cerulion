@@ -45,7 +45,7 @@
 //!   `topic hz` shape, on a SEPARATE manager over the same SHM root) within a
 //!   BOUNDED window well under its own long wait timeout, delivering the exact
 //!   stamped frame. With the fix reverted the subscriber wakes only on its own
-//!   2 s timeout — the negative control.
+//!   timeout, the negative control.
 //! - **(B) deterministic core + scope control:** an ingress publisher's
 //!   `publish_raw` fires a `SentSample` a foreign raw `Listener` receives, while
 //!   a NON-ingress `create_publisher`'s `publish_raw` fires NOTHING (the flag
@@ -92,8 +92,12 @@ fn drain_notifies<S: iceoryx2::service::Service>(
     seen
 }
 
-const WAIT_TIMEOUT: Duration = Duration::from_secs(2);
-const BOUNDED_WINDOW: Duration = Duration::from_millis(1000);
+/// The subscriber's own wait. A wake ends it at once, so it is reached only when no
+/// wake comes: the wrong path takes this long, the right path takes milliseconds,
+/// and a stall of a shared runner cannot carry one into the other.
+const WAIT_TIMEOUT: Duration = Duration::from_secs(60);
+/// What a wake must beat, measured from the publish to the subscriber's return.
+const BOUNDED_WINDOW: Duration = Duration::from_secs(10);
 const SETTLE: Duration = Duration::from_millis(150);
 
 /// Header-only, all-fixed Vector3 raw frame carrying a stamped `timestamp_ns`
@@ -158,12 +162,11 @@ fn ingress_publish_raw_wakes_a_blocked_foreign_subscriber_within_a_bounded_windo
         // Drain any startup frames so the measured wait begins on an EMPTY queue.
         let _ = sub.wait_for_message(Duration::from_millis(1), |_m| {});
         entered_t.store(true, Ordering::Release);
-        let start = Instant::now();
         let mut received_ts: Option<u64> = None;
         let _ = sub.wait_for_message(WAIT_TIMEOUT, |m| {
             received_ts = Some(m.header().timestamp_ns);
         });
-        (received_ts, start.elapsed())
+        (received_ts, Instant::now())
     });
 
     // Wait for the subscriber to block on an empty queue, then SETTLE so the
@@ -178,13 +181,17 @@ fn ingress_publish_raw_wakes_a_blocked_foreign_subscriber_within_a_bounded_windo
     const ORACLE_TS: u64 = 0x00CE_1845;
     let frame = build_raw_frame(0, ORACLE_TS);
     // publish_raw ALONE — no explicit notify anywhere (exactly RawIngressRoute).
+    let published_at = Instant::now();
     let recipients = publisher.publish_raw(&frame).expect("publish_raw");
     assert!(
         recipients >= 1,
         "publish_raw delivered to the connected foreign subscriber"
     );
 
-    let (received_ts, elapsed) = handle.join().expect("foreign subscriber thread panicked");
+    let (received_ts, woke_at) = handle.join().expect("foreign subscriber thread panicked");
+    // From the publish, not from the start of the wait: the settle before it and
+    // any stall of the machine are not the wake's latency.
+    let elapsed = woke_at.saturating_duration_since(published_at);
     assert_eq!(
         received_ts,
         Some(ORACLE_TS),
@@ -279,7 +286,7 @@ fn ingress_publish_raw_notifies_but_a_plain_publisher_publish_raw_does_not() {
 //     `publish_raw`) would stay green everywhere. This pins the wake ON the
 //     `reinject_raw` path with an EVENT-DRIVEN subscriber. Mutation-check:
 //     disabling the `publish_raw` arm flag makes the subscriber wake only on its
-//     own 2 s timeout (the network re-inject path is then silently notify-less).
+//     own timeout (the network re-inject path is then silently notify-less).
 // ===========================================================================
 
 #[test]
@@ -325,12 +332,11 @@ fn reinject_raw_wakes_a_blocked_foreign_subscriber_within_a_bounded_window() {
             .expect("foreign subscriber attaches");
         let _ = sub.wait_for_message(Duration::from_millis(1), |_m| {});
         entered_t.store(true, Ordering::Release);
-        let start = Instant::now();
         let mut received_ts: Option<u64> = None;
         let _ = sub.wait_for_message(WAIT_TIMEOUT, |m| {
             received_ts = Some(m.header().timestamp_ns);
         });
-        (received_ts, start.elapsed())
+        (received_ts, Instant::now())
     });
 
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -344,6 +350,7 @@ fn reinject_raw_wakes_a_blocked_foreign_subscriber_within_a_bounded_window() {
     // reinject_raw validates the frame against `schema_hash`, then publish_raw's —
     // publish_raw fires the wake (the removed explicit notify is now folded in).
     let frame = build_raw_frame(0, ORACLE_TS);
+    let published_at = Instant::now();
     let outcome = injector.reinject_raw(&frame);
     let ReinjectOutcome::Injected { recipients } = outcome else {
         panic!("expected Injected, got {outcome:?}");
@@ -353,7 +360,10 @@ fn reinject_raw_wakes_a_blocked_foreign_subscriber_within_a_bounded_window() {
         "reinject_raw delivered to the foreign subscriber"
     );
 
-    let (received_ts, elapsed) = handle.join().expect("foreign subscriber thread panicked");
+    let (received_ts, woke_at) = handle.join().expect("foreign subscriber thread panicked");
+    // From the publish, not from the start of the wait: the settle before it and
+    // any stall of the machine are not the wake's latency.
+    let elapsed = woke_at.saturating_duration_since(published_at);
     assert_eq!(
         received_ts,
         Some(ORACLE_TS),

@@ -1,6 +1,14 @@
 # Cargo configuration for the Cerulion workspace
 #
-# This file configures runtime environment variables for cargo commands.
+# This file configures build defaults and runtime environment variables for
+# cargo commands.
+
+[build]
+# Cap default local build concurrency so parallel worktrees do not multiply into
+# N * num-cpus rustc/linker processes competing for RAM and CPU. GitHub Actions
+# runners for this repo have 3-4 vCPUs, so CI throughput is unaffected. Override
+# for a dedicated single-worktree build with CARGO_BUILD_JOBS or `cargo -j <n>`.
+jobs = 4
 
 [env]
 # Suppress verbose iceoryx2 warnings about stale listener notifications.

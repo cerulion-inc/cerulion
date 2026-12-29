@@ -1208,3 +1208,244 @@ fn a_sync_told_to_stop_starts_no_certificate_renewal_after_its_fetch() {
     assert_eq!(desk.cert_text(), before);
     assert!(!desk.failure_recorded());
 }
+
+#[test]
+#[serial]
+fn share_grant_acquire_renew_and_extend_access_on_robot_end_to_end() {
+    use cerulion_cli_engine::device_cert_renewal::{
+        acquire_share_grant_at, load_share_grant_presentation, renew_share_grants_if_due,
+        share_grant_cache_path, GrantRenewalOutcome,
+    };
+    use cerulion_pairing::format::{
+        AccountId, PrincipalKind, PublicKey, RobotId, Role, Scope, DEFAULT_SHARE_GRANT_TTL_NS,
+    };
+    use cerulion_pairing::pop::{sign_pop, PURPOSE_ROBOT_REGISTRATION};
+    use cerulion_pairing::verify::TrustStore;
+    use ed25519_dalek::SigningKey;
+
+    let t0 = wall_ns();
+    let clock = Arc::new(AtomicU64::new(t0));
+    let email = Arc::new(CapturingEmailSender::new());
+    let (tx, rx) = std::sync::mpsc::channel::<(u16, Arc<AppState>)>();
+    let email_dyn: Arc<dyn EmailSender> = email.clone();
+    let serve_clock = clock.clone();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let bound = listener.local_addr().unwrap().port();
+            let config = ServiceConfig {
+                device_code_interval_secs: 0,
+                verification_base_uri: format!("http://127.0.0.1:{bound}"),
+                session_ttl_ns: 30 * DAY_NS,
+                ..ServiceConfig::default()
+            };
+            let state = Arc::new(
+                AppState::dev(
+                    config,
+                    Clock::Shared(serve_clock),
+                    email_dyn,
+                    Arc::new(UnconfiguredResolver),
+                )
+                .unwrap(),
+            );
+            tx.send((bound, state.clone())).unwrap();
+            cerulion_accountd::serve(listener, state).await.unwrap();
+        });
+    });
+    let (port, state) = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("accountd bound");
+    let base = format!("http://127.0.0.1:{port}");
+    let _svc = EnvGuard::set(login_cmd::ACCOUNT_SERVICE_ENV, &base);
+    let _no_token = EnvGuard::unset(auth::TOKEN_ENV);
+    let _no_grant_win =
+        EnvGuard::unset(cerulion_cli_engine::device_cert_renewal::GRANT_RENEW_WINDOW_ENV);
+
+    // 1. Log in owner and register a robot.
+    let owner_home = tempfile::tempdir().unwrap();
+    let _owner_env = EnvGuard::set("CERULION_HOME", owner_home.path().to_str().unwrap());
+    let owner_state = login(port, &email);
+    let owner_acct_bytes: [u8; 32] = URL_SAFE_NO_PAD
+        .decode(&owner_state.account_id)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let robot_sk = SigningKey::from_bytes(&[0x5A; 32]);
+    let robot_pk = robot_sk.verifying_key().to_bytes();
+    let http = reqwest::blocking::Client::new();
+    let ch_val: serde_json::Value = http
+        .post(format!("{base}/v1/devices/challenge"))
+        .bearer_auth(&owner_state.session_token)
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let ch = ch_val["challenge"].as_str().unwrap();
+    let pop_sig = sign_pop(
+        &robot_sk,
+        PURPOSE_ROBOT_REGISTRATION,
+        &owner_acct_bytes,
+        &robot_pk,
+        ch,
+    );
+    let reg_val: serde_json::Value = http
+        .post(format!("{base}/v1/robots"))
+        .bearer_auth(&owner_state.session_token)
+        .json(&serde_json::json!({
+            "hostname": "share-bot", // leak-scan: allow host-field an invented robot name
+            "robot_transport_key": URL_SAFE_NO_PAD.encode(robot_pk),
+            "pop_challenge": ch,
+            "pop_signature": URL_SAFE_NO_PAD.encode(pop_sig.0),
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let robot_id_bytes: [u8; 32] = URL_SAFE_NO_PAD
+        .decode(reg_val["robot_id"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let robot_id = RobotId(robot_id_bytes);
+    drop(_owner_env);
+
+    // 2. Log in a separate guest desk (gets its own device.cert + auth.json).
+    let guest_home = tempfile::tempdir().unwrap();
+    let _guest_env = EnvGuard::set("CERULION_HOME", guest_home.path().to_str().unwrap());
+    let buf = SharedBuf::new();
+    let worker = std::thread::spawn({
+        let mut b = buf.clone();
+        move || login_cmd::run_login(&mut b)
+    });
+    let code = wait_for(
+        || extract_user_code(&buf.snapshot()),
+        Duration::from_secs(15),
+    )
+    .expect("guest login printed a user_code");
+    let ml_resp = http
+        .post(format!("{base}/v1/auth/magic-link/start"))
+        .json(&serde_json::json!({ "email": "guest-share@example.com", "user_code": code }))
+        .send()
+        .unwrap();
+    assert!(ml_resp.status().is_success());
+    let link = wait_for(|| email.last_link(), Duration::from_secs(5)).expect("guest magic link");
+    assert!(http.get(&link).send().unwrap().status().is_success());
+    let guest_state = worker.join().unwrap().expect("guest login succeeds");
+    let guest_acct_bytes: [u8; 32] = URL_SAFE_NO_PAD
+        .decode(&guest_state.account_id)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let guest_cert_b64 = std::fs::read_to_string(guest_home.path().join("device.cert")).unwrap();
+    let guest_cert: SignedDeviceCert =
+        postcard::from_bytes(&URL_SAFE_NO_PAD.decode(guest_cert_b64.trim()).unwrap()).unwrap();
+    let guest_dev_pk = guest_cert.cert.device_key;
+
+    // 3. Grant guest access in accountd's grants table, then acquire via the REAL router.
+    state
+        .db
+        .insert_grant(
+            &guest_acct_bytes,
+            &robot_id_bytes,
+            Role::OPERATOR.0,
+            Scope::CAP_OBSERVE,
+            PrincipalKind::Human as u8,
+            0,
+            t0,
+            t0 + DEFAULT_SHARE_GRANT_TTL_NS,
+            t0,
+            &owner_acct_bytes,
+        )
+        .unwrap();
+
+    let acquired = acquire_share_grant_at(&guest_state.session_token, &robot_id, &|| t0)
+        .expect("initial share grant acquisition against real accountd router succeeds");
+    assert!(share_grant_cache_path(&robot_id).unwrap().exists());
+    assert_eq!(acquired.robot_id, URL_SAFE_NO_PAD.encode(robot_id_bytes));
+
+    // 4. Load the cached presentation and pair on a real robot TrustStore.
+    let pres_initial = load_share_grant_presentation(&robot_id, &guest_dev_pk)
+        .unwrap()
+        .expect("cached share grant produces PairingPresentation");
+    let mut store = TrustStore::provision(
+        robot_id,
+        PublicKey(robot_pk),
+        state.ca.root_set().clone(),
+        b"share-e2e-chassis-secret",
+        t0,
+    )
+    .unwrap();
+    store
+        .claim(
+            AccountId(owner_acct_bytes),
+            b"share-e2e-chassis-secret",
+            PrincipalKind::Human,
+            t0,
+        )
+        .unwrap();
+    store
+        .verify_and_establish(&pres_initial, &guest_dev_pk, t0, Some("guest-desk".into()))
+        .expect("initial 24h share grant establishes access on robot");
+    assert!(store
+        .is_allowed(
+            &AccountId(guest_acct_bytes),
+            &guest_dev_pk,
+            t0 + DEFAULT_SHARE_GRANT_TTL_NS - 1
+        )
+        .is_some());
+    assert!(store
+        .is_allowed(
+            &AccountId(guest_acct_bytes),
+            &guest_dev_pk,
+            t0 + DEFAULT_SHARE_GRANT_TTL_NS
+        )
+        .is_none());
+
+    // 5. Advance the clock 15 hours (inside the 12h renewal window) and run
+    //    renew_share_grants_if_due against the REAL accountd router.
+    let t1 = t0 + 15 * 3600 * 1_000_000_000;
+    clock.store(t1, Ordering::SeqCst);
+    let outcome = renew_share_grants_if_due(&guest_state.session_token, &|| t1)
+        .expect("background share-grant renewal against real accountd router succeeds");
+    assert_eq!(
+        outcome,
+        GrantRenewalOutcome::Processed {
+            renewed: 1,
+            failed: 0,
+        }
+    );
+
+    // 6. Reload the renewed presentation from the cache and re-present to the robot:
+    //    access now extends cleanly past the original 24h expiry.
+    let pres_renewed = load_share_grant_presentation(&robot_id, &guest_dev_pk)
+        .unwrap()
+        .expect("renewed cached share grant loads cleanly");
+    assert!(
+        pres_renewed.grant.grant.validity.not_after_ns
+            > pres_initial.grant.grant.validity.not_after_ns
+    );
+    store
+        .verify_and_establish(&pres_renewed, &guest_dev_pk, t1, Some("guest-desk".into()))
+        .expect("renewed share grant refreshes access row on robot");
+    assert!(
+        store
+            .is_allowed(
+                &AccountId(guest_acct_bytes),
+                &guest_dev_pk,
+                t0 + DEFAULT_SHARE_GRANT_TTL_NS + 1
+            )
+            .is_some(),
+        "renewed grant must extend access past original 24h expiry"
+    );
+    assert!(store
+        .is_allowed(
+            &AccountId(guest_acct_bytes),
+            &guest_dev_pk,
+            t1 + DEFAULT_SHARE_GRANT_TTL_NS
+        )
+        .is_none());
+}

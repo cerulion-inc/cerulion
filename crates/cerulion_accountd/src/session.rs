@@ -47,6 +47,29 @@ pub fn authenticate_session(snap: &SessionSnapshot, now_ns: u64) -> SessionAuth 
     SessionAuth::Valid
 }
 
+/// The fields the service-account authentication decision reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServiceAccountSnapshot {
+    /// Revocation timestamp (Unix ns). `Some(_)` means the token is revoked.
+    pub revoked_at_ns: Option<u64>,
+    /// Optional expiry timestamp (Unix ns). `None` means no expiry; `Some(exp)`
+    /// expires once `now_ns >= exp`.
+    pub expires_at_ns: Option<u64>,
+}
+
+/// Authenticate a service account by its snapshot. Revocation dominates expiry.
+pub fn authenticate_service_account(snap: &ServiceAccountSnapshot, now_ns: u64) -> SessionAuth {
+    if snap.revoked_at_ns.is_some() {
+        return SessionAuth::Revoked;
+    }
+    if let Some(exp) = snap.expires_at_ns {
+        if now_ns >= exp {
+            return SessionAuth::Expired;
+        }
+    }
+    SessionAuth::Valid
+}
+
 /// The verdict of a refresh request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefreshDecision {

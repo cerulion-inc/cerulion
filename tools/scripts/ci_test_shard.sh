@@ -38,8 +38,10 @@
 # the pin exists and the bar for adding a second name are at `PINNED_TEST`
 # below; `--check` proves the pin landed where it says it did.
 #
-# `--lib` (the package's own unit tests) rides shard 0. It is a single target,
-# it is cheap, and it has to go somewhere exactly once.
+# `--lib` (the package's own unit tests) rides shard 0 by default (unless
+# `CI_TEST_SHARD_NO_LIB=1` moves `--lib` to a dedicated sibling job under the
+# same required context). It is a single target, and it has to go somewhere
+# exactly once.
 #
 # OTHER PACKAGES' TESTS RIDE THE SAME INVOCATION with `--with <package>`. A
 # package step that runs after this one adds its whole time to the leg, while
@@ -277,8 +279,8 @@ shard_members() {
 shard_args() {
     _pkg=$1; _dir=$2; _index=$3; _count=$4
     printf -- '-p\n%s\n' "$_pkg"
-    # `--lib` rides shard 0 (see header).
-    if [ "$_index" -eq 0 ]; then
+    # `--lib` rides shard 0 (see header) unless CI_TEST_SHARD_NO_LIB=1 moves it to a dedicated sibling job.
+    if [ "$_index" -eq 0 ] && [ "${CI_TEST_SHARD_NO_LIB:-0}" != "1" ]; then
         printf -- '--lib\n'
     fi
     shard_members "$_dir" "$_index" "$_count" | while IFS= read -r t; do
@@ -303,7 +305,7 @@ shard_args() {
 shard_filterset_terms() {
     _pkg=$1; _dir=$2; _index=$3; _count=$4
     # The package's own unit tests ride shard 0, mirroring `--lib` above.
-    if [ "$_index" -eq 0 ]; then
+    if [ "$_index" -eq 0 ] && [ "${CI_TEST_SHARD_NO_LIB:-0}" != "1" ]; then
         printf -- 'kind(lib)\n'
     fi
     shard_members "$_dir" "$_index" "$_count" | while IFS= read -r t; do

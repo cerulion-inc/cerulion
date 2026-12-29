@@ -360,12 +360,20 @@ pub fn bag_migrate(
         )));
     }
 
-    let attachments = reader.attachments().map_err(|e| {
-        CliError::Validation(format!(
-            "bag migrate: cannot read the attachments of '{}': {e}",
-            input.display()
-        ))
-    })?;
+    // Read attachments from the data section, so they are copied in file
+    // order. attachments() follows the summary AttachmentIndex order, which a
+    // rewritten summary can reverse; copying in that order would put an earlier
+    // schema catalog copy last, and the later-copy-wins merge would then pick
+    // its stale binding. The bag is finalized here (the torn-bag refusal
+    // above), which is what the data-section scan needs.
+    let (attachments, _) = reader
+        .data_section_attachments_and_metadata()
+        .map_err(|e| {
+            CliError::Validation(format!(
+                "bag migrate: cannot read the attachments of '{}': {e}",
+                input.display()
+            ))
+        })?;
     // A bag recorded with the 32-byte wire header (version 1) is migrated to
     // the current header even when its graph parses or it has none: the
     // message stream this verb copies upgrades every such frame, and the

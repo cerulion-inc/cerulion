@@ -7,10 +7,10 @@
 //! byte-identical across builds — codegen output ordering must be
 //! deterministic (Principle #7).
 
-use cerulion_core::codegen::{
-    generate_schema, parse_rosmsg, resolve_fixed_nested, FieldType, MessageSchema,
+use cerulion_codegen::{
+    generate_schema, load_workspace_with_builtins, parse_rosmsg, resolve_fixed_nested, FieldType,
+    MessageSchema,
 };
-use cerulion_core::dynamic::SchemaSet;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -369,18 +369,18 @@ fn workspace_message_set(
         );
     }
     let flat: Vec<MessageSchema> = builtins.into_values().flatten().collect();
-    let (set, warnings) = SchemaSet::from_workspace_with_builtins(root, flat).unwrap_or_else(|e| {
-        panic!(
-            "{WORKSPACE_ENV}={}: the workspace schemas could not be read: {e}",
-            root.display()
-        )
-    });
-    for warning in &warnings {
+    let (schemas, file_warnings, resolution_warnings) = load_workspace_with_builtins(root, flat)
+        .unwrap_or_else(|e| {
+            panic!(
+                "{WORKSPACE_ENV}={}: the workspace schemas could not be read: {e}",
+                root.display()
+            )
+        });
+    for warning in file_warnings.iter().chain(resolution_warnings.iter()) {
         println!("cargo:warning=workspace messages: {warning}");
     }
     let mut grouped: BTreeMap<String, Vec<MessageSchema>> = BTreeMap::new();
-    for schema in set.schemas() {
-        let schema = schema.clone();
+    for schema in schemas {
         let module = match (&schema.package, schema.name.rsplit_once('/')) {
             (Some(package), _) => sanitize_package_name(package),
             (None, Some((package, _))) => {

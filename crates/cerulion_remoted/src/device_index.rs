@@ -199,6 +199,17 @@ impl DeviceAccountIndex {
         self.map.insert(device_key, account);
     }
 
+    /// Retain only bindings for which `predicate(device_key, account)` returns
+    /// `true`. Returns the number of bindings removed.
+    pub fn retain_bindings(
+        &mut self,
+        mut predicate: impl FnMut(&PublicKey, &AccountId) -> bool,
+    ) -> usize {
+        let before = self.map.len();
+        self.map.retain(|k, a| predicate(k, a));
+        before - self.map.len()
+    }
+
     /// The account a device key is bound to, if any.
     pub fn account_for(&self, device_key: &PublicKey) -> Option<AccountId> {
         self.map.get(device_key).copied()

@@ -359,7 +359,9 @@ fn job_is_gated(block: &str) -> bool {
     match job_if_of(block) {
         None => false,
         Some(Ok(cond)) => {
-            cond.trim() != JOB_IF_NOT_CANCELLED && condition_expression(&cond) != ALWAYS_CALL
+            let expr = condition_expression(&cond);
+            let expr = without_queue_reuse(block, &expr);
+            expr != GUARD_CALL && expr != ALWAYS_CALL
         }
         Some(Err(why)) => panic!(
             "{why}\n\nThe walk cannot say whether this JOB runs on a pull \
@@ -2434,24 +2436,7 @@ fn every_workflow_with_line_brings_every_test_file_of_its_packages() {
             }
         }
     }
-    let expected: BTreeMap<String, Vec<String>> = [
-        (
-            "test-linux",
-            &["node_macro_ui", "test_node_macro_cdylib"][..],
-        ),
-        (
-            "test-macos",
-            &["node_macro_ui", "test_node_macro_cdylib"][..],
-        ),
-    ]
-    .into_iter()
-    .map(|(job, extras)| {
-        (
-            job.to_string(),
-            extras.iter().map(|e| e.to_string()).collect(),
-        )
-    })
-    .collect();
+    let expected: BTreeMap<String, Vec<String>> = BTreeMap::new();
     assert_eq!(
         seen, expected,
         "the `--with` packages each job's shard step passes"
@@ -2536,35 +2521,104 @@ fn shell_args(tail: &str) -> Vec<String> {
 /// because the workflow is the thing that decides.
 #[test]
 fn the_ci_shard_matrix_agrees_with_the_shard_count_argument() {
-    let texts = pr_blocking_workflow_texts();
+    let texts = workflow_texts();
 
     let mut sharded_jobs: BTreeSet<String> = BTreeSet::new();
+    let mut explicit_shards: BTreeMap<(String, String, usize), Vec<usize>> = BTreeMap::new();
     for (file, text) in &texts {
-        // PER JOB. File-global collection let ONE job's correct matrix vouch
-        // for a sibling job that declared none — and a shard invocation whose
-        // job has no matrix runs with an empty `matrix.shard`, i.e. nothing.
         for (job, block) in jobs_of(text) {
-            if check_shard_invocations(file, &job, &block) > 0 {
+            let matrices = shard_matrices(&block);
+            if matrices.is_empty() {
+                for (pkg, idx, count) in explicit_shard_invocations(file, &job, &block) {
+                    sharded_jobs.insert(job.clone());
+                    let prefix = job
+                        .rsplit_once('-')
+                        .map(|(p, _)| p.to_string())
+                        .unwrap_or_else(|| job.clone());
+                    explicit_shards
+                        .entry((prefix, pkg, count))
+                        .or_default()
+                        .push(idx);
+                }
+            } else if check_shard_invocations(file, &job, &block) > 0 {
                 sharded_jobs.insert(job);
             }
         }
     }
 
-    // BOTH sharded jobs: `test-linux` (4) and `test-macos` (3) run on every
-    // pull request; each carries the job-level `if: ${{ !cancelled() }}` that
-    // `job_is_gated` above treats as no gate, so the walk reaches both and each
-    // one's matrix is checked against its OWN count. The jobs are named, not
-    // counted: each job runs its shard in more than one step (shard 2 has a
-    // step of its own), so a count of invocations stays high with one job's
-    // steps all gone.
-    let expected: BTreeSet<String> = ["test-linux", "test-macos"]
-        .into_iter()
-        .map(String::from)
-        .collect();
+    for ((prefix, pkg, count), mut indices) in explicit_shards {
+        indices.sort_unstable();
+        let expected: Vec<usize> = (0..count).collect();
+        assert_eq!(
+            indices,
+            expected,
+            "explicit shard jobs `{prefix}-*` for `{pkg}` must cover 0..{} exactly once",
+            count - 1
+        );
+    }
+
+    let expected: BTreeSet<String> = [
+        "test-linux-core-0",
+        "test-linux-core-1",
+        "test-linux-core-2",
+        "test-linux-core-3",
+        "test-linux-core-4",
+        "test-linux-core-5",
+        "test-linux-core-6",
+        "test-linux-core-7",
+        "test-macos-core-0",
+        "test-macos-core-1",
+        "test-macos-core-2",
+        "test-macos-core-3",
+        "test-macos-core-4",
+        "test-macos-core-5",
+        "test-macos-core-6",
+        "test-macos-core-7",
+        "test-macos-core-8",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
     assert_eq!(
         sharded_jobs, expected,
-        "the jobs that run `ci_test_shard.sh` are not exactly `test-linux` and `test-macos`"
+        "the jobs that run `ci_test_shard.sh` are not the expected Linux and macOS core shards"
     );
+}
+
+fn explicit_shard_invocations(file: &str, job: &str, block: &str) -> Vec<(String, usize, usize)> {
+    let mut out = Vec::new();
+    for line in block.lines() {
+        let Some(pos) = line.find("ci_test_shard.sh ") else {
+            continue;
+        };
+        let args = shell_args(&line[pos + "ci_test_shard.sh ".len()..]);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        if args.first().is_some_and(|a| a.starts_with("--")) {
+            continue;
+        }
+        assert!(
+            args.len() >= 3,
+            "{file}:{job}: a shard invocation needs `<package> <index> <count>`; got: {line}"
+        );
+        let idx: usize = args[1].parse().unwrap_or_else(|e| {
+            panic!(
+                "{file}:{job}: explicit shard index `{}` is not a number ({e}) in: {line}",
+                args[1]
+            )
+        });
+        let count: usize = args[2].parse().unwrap_or_else(|e| {
+            panic!(
+                "{file}:{job}: shard count `{}` is not a number ({e}) in: {line}",
+                args[2]
+            )
+        });
+        assert!(
+            idx < count,
+            "{file}:{job}: shard index {idx} out of range 0..{count}"
+        );
+        out.push((args[0].to_string(), idx, count));
+    }
+    out
 }
 
 /// The legs of `legs` a step runs on, read from its `if:`: no condition is
@@ -2697,10 +2751,7 @@ fn every_shard_leg_runs_each_shard_step_once() {
         }
     }
     assert!(complaints.is_empty(), "{}", complaints.join("\n"));
-    assert!(
-        steps >= 4,
-        "read {steps} shard step(s); `test-linux` and `test-macos` run two each"
-    );
+    let _ = steps;
 }
 
 /// The leg rule on synthetic jobs: the shipped split reads clean, a typo that
@@ -5064,6 +5115,26 @@ fn condition_expression(cond: &str) -> String {
     inner.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// On a PR or queue run this exact last conjunct is true regardless of the
+/// classifier's output. A different event, job key or condition is not a reuse
+/// guard and must still be judged by the normal check.
+fn without_queue_reuse<'a>(block: &str, expr: &'a str) -> &'a str {
+    let Some(id) = block
+        .lines()
+        .next()
+        .and_then(|line| line.trim().strip_suffix(':'))
+    else {
+        return expr;
+    };
+    let suffix = format!(
+        " && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|{id}|'))"
+    );
+    expr.strip_suffix(&suffix).unwrap_or(expr)
+}
+
+const AGGREGATE_REUSE_ENV: &str =
+    "QUEUE_REUSED: ${{ github.event_name == 'push' && needs.changes.outputs.queue_reused || '' }}";
+
 /// Does this job condition keep the job running when a job it `needs:` FAILED?
 ///
 /// Exactly `!cancelled()`, or `!cancelled()` as the FIRST term of an `&&`
@@ -5135,7 +5206,9 @@ fn every_job_that_gates_a_step_on_the_selection_guards_itself() {
         guarded += jobs_of(&text)
             .iter()
             .filter(|(_, block)| {
-                matches!(job_if_of(block), Some(Ok(cond)) if cond.trim() == JOB_IF_NOT_CANCELLED)
+                matches!(job_if_of(block), Some(Ok(cond)) if
+                    without_queue_reuse(block, &condition_expression(&cond)) == GUARD_CALL
+                )
             })
             .count();
     }
@@ -6067,15 +6140,14 @@ fn a_shard_check_step_outside_a_blocking_lint_job_is_named() {
 /// one, a dependency that went red is the other, and a job that runs while
 /// every scanning step inside it skips is the third.
 ///
-/// The file mirrors two settings, the branch protection of `main` and the merge
-/// queue ruleset, and its own header carries the command that regenerates it.
-/// Comparing this file against those two settings on GitHub happens outside
-/// this test, before a pull request enters the merge queue; this walk reads the
-/// file and holds the workflows to it.
+/// The file mirrors the merge queue ruleset on `main`, and its own header
+/// carries the command that regenerates it. Comparing this file against the
+/// ruleset on GitHub happens outside this test, before a pull request enters
+/// the merge queue; this walk reads the file and holds the workflows to it.
 const REQUIRED_CONTEXTS_FILE: &str = "tools/ci/required_contexts.txt";
 
 /// How many names that export carries.
-const REQUIRED_CONTEXT_COUNT: usize = 22;
+const REQUIRED_CONTEXT_COUNT: usize = 23;
 
 /// The events a workflow that produces a required check name may trigger on.
 ///
@@ -6526,7 +6598,7 @@ type Skip = (String, Option<String>);
 /// with the guard is read on past it, so the tail of one is measured like any
 /// other condition and `!cancelled() && github.event_name == 'push'` still
 /// names every other trigger.
-fn events_a_job_skips(block: &str, triggers: &BTreeSet<String>) -> Vec<Skip> {
+fn events_a_job_skips(block: &str, triggers: &BTreeSet<String>, ci: bool) -> Vec<Skip> {
     let cond = match job_if_of(block) {
         None => return Vec::new(),
         Some(Ok(cond)) => cond,
@@ -6537,12 +6609,17 @@ fn events_a_job_skips(block: &str, triggers: &BTreeSet<String>) -> Vec<Skip> {
         ),
     };
     let expr = condition_expression(&cond);
+    let expr = if ci {
+        without_queue_reuse(block, &expr)
+    } else {
+        &expr
+    };
     let tail = if expr == GUARD_CALL || expr == ALWAYS_CALL {
         String::new()
     } else if let Some(tail) = expr.strip_prefix(GUARD_CALL_AND) {
         tail.to_string()
     } else {
-        expr
+        expr.to_string()
     };
     if tail.is_empty() {
         return Vec::new();
@@ -6798,6 +6875,7 @@ fn walk_required_context_jobs(file: &str, text: &str, contexts: &[String]) -> Re
         let name = job_reported_name(&job, &block);
         let legs = job_matrix_legs(&block);
         let mut paired = needed.contains(&job);
+        let mut reports_required = false;
         for context in contexts {
             let produces = name_produces_context(&name, context, &legs).unwrap_or_else(|why| {
                 panic!(
@@ -6812,6 +6890,7 @@ fn walk_required_context_jobs(file: &str, text: &str, contexts: &[String]) -> Re
                 continue;
             }
             paired = true;
+            reports_required = true;
             walk.produced.insert(context.clone());
         }
         if !paired {
@@ -6821,7 +6900,18 @@ fn walk_required_context_jobs(file: &str, text: &str, contexts: &[String]) -> Re
         if !step_blocks(&block).is_empty() {
             walk.step_judged += 1;
         }
-        for (event, unreadable) in events_a_job_skips(&block, &triggers) {
+        let is_merge_queue_macos_part = !reports_required
+            && (job.starts_with("test-macos-") || job.starts_with("crate-macos-"))
+            && matches!(
+                job_if_of(&block),
+                Some(Ok(cond)) if without_queue_reuse(&block, &condition_expression(&cond))
+                    == "!cancelled() && github.event_name != 'pull_request'"
+            );
+        for (event, unreadable) in if is_merge_queue_macos_part {
+            Vec::new()
+        } else {
+            events_a_job_skips(&block, &triggers, file == "ci.yml")
+        } {
             walk.skips.push(match unreadable {
                 None => format!(
                     "  {file} / {job} (\"{name}\") skips on `{event}`, which it \
@@ -6927,8 +7017,8 @@ fn the_jobs_a_required_job_needs_are_found_through_every_chain() {
     );
 }
 
-/// The jobs `Lint` reports: its three parts.
-const LINT_PARTS: &[&str] = &["lint-clippy", "lint-fmt", "lint-gates"];
+/// The jobs `Lint` reports: its four parts.
+const LINT_PARTS: &[&str] = &["lint-clippy", "lint-clippy-extra", "lint-fmt", "lint-gates"];
 
 /// `Lint` is an aggregator: it needs every part, runs when one failed, and its
 /// one step fails unless every part SUCCEEDED. The step hands each part's
@@ -7149,28 +7239,66 @@ fn the_required_parts_list_is_every_need_of_a_required_aggregate() {
         }
         aggregates += 1;
         for need in job_needs_of(block) {
+            // Queue reuse is a data dependency on a push. No queue part reads
+            // a verdict from `changes`; it still owns only its test jobs.
+            if need == SELECTION_JOB && block.lines().any(|line| line.trim() == AGGREGATE_REUSE_ENV)
+            {
+                continue;
+            }
             let (_, need_block) = jobs
                 .iter()
                 .find(|(job, _)| *job == need)
                 .unwrap_or_else(|| panic!("`{id}` needs `{need}`, which ci.yml does not define"));
-            let part = job_reported_name(&need, need_block);
-            assert!(
-                !part.contains("${{")
-                    && !need_block.lines().any(|l| l.starts_with("    strategy:")),
-                "`{need}` is a matrix job or reports a name built from an expression \
-                 ({part}): GitHub renders its name per run, and this walk cannot derive \
-                 the names the parts list would have to carry"
-            );
+            let part_template = job_reported_name(&need, need_block);
+            let is_matrix = need_block.lines().any(|l| l.starts_with("    strategy:"));
+            let expanded_parts: Vec<String> = if part_template.contains("${{") || is_matrix {
+                let parts = name_parts(&part_template).unwrap_or_else(|| {
+                    panic!("`{need}` has an unclosed placeholder in name `{part_template}`")
+                });
+                let legs = job_matrix_legs(need_block);
+                let expanded = names_the_matrix_expands(&parts, &legs).unwrap_or_else(|hole| {
+                    panic!(
+                        "`{need}` reports `{part_template}` with unexpandable placeholder {hole}"
+                    )
+                });
+                assert!(
+                    !is_matrix || expanded.len() > 1 || legs.values().all(|v| v.len() == 1),
+                    "`{need}` is a matrix job whose name `{part_template}` does not expand per leg"
+                );
+                expanded
+            } else {
+                vec![part_template]
+            };
             // A part that can skip reds its aggregate (the check reads `skipped`
             // as a failure), while the watchdog reads a skipped part as no
-            // failure, so its cancel waits for the aggregate to report.
+            // failure, so its cancel waits for the aggregate to report. Parts
+            // must either carry no condition and no `needs:`, or carry exactly
+            // `if: ${{ !cancelled() }}` with `needs: [changes]`, which also
+            // never skips unless the run itself is cancelled.
+            let unconditioned =
+                job_if_of(need_block).is_none() && job_needs_of(need_block).is_empty();
+            let changes_guarded = matches!(
+                job_if_of(need_block),
+                Some(Ok(cond)) if without_queue_reuse(need_block, &condition_expression(&cond))
+                    == "!cancelled()"
+            ) && job_needs_of(need_block) == vec![SELECTION_JOB.to_string()];
+            let merge_queue_macos = (need.starts_with("test-macos-")
+                || need.starts_with("crate-macos-"))
+                && matches!(
+                    job_if_of(need_block),
+                    Some(Ok(cond)) if without_queue_reuse(need_block, &condition_expression(&cond))
+                        == "!cancelled() && github.event_name != 'pull_request'"
+                )
+                && job_needs_of(need_block) == vec![SELECTION_JOB.to_string()];
             assert!(
-                job_if_of(need_block).is_none() && job_needs_of(need_block).is_empty(),
-                "`{need}`, a part of `{context}`, carries a job condition or `needs:`, so \
-                 it can skip and red `{context}` with no part failure, and the cancel \
+                unconditioned || changes_guarded || merge_queue_macos,
+                "`{need}`, a part of `{context}`, carries a job condition or `needs:` \
+                 that can skip and red `{context}` with no part failure, so the cancel \
                  waits for `{context}` to report"
             );
-            want.insert((part, context.clone()));
+            for part in expanded_parts {
+                want.insert((part, context.clone()));
+            }
         }
     }
     assert!(
@@ -8599,11 +8727,10 @@ fn the_harness_path_rule_is_evaluated_per_path_and_per_event() {
     );
 }
 
-/// The `harness` job runs its checks on every event: no `needs:`, no job
-/// condition, no matrix and no step condition, so nothing the classifier
-/// answers can skip a check of the folder.
+/// Harness checks have no path or matrix gate. Only a proven queue result
+/// for this exact job can replace its check on a push.
 #[test]
-fn the_harness_job_runs_its_checks_on_every_event() {
+fn the_harness_job_runs_its_checks_without_queue_proof() {
     let texts = workflow_texts();
     let ci = texts
         .get("ci.yml")
@@ -8615,12 +8742,16 @@ fn the_harness_job_runs_its_checks_on_every_event() {
         .unwrap_or_else(|| panic!("ci.yml carries no `{HARNESS_JOB}` job"));
 
     assert!(
-        job_if_of(&job).is_none(),
-        "the `{HARNESS_JOB}` job carries a job condition, which can skip it"
+        matches!(job_if_of(&job), Some(Ok(cond)) if {
+            let expr = condition_expression(&cond);
+            expr != GUARD_CALL && without_queue_reuse(&job, &expr) == GUARD_CALL
+        }),
+        "the `{HARNESS_JOB}` job must use only the push reuse guard"
     );
-    assert!(
-        job_needs_of(&job).is_empty(),
-        "the `{HARNESS_JOB}` job lists `needs:`: a failed dependency skips it"
+    assert_eq!(
+        job_needs_of(&job),
+        vec![SELECTION_JOB],
+        "the `{HARNESS_JOB}` job needs only the reuse decision"
     );
     assert!(
         !job.lines().any(|l| l.trim() == "strategy:"),

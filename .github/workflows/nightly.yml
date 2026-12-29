@@ -2,8 +2,8 @@ name: Nightly full run
 
 # The full run of `ci.yml` and `rmw-distros.yml` on `main`, once a day.
 #
-# A push to `main` runs `ci.yml` in full, but a failed step skips every later
-# step of its job, and nothing reruns it to show whether the failure repeats.
+# A push to `main` can reuse tests already passed by the merge queue. A failed
+# step skips every later step of its job, and pushes do not retry failures.
 # `rmw-distros.yml` runs only on a change to its own paths, so a shared
 # dependency outside them can break a distro lane that no run then shows. And a
 # day with no push runs nothing, while the runner images, the stable toolchain
@@ -15,8 +15,7 @@ name: Nightly full run
 # The clock lives HERE, not in `ci.yml`: `ci.yml` reports required status
 # contexts, and a workflow that does may trigger only on the events
 # `ci_test_coverage_test` allows (a pull request, a merge-queue batch, a push,
-# a dispatch). A dispatch run of `ci.yml` is one of those, and runs every job
-# a push does.
+# a dispatch). A dispatch run of `ci.yml` runs the full suite.
 #
 # `nightly-alarm.yml` reports when this workflow stops reaching a result.
 #

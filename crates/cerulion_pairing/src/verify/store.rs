@@ -59,7 +59,22 @@ const STORE_MAGIC: [u8; 8] = *b"CERPAIR\x01";
 // v3 row becomes an account-wide row (`device: None`), in the same order, and
 // `allow_cloud` starts ON. The MAC is verified with the same key before the v3
 // body is read, and the migration logs once at warn. The next save writes v4.
-const STORE_FORMAT_VERSION: u16 = 4;
+// v5: `TrustStoreInner` gained `min_robot_epoch` and `pruned_before_ns` (the
+// monotonic revocation prune floor carried by `access-epoch:v3`). Both v3 and v4
+// files are migrated on load with `min_robot_epoch: 0` and `pruned_before_ns: 0`;
+// the next save writes v5 (or v6 if an owner-revoked account has no revoked row).
+// v6: `TrustStoreInner` gained `owner_revoked_accounts` so `owner_revoke`
+// persists per account even when the target account has no access row yet.
+// v3, v4 and v5 files are loaded by populating `owner_revoked_accounts` from
+// every account with a revoked row. Saves stay v5 unless an owner-revoked
+// account has no revoked row, in which case save writes v6. While the file is
+// v5, a previous daemon loads it unchanged. A v6 file is refused by a previous
+// daemon with `StoreCorrupt("unsupported format version")` and is left intact.
+// The next save writes v5 again once every owner-revoked account has a revoked
+// row or has been readmitted through `TrustStore::owner_readmit`.
+const STORE_FORMAT_VERSION: u16 = 6;
+const STORE_FORMAT_VERSION_V5: u16 = 5;
+const STORE_FORMAT_VERSION_V4: u16 = 4;
 const STORE_FORMAT_VERSION_V3: u16 = 3;
 const CHASSIS_DSI: &[u8] = b"cerulion-pairing:chassis-secret:v1";
 const TAG_LEN: usize = 32;
@@ -101,6 +116,190 @@ struct TrustStoreInner {
     /// ([`TrustStore::cloud_allowed`]) and no new cloud row is written. ON at
     /// provision, after a factory reset, and for a migrated v3 store.
     allow_cloud: bool,
+    /// Monotonic prune floor counter from the latest applied access-list epoch.
+    min_robot_epoch: u32,
+    /// Monotonic account-revocation prune watermark (Unix ns) from the latest applied
+    /// access-list epoch. Grants issued at or before this timestamp are rejected when
+    /// non-zero because their account revocation entries may have been pruned.
+    pruned_before_ns: u64,
+    /// Monotonic device-revocation prune watermark (Unix ns) from the latest applied
+    /// access-list epoch. Device certificates issued at or before this timestamp are
+    /// rejected when non-zero because their device revocation entries may have been pruned.
+    device_pruned_before_ns: u64,
+    /// Accounts locally revoked by the owner via [`TrustStore::owner_revoke`].
+    /// Tracked per account independently of `access_rows` so revoking an account
+    /// with no row yet still refuses its later pairings until
+    /// [`TrustStore::owner_readmit`].
+    owner_revoked_accounts: Vec<AccountId>,
+}
+
+/// Collect distinct accounts that carry a sticky `revoked` row flag during
+/// store format migration.
+fn owner_revoked_accounts_from_rows(access_rows: &[AccessRow]) -> Vec<AccountId> {
+    let mut accounts = Vec::new();
+    for row in access_rows {
+        if row.revoked && !accounts.contains(&row.account) {
+            accounts.push(row.account);
+        }
+    }
+    accounts
+}
+
+impl TrustStoreInner {
+    /// Whether every account in `owner_revoked_accounts` has a revoked access
+    /// row, so a v5 file (which has no `owner_revoked_accounts`) keeps every
+    /// owner revocation in its rows.
+    fn can_encode_v5(&self) -> bool {
+        self.owner_revoked_accounts.iter().all(|account| {
+            self.access_rows
+                .iter()
+                .any(|row| &row.account == account && row.revoked)
+        })
+    }
+}
+
+/// The v5 body, used to load v5 files and to save as v5 when no rowless owner
+/// revocation exists (field order is the wire).
+#[derive(Serialize, Deserialize)]
+struct TrustStoreInnerV5 {
+    store_version: u16,
+    robot: RobotId,
+    robot_transport_key: PublicKey,
+    root_set: RootSet,
+    ownership: OwnershipState,
+    chassis_secret_hash: [u8; 32],
+    access_rows: Vec<AccessRow>,
+    current_epoch: u64,
+    revoked_accounts: Vec<AccountId>,
+    revoked_devices: Vec<PublicKey>,
+    high_water_ns: u64,
+    allow_cloud: bool,
+    min_robot_epoch: u32,
+    pruned_before_ns: u64,
+    device_pruned_before_ns: u64,
+}
+
+impl TrustStoreInnerV5 {
+    /// Project the current inner state onto the v5 wire body.
+    fn from_inner(inner: &TrustStoreInner) -> Self {
+        TrustStoreInnerV5 {
+            store_version: STORE_FORMAT_VERSION_V5,
+            robot: inner.robot,
+            robot_transport_key: inner.robot_transport_key,
+            root_set: inner.root_set.clone(),
+            ownership: inner.ownership,
+            chassis_secret_hash: inner.chassis_secret_hash,
+            access_rows: inner.access_rows.clone(),
+            current_epoch: inner.current_epoch,
+            revoked_accounts: inner.revoked_accounts.clone(),
+            revoked_devices: inner.revoked_devices.clone(),
+            high_water_ns: inner.high_water_ns,
+            allow_cloud: inner.allow_cloud,
+            min_robot_epoch: inner.min_robot_epoch,
+            pruned_before_ns: inner.pruned_before_ns,
+            device_pruned_before_ns: inner.device_pruned_before_ns,
+        }
+    }
+
+    /// Migrate a v5 store body to v6, seeding `owner_revoked_accounts` from any
+    /// revoked access rows.
+    fn migrate(self) -> TrustStoreInner {
+        let _ = self.store_version;
+        let owner_revoked_accounts = owner_revoked_accounts_from_rows(&self.access_rows);
+        TrustStoreInner {
+            store_version: STORE_FORMAT_VERSION,
+            robot: self.robot,
+            robot_transport_key: self.robot_transport_key,
+            root_set: self.root_set,
+            ownership: self.ownership,
+            chassis_secret_hash: self.chassis_secret_hash,
+            access_rows: self.access_rows,
+            current_epoch: self.current_epoch,
+            revoked_accounts: self.revoked_accounts,
+            revoked_devices: self.revoked_devices,
+            high_water_ns: self.high_water_ns,
+            allow_cloud: self.allow_cloud,
+            min_robot_epoch: self.min_robot_epoch,
+            pruned_before_ns: self.pruned_before_ns,
+            device_pruned_before_ns: self.device_pruned_before_ns,
+            owner_revoked_accounts,
+        }
+    }
+}
+
+/// A v4 access row: predates `grant_issued_at_ns` and `device_cert_issued_at_ns`.
+#[derive(Deserialize)]
+struct AccessRowV4 {
+    account: AccountId,
+    device: Option<PublicKey>,
+    scope: Scope,
+    principal_kind: crate::format::PrincipalKind,
+    source: PairingSource,
+    name: Option<String>,
+    added_at_ns: u64,
+    expires_at_ns: Option<u64>,
+    revoked: bool,
+}
+
+/// The v4 body, kept only to migrate a v4 file (field order is the wire).
+#[derive(Deserialize)]
+struct TrustStoreInnerV4 {
+    store_version: u16,
+    robot: RobotId,
+    robot_transport_key: PublicKey,
+    root_set: RootSet,
+    ownership: OwnershipState,
+    chassis_secret_hash: [u8; 32],
+    access_rows: Vec<AccessRowV4>,
+    current_epoch: u64,
+    revoked_accounts: Vec<AccountId>,
+    revoked_devices: Vec<PublicKey>,
+    high_water_ns: u64,
+    allow_cloud: bool,
+}
+
+impl TrustStoreInnerV4 {
+    /// Migrate a v4 store body to v6 with zeroed prune floor counters and
+    /// `owner_revoked_accounts` seeded from any revoked access rows.
+    fn migrate(self) -> TrustStoreInner {
+        let _ = self.store_version;
+        let access_rows: Vec<AccessRow> = self
+            .access_rows
+            .into_iter()
+            .map(|row| AccessRow {
+                account: row.account,
+                device: row.device,
+                scope: row.scope,
+                principal_kind: row.principal_kind,
+                source: row.source,
+                name: row.name,
+                added_at_ns: row.added_at_ns,
+                expires_at_ns: row.expires_at_ns,
+                revoked: row.revoked,
+                grant_issued_at_ns: None,
+                device_cert_issued_at_ns: None,
+            })
+            .collect();
+        let owner_revoked_accounts = owner_revoked_accounts_from_rows(&access_rows);
+        TrustStoreInner {
+            store_version: STORE_FORMAT_VERSION,
+            robot: self.robot,
+            robot_transport_key: self.robot_transport_key,
+            root_set: self.root_set,
+            ownership: self.ownership,
+            chassis_secret_hash: self.chassis_secret_hash,
+            access_rows,
+            current_epoch: self.current_epoch,
+            revoked_accounts: self.revoked_accounts,
+            revoked_devices: self.revoked_devices,
+            high_water_ns: self.high_water_ns,
+            allow_cloud: self.allow_cloud,
+            min_robot_epoch: 0,
+            pruned_before_ns: 0,
+            device_pruned_before_ns: 0,
+            owner_revoked_accounts,
+        }
+    }
 }
 
 /// The v3 body, kept only to migrate a v3 file (field order is the wire).
@@ -133,10 +332,29 @@ struct AccessRowV3 {
 }
 
 impl TrustStoreInnerV3 {
-    /// The v4 state: each row account-wide (`device: None`), order kept,
-    /// allow-from-cloud ON.
+    /// Migrate a v3 store body to v6: each row account-wide (`device: None`),
+    /// order kept, allow-from-cloud ON, prune floor zeroed, and
+    /// `owner_revoked_accounts` seeded from any revoked access rows.
     fn migrate(self) -> TrustStoreInner {
         let _ = self.store_version;
+        let access_rows: Vec<AccessRow> = self
+            .access_rows
+            .into_iter()
+            .map(|row| AccessRow {
+                account: row.account,
+                device: None,
+                scope: row.scope,
+                principal_kind: row.principal_kind,
+                source: row.source,
+                name: row.name,
+                added_at_ns: row.added_at_ns,
+                expires_at_ns: row.expires_at_ns,
+                revoked: row.revoked,
+                grant_issued_at_ns: None,
+                device_cert_issued_at_ns: None,
+            })
+            .collect();
+        let owner_revoked_accounts = owner_revoked_accounts_from_rows(&access_rows);
         TrustStoreInner {
             store_version: STORE_FORMAT_VERSION,
             robot: self.robot,
@@ -144,26 +362,16 @@ impl TrustStoreInnerV3 {
             root_set: self.root_set,
             ownership: self.ownership,
             chassis_secret_hash: self.chassis_secret_hash,
-            access_rows: self
-                .access_rows
-                .into_iter()
-                .map(|row| AccessRow {
-                    account: row.account,
-                    device: None,
-                    scope: row.scope,
-                    principal_kind: row.principal_kind,
-                    source: row.source,
-                    name: row.name,
-                    added_at_ns: row.added_at_ns,
-                    expires_at_ns: row.expires_at_ns,
-                    revoked: row.revoked,
-                })
-                .collect(),
+            access_rows,
             current_epoch: self.current_epoch,
             revoked_accounts: self.revoked_accounts,
             revoked_devices: self.revoked_devices,
             high_water_ns: self.high_water_ns,
             allow_cloud: true,
+            min_robot_epoch: 0,
+            pruned_before_ns: 0,
+            device_pruned_before_ns: 0,
+            owner_revoked_accounts,
         }
     }
 }
@@ -216,6 +424,10 @@ impl TrustStore {
                 revoked_devices: Vec::new(),
                 high_water_ns: now_ns,
                 allow_cloud: true,
+                min_robot_epoch: 0,
+                pruned_before_ns: 0,
+                device_pruned_before_ns: 0,
+                owner_revoked_accounts: Vec::new(),
             },
             path: None,
         })
@@ -268,10 +480,21 @@ impl TrustStore {
     }
 
     fn encode(&self, mac_key: &[u8]) -> Result<Vec<u8>, PairingError> {
-        let body = postcard::to_stdvec(&self.inner).map_err(ser_err)?;
+        let (version, body) = if self.inner.can_encode_v5() {
+            let v5 = TrustStoreInnerV5::from_inner(&self.inner);
+            (
+                STORE_FORMAT_VERSION_V5,
+                postcard::to_stdvec(&v5).map_err(ser_err)?,
+            )
+        } else {
+            (
+                STORE_FORMAT_VERSION,
+                postcard::to_stdvec(&self.inner).map_err(ser_err)?,
+            )
+        };
         let mut framed = Vec::with_capacity(HEADER_LEN + body.len() + TAG_LEN);
         framed.extend_from_slice(&STORE_MAGIC);
-        framed.extend_from_slice(&STORE_FORMAT_VERSION.to_le_bytes());
+        framed.extend_from_slice(&version.to_le_bytes());
         // Use the crate's checked length rule (never a silent `as u32` truncation
         // >4 GiB — a truncated body_len would desync the on-disk framing). Mirrors
         // `format::canonical::checked_len_u32` / `OVERFLOW_MSG`.
@@ -296,7 +519,11 @@ impl TrustStore {
             return Err(PairingError::StoreCorrupt("bad magic"));
         }
         let ver = u16::from_le_bytes([framed[8], framed[9]]);
-        if ver != STORE_FORMAT_VERSION && ver != STORE_FORMAT_VERSION_V3 {
+        if ver != STORE_FORMAT_VERSION
+            && ver != STORE_FORMAT_VERSION_V5
+            && ver != STORE_FORMAT_VERSION_V4
+            && ver != STORE_FORMAT_VERSION_V3
+        {
             return Err(PairingError::StoreCorrupt("unsupported format version"));
         }
         let body_len =
@@ -313,10 +540,29 @@ impl TrustStore {
             let rows = v3.access_rows.len();
             tracing::warn!(
                 rows,
-                "trust store migrated from format v3 to v4: every access row is now an \
-                 account-wide row and allow-from-cloud is on; the next save writes v4"
+                "trust store migrated from format v3: every access row is now an \
+                 account-wide row, allow-from-cloud is on, prune floor starts at 0, and \
+                 owner-revoked accounts are tracked per account"
             );
             return Ok(v3.migrate());
+        }
+        if ver == STORE_FORMAT_VERSION_V4 {
+            let v4: TrustStoreInnerV4 = postcard::from_bytes(body).map_err(ser_err)?;
+            if v4.store_version != STORE_FORMAT_VERSION_V4 {
+                return Err(PairingError::StoreCorrupt("format version mismatch"));
+            }
+            tracing::warn!(
+                "trust store migrated from format v4: prune floor starts at 0 and \
+                 owner-revoked accounts are tracked per account"
+            );
+            return Ok(v4.migrate());
+        }
+        if ver == STORE_FORMAT_VERSION_V5 {
+            let v5: TrustStoreInnerV5 = postcard::from_bytes(body).map_err(ser_err)?;
+            if v5.store_version != STORE_FORMAT_VERSION_V5 {
+                return Err(PairingError::StoreCorrupt("format version mismatch"));
+            }
+            return Ok(v5.migrate());
         }
         let inner: TrustStoreInner = postcard::from_bytes(body).map_err(ser_err)?;
         if inner.store_version != STORE_FORMAT_VERSION {
@@ -355,6 +601,32 @@ impl TrustStore {
     /// The current revocation epoch number.
     pub fn current_epoch(&self) -> u64 {
         self.inner.current_epoch
+    }
+    /// The monotonic prune floor counter from the latest applied epoch.
+    pub fn min_robot_epoch(&self) -> u32 {
+        self.inner.min_robot_epoch
+    }
+    /// The monotonic account-revocation prune watermark (Unix ns) from the latest applied epoch.
+    pub fn pruned_before_ns(&self) -> u64 {
+        self.inner.pruned_before_ns
+    }
+    /// The monotonic device-revocation prune watermark (Unix ns) from the latest applied epoch.
+    pub fn device_pruned_before_ns(&self) -> u64 {
+        self.inner.device_pruned_before_ns
+    }
+    /// Whether `(account, device)` still has a covering row that survives the
+    /// store's device-prune watermark (ignoring live revocation/expiry flags).
+    /// Used by the daemon's device-account index to drop stale bindings after
+    /// epoch pruning while keeping bindings for rows that are merely revoked.
+    pub fn has_unpruned_row_for_device(&self, account: &AccountId, device: &PublicKey) -> bool {
+        if self.row_for(account, Some(device)).is_some() {
+            return true;
+        }
+        self.row_for(account, None).is_some_and(|row| {
+            self.inner.device_pruned_before_ns == 0
+                || row.device_cert_issued_at_ns.unwrap_or(row.added_at_ns)
+                    > self.inner.device_pruned_before_ns
+        })
     }
     /// The anti-rollback high-water mark (Unix ns).
     pub fn high_water_ns(&self) -> u64 {
@@ -401,14 +673,24 @@ impl TrustStore {
         device: &PublicKey,
         now_ns: u64,
     ) -> Option<&AccessRow> {
-        if self.inner.revoked_accounts.contains(account) {
+        if self.inner.revoked_accounts.contains(account)
+            || self.inner.owner_revoked_accounts.contains(account)
+        {
             return None;
         }
         // A device's own row decides for that device: a revoked or expired
-        // device row does not fall back to the account-wide row.
-        let row = self
-            .row_for(account, Some(device))
-            .or_else(|| self.row_for(account, None))?;
+        // device row does not fall back to the account-wide row. Once a device
+        // revocation has been pruned (`device_pruned_before_ns > 0`), an
+        // account-wide row established at or before that watermark cannot admit
+        // an unbound device either: the device must present a fresh certificate
+        // issued after the watermark.
+        let row = self.row_for(account, Some(device)).or_else(|| {
+            self.row_for(account, None).filter(|r| {
+                self.inner.device_pruned_before_ns == 0
+                    || r.device_cert_issued_at_ns.unwrap_or(r.added_at_ns)
+                        > self.inner.device_pruned_before_ns
+            })
+        })?;
         row_active(row, now_ns).then_some(row)
     }
 
@@ -418,7 +700,9 @@ impl TrustStore {
     /// admission of a connection always uses [`TrustStore::is_allowed`] with the
     /// connection's device key.
     pub fn account_access(&self, account: &AccountId, now_ns: u64) -> Option<&AccessRow> {
-        if self.inner.revoked_accounts.contains(account) {
+        if self.inner.revoked_accounts.contains(account)
+            || self.inner.owner_revoked_accounts.contains(account)
+        {
             return None;
         }
         let mut rows = self
@@ -505,6 +789,14 @@ impl TrustStore {
             );
             self.inner.access_rows.clear();
         }
+        if !self.inner.owner_revoked_accounts.is_empty() {
+            tracing::warn!(
+                accounts = self.inner.owner_revoked_accounts.len(),
+                "claim() found owner-revoked accounts on an unclaimed robot; clearing them \
+                 before writing the owner row"
+            );
+            self.inner.owner_revoked_accounts.clear();
+        }
         self.inner.ownership = OwnershipState::Claimed(account);
         // The owner row replaces the account's account-wide row, if any.
         self.upsert_active_row(AccessRow {
@@ -520,6 +812,8 @@ impl TrustStore {
             // The owner's account-wide row is written with no expiry.
             expires_at_ns: None,
             revoked: false,
+            grant_issued_at_ns: None,
+            device_cert_issued_at_ns: None,
         });
         self.inner.high_water_ns = self.inner.high_water_ns.max(now_ns);
         tracing::info!("robot claimed by owner account");
@@ -548,7 +842,11 @@ impl TrustStore {
         self.inner.ownership = OwnershipState::Unclaimed;
         self.inner.access_rows.clear();
         self.inner.current_epoch = 0;
+        self.inner.min_robot_epoch = 0;
+        self.inner.pruned_before_ns = 0;
+        self.inner.device_pruned_before_ns = 0;
         self.inner.revoked_accounts.clear();
+        self.inner.owner_revoked_accounts.clear();
         // The device-revocation set is CLEARED for the same reason as
         // `revoked_accounts` — a new owner starts from a blank slate (the
         // anti-rollback floor still defends the credential-replay vector).
@@ -622,13 +920,25 @@ impl TrustStore {
             });
         }
         chain::verify_intermediate(&self.inner.root_set, &pres.intermediate, now_ns)?;
-        chain::verify_device_cert(
+        match chain::verify_device_cert(
             &pres.device_cert,
             &pres.intermediate.cert.intermediate_key,
             &pres.intermediate.cert.max_scope,
             authenticated_peer_key,
             now_ns,
-        )?;
+        ) {
+            Ok(()) => {}
+            Err(PairingError::Expired {
+                kind: CertKind::Device,
+                ..
+            }) if self.is_device_pre_prune(pres.device_cert.cert.issued_at_ns) => {
+                if pres.device_cert.cert.device_key != *authenticated_peer_key {
+                    return Err(PairingError::PeerKeyMismatch);
+                }
+                return Err(self.device_pre_prune_error(pres.device_cert.cert.issued_at_ns));
+            }
+            Err(e) => return Err(e),
+        }
         let cert = &pres.device_cert.cert;
         if cert.account != owner {
             return Err(PairingError::NotOwner);
@@ -643,12 +953,13 @@ impl TrustStore {
                 epoch: self.inner.current_epoch,
             });
         }
+        self.check_device_not_pre_prune(cert.issued_at_ns)?;
         let owner_row = self
             .row_for(&owner, None)
             .ok_or(PairingError::StoreCorrupt(
                 "claimed owner has no access row",
             ))?;
-        if owner_row.revoked {
+        if owner_row.revoked || self.inner.owner_revoked_accounts.contains(&owner) {
             return Err(PairingError::RevokedByOwner);
         }
         if owner_row
@@ -677,6 +988,8 @@ impl TrustStore {
                 owner_row.expires_at_ns,
             ),
             revoked: false,
+            grant_issued_at_ns: None,
+            device_cert_issued_at_ns: Some(cert.issued_at_ns),
         };
         self.upsert_active_row(device_row);
         self.inner.high_water_ns = now_ns;
@@ -709,15 +1022,27 @@ impl TrustStore {
         let intermediate_key = pres.intermediate.cert.intermediate_key;
         let intermediate_max_scope = pres.intermediate.cert.max_scope;
         chain::verify_intermediate(&self.inner.root_set, &pres.intermediate, now_ns)?;
-        chain::verify_device_cert(
+        match chain::verify_device_cert(
             &pres.device_cert,
             &intermediate_key,
             &intermediate_max_scope,
             authenticated_peer_key,
             now_ns,
-        )?;
+        ) {
+            Ok(()) => {}
+            Err(PairingError::Expired {
+                kind: CertKind::Device,
+                ..
+            }) if self.is_device_pre_prune(pres.device_cert.cert.issued_at_ns) => {
+                if pres.device_cert.cert.device_key != *authenticated_peer_key {
+                    return Err(PairingError::PeerKeyMismatch);
+                }
+                return Err(self.device_pre_prune_error(pres.device_cert.cert.issued_at_ns));
+            }
+            Err(e) => return Err(e),
+        }
         let subject = pres.device_cert.cert.account;
-        chain::verify_grant(
+        match chain::verify_grant(
             &pres.grant,
             &intermediate_key,
             &intermediate_max_scope,
@@ -725,7 +1050,54 @@ impl TrustStore {
             &subject,
             now_ns,
             pres.delegation.as_ref(),
-        )?;
+        ) {
+            Ok(()) => {}
+            Err(PairingError::Expired {
+                kind: CertKind::Grant,
+                ..
+            }) if self.is_account_pre_prune(pres.grant.grant.issued_at_ns) => {
+                // Verify authenticity before reporting a pre-prune refusal so a
+                // forged expired grant still fails with BadSignature/IssuerMismatch.
+                let g = &pres.grant.grant;
+                if g.delegation_depth == 0 {
+                    if g.issuer_key != intermediate_key {
+                        return Err(PairingError::IssuerMismatch(CertKind::Grant));
+                    }
+                    match crypto::ed25519_verify(
+                        &g.issuer_key,
+                        &g.signing_payload(),
+                        &pres.grant.signature,
+                    ) {
+                        VerifyResult::Ok => {}
+                        VerifyResult::BadKey => return Err(PairingError::BadKey),
+                        VerifyResult::BadSig => {
+                            return Err(PairingError::BadSignature(CertKind::Grant));
+                        }
+                    }
+                } else if g.delegation_depth == 1 {
+                    let del = pres
+                        .delegation
+                        .as_ref()
+                        .ok_or(PairingError::InvalidDelegation)?;
+                    if g.issuer_key != del.delegator_cert.cert.device_key {
+                        return Err(PairingError::InvalidDelegation);
+                    }
+                    match crypto::ed25519_verify(
+                        &g.issuer_key,
+                        &g.signing_payload(),
+                        &pres.grant.signature,
+                    ) {
+                        VerifyResult::Ok => {}
+                        VerifyResult::BadKey => return Err(PairingError::BadKey),
+                        VerifyResult::BadSig => {
+                            return Err(PairingError::BadSignature(CertKind::Grant));
+                        }
+                    }
+                }
+                return Err(self.account_pre_prune_error(g.issued_at_ns, CertKind::Grant));
+            }
+            Err(e) => return Err(e),
+        }
 
         // Revocation gates new pairings for the leaf subject, symmetric with the
         // delegator check below (both consult epoch + sticky owner revocation). A
@@ -778,6 +1150,12 @@ impl TrustStore {
                 epoch: self.inner.current_epoch,
             });
         }
+        self.check_device_not_pre_prune(pres.device_cert.cert.issued_at_ns)?;
+        self.check_account_not_pre_prune(pres.grant.grant.issued_at_ns, CertKind::Grant)?;
+        if let Some(del) = pres.delegation.as_ref() {
+            self.check_account_not_pre_prune(del.parent.grant.issued_at_ns, CertKind::Grant)?;
+            self.check_device_not_pre_prune(del.delegator_cert.cert.issued_at_ns)?;
+        }
 
         // Least-privilege effective scope: intersect device cert + grant, and for
         // a delegated grant also intersect the delegator's parent scope so the
@@ -799,6 +1177,8 @@ impl TrustStore {
             pres.device_cert.cert.principal_kind,
             pres.device_cert.cert.device_key,
             pres.device_cert.cert.validity.not_after_ns,
+            Some(pres.grant.grant.issued_at_ns),
+            pres.device_cert.cert.issued_at_ns,
         ))
     }
 
@@ -814,9 +1194,21 @@ impl TrustStore {
         name: Option<String>,
     ) -> Result<VerifiedPairing, PairingError> {
         let verified = self.verify_new_pairing(pres, authenticated_peer_key, now_ns)?;
-        // A strong-path (cloud-issued grant) pairing passes no expiry of its own;
-        // establish_pairing caps a Cloud principal's row at the certificate's not_after.
-        self.establish_pairing(&verified, PairingSource::StrongChain, name, now_ns, None)?;
+        // Non-owner strong-path rows inherit the grant's finite expiry so share
+        // grants lapse offline on schedule; owner rows keep no expiry unless
+        // bounded by a Cloud certificate.
+        let expires_at_ns = if self.owner() == Some(verified.account()) {
+            None
+        } else {
+            access_row_expiry(pres.grant.grant.validity.not_after_ns)
+        };
+        self.establish_pairing(
+            &verified,
+            PairingSource::StrongChain,
+            name,
+            now_ns,
+            expires_at_ns,
+        )?;
         Ok(verified)
     }
 
@@ -901,6 +1293,14 @@ impl TrustStore {
             );
             self.inner.access_rows.clear();
         }
+        if !self.inner.owner_revoked_accounts.is_empty() {
+            tracing::warn!(
+                accounts = self.inner.owner_revoked_accounts.len(),
+                "claim_by_owner_grant() found owner-revoked accounts on an unclaimed robot; \
+                 clearing them before writing the owner row"
+            );
+            self.inner.owner_revoked_accounts.clear();
+        }
         self.inner.ownership = OwnershipState::Claimed(account);
         self.upsert_active_row(AccessRow {
             account,
@@ -913,6 +1313,8 @@ impl TrustStore {
             // The owner's account-wide row is written with no expiry.
             expires_at_ns: None,
             revoked: false,
+            grant_issued_at_ns: verified.grant_issued_at_ns(),
+            device_cert_issued_at_ns: Some(verified.device_cert_issued_at_ns()),
         });
         // verify_chain already advanced the anti-rollback floor to `now_ns`.
         tracing::info!("robot claimed by owner account via login-gated owner grant");
@@ -974,28 +1376,49 @@ impl TrustStore {
         let intermediate_key = pres.intermediate.cert.intermediate_key;
         let intermediate_max_scope = pres.intermediate.cert.max_scope;
         chain::verify_intermediate(&self.inner.root_set, &pres.intermediate, now_ns)?;
-        // The OWNER cert: verify the issuer chain (NOT the peer binding — the owner is
+        // The OWNER cert: verify the issuer chain (NOT the peer binding; the owner is
         // not the dialing peer), then assert it binds THIS robot's claimed owner.
-        chain::verify_device_cert_chain(
+        match chain::verify_device_cert_chain(
             &pres.owner_cert,
             &intermediate_key,
             &intermediate_max_scope,
             now_ns,
-        )?;
+        ) {
+            Ok(()) => {}
+            Err(PairingError::Expired {
+                kind: CertKind::Device,
+                ..
+            }) if self.is_device_pre_prune(pres.owner_cert.cert.issued_at_ns) => {
+                return Err(self.device_pre_prune_error(pres.owner_cert.cert.issued_at_ns));
+            }
+            Err(e) => return Err(e),
+        }
         if pres.owner_cert.cert.account != owner_account {
             return Err(PairingError::NotRobotOwner);
         }
         // The SUBJECT cert: full chain + the device_key == authenticated peer binding.
-        chain::verify_device_cert(
+        match chain::verify_device_cert(
             &pres.subject_cert,
             &intermediate_key,
             &intermediate_max_scope,
             authenticated_peer_key,
             now_ns,
-        )?;
+        ) {
+            Ok(()) => {}
+            Err(PairingError::Expired {
+                kind: CertKind::Device,
+                ..
+            }) if self.is_device_pre_prune(pres.subject_cert.cert.issued_at_ns) => {
+                if pres.subject_cert.cert.device_key != *authenticated_peer_key {
+                    return Err(PairingError::PeerKeyMismatch);
+                }
+                return Err(self.device_pre_prune_error(pres.subject_cert.cert.issued_at_ns));
+            }
+            Err(e) => return Err(e),
+        }
         let subject = pres.subject_cert.cert.account;
         // The owner-signed grant, checked against the owner cert's device key + scope.
-        chain::verify_owner_access_grant(
+        match chain::verify_owner_access_grant(
             &pres.access_grant,
             &pres.owner_cert.cert.device_key,
             &pres.owner_cert.cert.scope,
@@ -1003,7 +1426,28 @@ impl TrustStore {
             &subject,
             &owner_account,
             now_ns,
-        )?;
+        ) {
+            Ok(()) => {}
+            Err(PairingError::Expired {
+                kind: CertKind::AccessGrant,
+                ..
+            }) if self.is_account_pre_prune(pres.access_grant.grant.issued_at_ns) => {
+                let g = &pres.access_grant.grant;
+                match crypto::ed25519_verify(
+                    &g.owner_device_key,
+                    &g.signing_payload(),
+                    &pres.access_grant.signature,
+                ) {
+                    VerifyResult::Ok => {}
+                    VerifyResult::BadKey => return Err(PairingError::BadKey),
+                    VerifyResult::BadSig => {
+                        return Err(PairingError::BadSignature(CertKind::AccessGrant));
+                    }
+                }
+                return Err(self.account_pre_prune_error(g.issued_at_ns, CertKind::AccessGrant));
+            }
+            Err(e) => return Err(e),
+        }
 
         // Revocation gates for the SUBJECT (symmetric with `verify_chain`): a distinct
         // error keeps the operator signal accurate about WHICH revocation fired.
@@ -1046,6 +1490,12 @@ impl TrustStore {
                 epoch: self.inner.current_epoch,
             });
         }
+        self.check_device_not_pre_prune(pres.owner_cert.cert.issued_at_ns)?;
+        self.check_device_not_pre_prune(pres.subject_cert.cert.issued_at_ns)?;
+        self.check_account_not_pre_prune(
+            pres.access_grant.grant.issued_at_ns,
+            CertKind::AccessGrant,
+        )?;
         // The owner needs no grant for its own access; refuse a self-grant that could
         // only downgrade the owner's own claim row.
         if subject == owner_account {
@@ -1065,6 +1515,8 @@ impl TrustStore {
             pres.subject_cert.cert.principal_kind,
             pres.subject_cert.cert.device_key,
             pres.subject_cert.cert.validity.not_after_ns,
+            Some(pres.access_grant.grant.issued_at_ns),
+            pres.subject_cert.cert.issued_at_ns,
         ))
     }
 
@@ -1097,20 +1549,25 @@ impl TrustStore {
         Ok(verified)
     }
 
-    /// Whether an account is currently revoked — either by the current epoch's
-    /// revocation set OR by a sticky owner "revoke-now" on its access row.
+    /// Whether an account is currently revoked: either by the current epoch's
+    /// revocation set OR by a sticky per-account owner "revoke-now" (recorded in
+    /// `owner_revoked_accounts` or on any access row of the account).
     fn is_account_revoked(&self, account: &AccountId) -> bool {
         self.inner.revoked_accounts.contains(account) || self.is_account_owner_revoked(account)
     }
 
-    /// Whether any access row of `account` carries a sticky owner revocation. An
-    /// owner revocation is per account, so a row for a device the account has not
-    /// used before is written revoked while this holds.
+    /// Whether `account` carries a sticky per-account owner revocation (recorded in
+    /// `owner_revoked_accounts` or on any access row of `account`). While this
+    /// holds, any new row written when there is no existing row for that
+    /// `(account, device)` (including a device previously covered only by an
+    /// account-wide row loaded from format v3) is written revoked.
     fn is_account_owner_revoked(&self, account: &AccountId) -> bool {
-        self.inner
-            .access_rows
-            .iter()
-            .any(|r| &r.account == account && r.revoked)
+        self.inner.owner_revoked_accounts.contains(account)
+            || self
+                .inner
+                .access_rows
+                .iter()
+                .any(|r| &r.account == account && r.revoked)
     }
 
     /// Establish (persist) a verified pairing as the presenting device's own
@@ -1119,8 +1576,10 @@ impl TrustStore {
     /// If that device already has a row, its scope/name/source/expiry are updated
     /// **but a prior owner-revocation sticks** (a re-presented grant does not
     /// silently un-revoke a locally revoked account — call
-    /// [`TrustStore::owner_readmit`]). A row for a device new to the account is
-    /// written revoked while any row of the account carries an owner revocation.
+    /// [`TrustStore::owner_readmit`]). When there is no existing row for that
+    /// `(account, device)` (including a device previously covered only by an
+    /// account-wide row loaded from format v3), the new row is written revoked
+    /// while the account carries an owner revocation.
     ///
     /// `expires_at_ns` is the caller's finite access expiry for the row: the
     /// strong path passes `None`, and a desk-carried owner-signed grant passes the
@@ -1160,6 +1619,7 @@ impl TrustStore {
             expires_at_ns,
         );
         let device = Some(verified.device_key);
+        let account_revoked = self.is_account_owner_revoked(&verified.account);
         if let Some(row) = self
             .inner
             .access_rows
@@ -1173,9 +1633,23 @@ impl TrustStore {
             row.added_at_ns = now_ns;
             // A re-presented grant refreshes the expiry (extend OR tighten).
             row.expires_at_ns = expires_at_ns;
+            row.grant_issued_at_ns = verified.grant_issued_at_ns;
+            row.device_cert_issued_at_ns = Some(verified.device_cert_issued_at_ns);
             // row.revoked deliberately preserved (sticky owner-revocation).
+            if row.revoked || account_revoked {
+                row.revoked = true;
+                tracing::warn!(
+                    "pairing targets an owner-revoked account; the row stays revoked \
+                     until an explicit owner_readmit"
+                );
+            }
         } else {
-            let revoked = self.is_account_owner_revoked(&verified.account);
+            if account_revoked {
+                tracing::warn!(
+                    "pairing writes a row for an owner-revoked account; the row is written \
+                     revoked until an explicit owner_readmit"
+                );
+            }
             self.inner.access_rows.push(AccessRow {
                 account: verified.account,
                 device,
@@ -1185,7 +1659,9 @@ impl TrustStore {
                 name,
                 added_at_ns: now_ns,
                 expires_at_ns,
-                revoked,
+                revoked: account_revoked,
+                grant_issued_at_ns: verified.grant_issued_at_ns,
+                device_cert_issued_at_ns: Some(verified.device_cert_issued_at_ns),
             });
         }
         Ok(())
@@ -1224,6 +1700,10 @@ impl TrustStore {
     ///    persist account B).
     /// 4. [`PairingError::CodePairOwnerAccount`] when the account is the robot's
     ///    owner: the owner row is never written by a code pairing.
+    /// 5. [`PairingError::RevokedByOwner`] when `account` carries a sticky
+    ///    per-account owner revocation (`owner_revoke`): refused before writing any
+    ///    row, matching the certificate and owner-signed-grant verification paths,
+    ///    until [`TrustStore::owner_readmit`].
     pub fn establish_code_pairing(
         &mut self,
         confirmed: &CpaceConfirmed,
@@ -1244,6 +1724,9 @@ impl TrustStore {
         if self.owner() == Some(account) {
             return Err(PairingError::CodePairOwnerAccount);
         }
+        if self.is_account_owner_revoked(&account) {
+            return Err(PairingError::RevokedByOwner);
+        }
         self.upsert_active_row(AccessRow {
             account,
             device: Some(confirmed.initiator_key()),
@@ -1255,6 +1738,8 @@ impl TrustStore {
             // A code-paired row is written with no expiry.
             expires_at_ns: None,
             revoked: false,
+            grant_issued_at_ns: None,
+            device_cert_issued_at_ns: None,
         });
         Ok(())
     }
@@ -1287,7 +1772,26 @@ impl TrustStore {
         if e.issuer_key != intermediate_key {
             return Err(PairingError::IssuerMismatch(CertKind::Epoch));
         }
-        match crypto::ed25519_verify(&e.issuer_key, &e.signing_payload(), &signed_epoch.signature) {
+        let signing_payload = match e.version {
+            crate::format::EPOCH_FORMAT_VERSION_V2 => {
+                if e.min_robot_epoch != 0
+                    || e.pruned_before_ns != 0
+                    || e.device_pruned_before_ns != 0
+                {
+                    return Err(PairingError::Serialization(
+                        "v2 access-list epoch cannot carry non-zero prune floor fields".into(),
+                    ));
+                }
+                e.signing_payload_v2()
+            }
+            crate::format::EPOCH_FORMAT_VERSION_V3 => e.signing_payload_v3(),
+            v => {
+                return Err(PairingError::Serialization(format!(
+                    "unsupported access-list epoch version {v}"
+                )));
+            }
+        };
+        match crypto::ed25519_verify(&e.issuer_key, &signing_payload, &signed_epoch.signature) {
             VerifyResult::Ok => {}
             VerifyResult::BadKey => return Err(PairingError::BadKey),
             VerifyResult::BadSig => return Err(PairingError::BadSignature(CertKind::Epoch)),
@@ -1299,6 +1803,19 @@ impl TrustStore {
         if e.epoch <= self.inner.current_epoch {
             return Ok(EpochOutcome::NotNewer {
                 current: self.inner.current_epoch,
+            });
+        }
+        if e.min_robot_epoch < self.inner.min_robot_epoch
+            || e.pruned_before_ns < self.inner.pruned_before_ns
+            || e.device_pruned_before_ns < self.inner.device_pruned_before_ns
+        {
+            return Err(PairingError::EpochFloorRegressed {
+                held_min_robot_epoch: self.inner.min_robot_epoch,
+                offered_min_robot_epoch: e.min_robot_epoch,
+                held_pruned_before_ns: self.inner.pruned_before_ns,
+                offered_pruned_before_ns: e.pruned_before_ns,
+                held_device_pruned_before_ns: self.inner.device_pruned_before_ns,
+                offered_device_pruned_before_ns: e.device_pruned_before_ns,
             });
         }
 
@@ -1344,27 +1861,112 @@ impl TrustStore {
             .filter(|d| !old_devices.contains(d))
             .count();
 
+        // Evict saved rows whose authorizing credential predates the new prune
+        // watermarks so dropping a pruned revocation from the epoch set cannot
+        // restore an already-saved row (even if this robot missed the earlier
+        // revocation epoch). Sticky owner-revoked tombstones (`r.revoked`) are
+        // always preserved so `owner_revoke` stays sticky until `owner_readmit`.
+        let owner = self.inner.ownership.owner();
+        let mut evicted_rows = 0usize;
+        if e.pruned_before_ns > 0 || e.device_pruned_before_ns > 0 {
+            self.inner.access_rows.retain(|r| {
+                if r.revoked {
+                    return true;
+                }
+                let grant_pruned = e.pruned_before_ns > 0
+                    && matches!(
+                        r.source,
+                        PairingSource::StrongChain | PairingSource::OwnerSignedGrant
+                    )
+                    && owner != Some(r.account)
+                    && r.grant_issued_at_ns.unwrap_or(r.added_at_ns) <= e.pruned_before_ns;
+                let device_pruned = e.device_pruned_before_ns > 0
+                    && r.device.is_some()
+                    && r.source != PairingSource::CodePaired
+                    && r.device_cert_issued_at_ns.unwrap_or(r.added_at_ns)
+                        <= e.device_pruned_before_ns;
+                if grant_pruned || device_pruned {
+                    evicted_rows += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+
         self.inner.current_epoch = e.epoch;
+        self.inner.min_robot_epoch = e.min_robot_epoch;
+        self.inner.pruned_before_ns = e.pruned_before_ns;
+        self.inner.device_pruned_before_ns = e.device_pruned_before_ns;
         self.inner.revoked_accounts = e.revoked_accounts.clone();
         // The device-revocation set moves with the account set:
         // authoritative + monotonic (the epoch REPLACES it wholesale, so a newer
-        // epoch dropping a device is the only re-admit — the tombstone).
+        // epoch dropping a device is the only re-admit).
         self.inner.revoked_devices = e.revoked_devices.clone();
         // Advance the anti-rollback floor to observed time only (never a raw
-        // future issued_at — bounded to <= now + skew above).
+        // future issued_at, bounded to <= now + skew above).
         self.inner.high_water_ns = self.inner.high_water_ns.max(now_ns);
         tracing::info!(
             epoch = e.epoch,
+            min_robot_epoch = e.min_robot_epoch,
+            pruned_before_ns = e.pruned_before_ns,
+            device_pruned_before_ns = e.device_pruned_before_ns,
             newly_revoked,
             newly_revoked_devices,
+            evicted_rows,
             "applied access-list epoch"
         );
         Ok(EpochOutcome::Applied { newly_revoked })
     }
 
-    /// Owner "revoke-now": mark an account's row revoked over a live owner
-    /// connection. The owner cannot revoke itself (self-lockout guard). Idempotent
-    /// for accounts with no row.
+    fn is_account_pre_prune(&self, issued_at_ns: u64) -> bool {
+        self.inner.pruned_before_ns > 0 && issued_at_ns <= self.inner.pruned_before_ns
+    }
+
+    fn is_device_pre_prune(&self, issued_at_ns: u64) -> bool {
+        self.inner.device_pruned_before_ns > 0 && issued_at_ns <= self.inner.device_pruned_before_ns
+    }
+
+    fn account_pre_prune_error(&self, issued_at_ns: u64, kind: CertKind) -> PairingError {
+        PairingError::PrePruneCredential {
+            kind,
+            issued_at_ns,
+            pruned_before_ns: self.inner.pruned_before_ns,
+        }
+    }
+
+    fn device_pre_prune_error(&self, issued_at_ns: u64) -> PairingError {
+        PairingError::PrePruneCredential {
+            kind: CertKind::Device,
+            issued_at_ns,
+            pruned_before_ns: self.inner.device_pruned_before_ns,
+        }
+    }
+
+    fn check_account_not_pre_prune(
+        &self,
+        issued_at_ns: u64,
+        kind: CertKind,
+    ) -> Result<(), PairingError> {
+        if self.is_account_pre_prune(issued_at_ns) {
+            return Err(self.account_pre_prune_error(issued_at_ns, kind));
+        }
+        Ok(())
+    }
+
+    fn check_device_not_pre_prune(&self, issued_at_ns: u64) -> Result<(), PairingError> {
+        if self.is_device_pre_prune(issued_at_ns) {
+            return Err(self.device_pre_prune_error(issued_at_ns));
+        }
+        Ok(())
+    }
+
+    /// Owner "revoke-now": revoke `target` across the whole account over a live
+    /// owner connection. Records the account in the store's owner-revoked set and
+    /// marks every existing row of `target` revoked, so `target` is refused even if
+    /// it currently has no access row and any row later written for `target` is
+    /// written revoked until [`TrustStore::owner_readmit`]. The owner cannot revoke
+    /// itself (self-lockout guard). Idempotent.
     pub fn owner_revoke(
         &mut self,
         requesting_owner: &AccountId,
@@ -1375,6 +1977,12 @@ impl TrustStore {
             // Never let the owner lock itself out.
             return Ok(());
         }
+        let newly_recorded = if self.inner.owner_revoked_accounts.contains(target) {
+            false
+        } else {
+            self.inner.owner_revoked_accounts.push(*target);
+            true
+        };
         let mut revoked = 0usize;
         for row in self
             .inner
@@ -1385,20 +1993,23 @@ impl TrustStore {
             row.revoked = true;
             revoked += 1;
         }
-        if revoked > 0 {
+        if revoked > 0 || newly_recorded {
             tracing::info!(rows = revoked, "owner revoked an account (revoke-now)");
         }
         Ok(())
     }
 
-    /// Owner re-admit: clear a sticky owner-revocation on a row. (Does not affect
-    /// epoch revocation.)
+    /// Owner re-admit: clear a sticky owner-revocation for `target` across the
+    /// whole account, removing it from the store's owner-revoked set and clearing
+    /// `revoked` on every existing row of `target`. (Does not affect epoch
+    /// revocation, and creates no access row if `target` has none.)
     pub fn owner_readmit(
         &mut self,
         requesting_owner: &AccountId,
         target: &AccountId,
     ) -> Result<(), PairingError> {
         self.assert_owner(requesting_owner)?;
+        self.inner.owner_revoked_accounts.retain(|a| a != target);
         for row in self
             .inner
             .access_rows
@@ -1421,9 +2032,11 @@ impl TrustStore {
     /// Insert a row, or update the existing row for the same `(account, device)`. A prior
     /// **owner-revocation sticks** — a re-pairing (code pairing or claim) must NOT
     /// silently readmit a revoked account; only [`TrustStore::owner_readmit`]
-    /// clears it. A new row is written revoked while any row of its account
-    /// carries an owner revocation. (After a factory reset the list is empty, so
-    /// the owner claim is always a fresh, non-revoked insert.)
+    /// clears it. When there is no existing row for that `(account, device)`
+    /// (including a device previously covered only by an account-wide row loaded
+    /// from format v3), the new row is written revoked while its account carries an
+    /// owner revocation. (After a factory reset the list is empty, so the owner
+    /// claim is always a fresh, non-revoked insert.)
     fn upsert_active_row(&mut self, mut new_row: AccessRow) {
         let account_revoked = self.is_account_owner_revoked(&new_row.account);
         if let Some(row) = self
@@ -1432,10 +2045,10 @@ impl TrustStore {
             .iter_mut()
             .find(|r| r.account == new_row.account && r.device == new_row.device)
         {
-            let was_revoked = row.revoked;
+            let stays_revoked = row.revoked || account_revoked;
             *row = new_row;
-            row.revoked = was_revoked;
-            if was_revoked {
+            row.revoked = stays_revoked;
+            if stays_revoked {
                 tracing::warn!(
                     "pairing targets an owner-revoked account; the row stays revoked \
                      until an explicit owner_readmit"
@@ -2258,6 +2871,8 @@ mod owner_certificate_state_tests {
                 added_at_ns: 2,
                 expires_at_ns: Some(3),
                 revoked: false,
+                grant_issued_at_ns: None,
+                device_cert_issued_at_ns: Some(proof.device_cert.cert.issued_at_ns),
             }
         );
         assert!(matches!(
@@ -2331,6 +2946,8 @@ mod owner_certificate_state_tests {
             added_at_ns: 2,
             expires_at_ns: None,
             revoked: false,
+            grant_issued_at_ns: None,
+            device_cert_issued_at_ns: None,
         });
         let guest_row = store.inner.access_rows[2].clone();
         store.inner.access_rows.push(AccessRow {
@@ -2362,6 +2979,8 @@ mod owner_certificate_state_tests {
                 PrincipalKind::Cloud,
                 key(12),
                 u64::MAX,
+                None,
+                2,
             );
             assert!(matches!(
                 store.establish_pairing(&cloud, source, None, 2, None),
@@ -2375,6 +2994,8 @@ mod owner_certificate_state_tests {
             PrincipalKind::Human,
             key(13),
             u64::MAX,
+            None,
+            2,
         );
         store
             .establish_pairing(&human, PairingSource::StrongChain, None, 2, None)
@@ -2436,6 +3057,8 @@ mod owner_certificate_state_tests {
                 PrincipalKind::Cloud,
                 key(seed),
                 40,
+                None,
+                2,
             )
         };
         let source = PairingSource::OwnerSignedGrant;
@@ -2454,6 +3077,8 @@ mod owner_certificate_state_tests {
             PrincipalKind::Human,
             key(23),
             40,
+            None,
+            2,
         );
         store
             .establish_pairing(&human, source, None, 2, Some(90))
@@ -2471,6 +3096,9 @@ mod owner_certificate_state_tests {
             version: FORMAT_VERSION,
             robot: RobotId([5; 32]),
             epoch: n,
+            min_robot_epoch: 0,
+            pruned_before_ns: 0,
+            device_pruned_before_ns: 0,
             revoked_accounts: vec![],
             revoked_devices: devices,
             issued_at_ns,
@@ -2593,7 +3221,7 @@ mod owner_certificate_state_tests {
     }
 
     #[test]
-    fn a_v3_store_migrates_every_row_account_wide_in_order_and_saves_as_v4() {
+    fn a_v3_store_migrates_every_row_account_wide_in_order_and_saves_as_v5() {
         let mac = [0x33; 32];
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("trust.store");
@@ -2601,9 +3229,12 @@ mod owner_certificate_state_tests {
         let store = TrustStore::load(&path, &mac).unwrap();
         assert_eq!(store.owner(), Some(OWNER));
         assert_eq!(store.current_epoch(), 2);
+        assert_eq!(store.min_robot_epoch(), 0);
+        assert_eq!(store.pruned_before_ns(), 0);
         assert_eq!(store.high_water_ns(), 40);
         assert_eq!(store.revoked_devices(), &[key(12)]);
         assert!(store.allow_cloud());
+        assert_eq!(store.inner.owner_revoked_accounts, vec![AccountId([6; 32])]);
         let rows: Vec<(AccountId, Option<PublicKey>, Scope, bool)> = store
             .access_rows()
             .iter()
@@ -2618,15 +3249,270 @@ mod owner_certificate_state_tests {
         );
         store.save(&mac).unwrap();
         let saved = std::fs::read(&path).unwrap();
-        assert_eq!(&saved[8..10], &4u16.to_le_bytes());
+        assert_eq!(&saved[8..10], &5u16.to_le_bytes());
+        let body_len = u32::from_le_bytes([saved[10], saved[11], saved[12], saved[13]]) as usize;
+        let v5_body: TrustStoreInnerV5 =
+            postcard::from_bytes(&saved[HEADER_LEN..HEADER_LEN + body_len]).unwrap();
+        assert_eq!(v5_body.store_version, STORE_FORMAT_VERSION_V5);
         let reloaded = TrustStore::load(&path, &mac).unwrap();
         assert_eq!(reloaded.access_rows(), store.access_rows());
+        assert_eq!(reloaded.min_robot_epoch(), 0);
+        assert_eq!(reloaded.pruned_before_ns(), 0);
+        assert_eq!(
+            reloaded.inner.owner_revoked_accounts,
+            vec![AccountId([6; 32])]
+        );
         // The migration is deterministic: two loads of the same v3 file agree.
         std::fs::write(&path, v3_file(&mac, 3)).unwrap();
         assert_eq!(
             TrustStore::load(&path, &mac).unwrap().encode(&mac).unwrap(),
             store.encode(&mac).unwrap()
         );
+    }
+
+    /// The v4 access row layout as a v4 writer laid it out (predates credential issuance timestamps).
+    #[derive(Serialize)]
+    struct V4Row {
+        account: AccountId,
+        device: Option<PublicKey>,
+        scope: Scope,
+        principal_kind: PrincipalKind,
+        source: PairingSource,
+        name: Option<String>,
+        added_at_ns: u64,
+        expires_at_ns: Option<u64>,
+        revoked: bool,
+    }
+
+    /// The v4 body as a v4 writer laid it out (field order is the wire).
+    #[derive(Serialize)]
+    struct V4Body {
+        store_version: u16,
+        robot: RobotId,
+        robot_transport_key: PublicKey,
+        root_set: RootSet,
+        ownership: OwnershipState,
+        chassis_secret_hash: [u8; 32],
+        access_rows: Vec<V4Row>,
+        current_epoch: u64,
+        revoked_accounts: Vec<AccountId>,
+        revoked_devices: Vec<PublicKey>,
+        high_water_ns: u64,
+        allow_cloud: bool,
+    }
+
+    fn v4_file(mac_key: &[u8], version_in_body: u16) -> Vec<u8> {
+        let root = SigningKey::from_bytes(&[1; 32]);
+        let body = postcard::to_stdvec(&V4Body {
+            store_version: version_in_body,
+            robot: RobotId([5; 32]),
+            robot_transport_key: key(3),
+            root_set: RootSet::new(vec![PublicKey(root.verifying_key().to_bytes())], 1).unwrap(),
+            ownership: OwnershipState::Claimed(OWNER),
+            chassis_secret_hash: [0x5a; 32],
+            access_rows: vec![
+                V4Row {
+                    account: OWNER,
+                    device: None,
+                    scope: Scope::OWNER_FULL,
+                    principal_kind: PrincipalKind::Human,
+                    source: PairingSource::Claim,
+                    name: Some("owner".into()),
+                    added_at_ns: 7,
+                    expires_at_ns: None,
+                    revoked: false,
+                },
+                V4Row {
+                    account: AccountId([6; 32]),
+                    device: Some(key(22)),
+                    scope: Scope::CODE_PAIR_DEFAULT,
+                    principal_kind: PrincipalKind::Human,
+                    source: PairingSource::StrongChain,
+                    name: Some("guest".into()),
+                    added_at_ns: 8,
+                    expires_at_ns: Some(900),
+                    revoked: false,
+                },
+            ],
+            current_epoch: 5,
+            revoked_accounts: vec![AccountId([8; 32])],
+            revoked_devices: vec![key(12)],
+            high_water_ns: 40,
+            allow_cloud: false,
+        })
+        .unwrap();
+        let mut framed = Vec::new();
+        framed.extend_from_slice(b"CERPAIR\x01");
+        framed.extend_from_slice(&4u16.to_le_bytes());
+        framed.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        framed.extend_from_slice(&body);
+        let tag = crypto::hmac_sha256(mac_key, &framed);
+        framed.extend_from_slice(&tag);
+        framed
+    }
+
+    #[test]
+    fn a_v4_store_migrates_with_zero_prune_floor_and_saves_as_v5() {
+        let mac = [0x44; 32];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trust.store");
+        std::fs::write(&path, v4_file(&mac, 4)).unwrap();
+        let store = TrustStore::load(&path, &mac).unwrap();
+        assert_eq!(store.owner(), Some(OWNER));
+        assert_eq!(store.current_epoch(), 5);
+        assert_eq!(store.min_robot_epoch(), 0);
+        assert_eq!(store.pruned_before_ns(), 0);
+        assert_eq!(store.high_water_ns(), 40);
+        assert_eq!(store.revoked_devices(), &[key(12)]);
+        assert!(!store.allow_cloud());
+        assert_eq!(store.access_rows().len(), 2);
+        assert_eq!(store.access_rows()[1].device, Some(key(22)));
+        assert_eq!(store.access_rows()[1].expires_at_ns, Some(900));
+        store.save(&mac).unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        assert_eq!(&saved[8..10], &5u16.to_le_bytes());
+        let reloaded = TrustStore::load(&path, &mac).unwrap();
+        assert_eq!(reloaded.access_rows(), store.access_rows());
+        assert_eq!(reloaded.min_robot_epoch(), 0);
+        assert_eq!(reloaded.pruned_before_ns(), 0);
+        assert!(!reloaded.allow_cloud());
+    }
+
+    /// The v5 body as a v5 writer laid it out (predates `owner_revoked_accounts`).
+    #[derive(Serialize)]
+    struct V5Body {
+        store_version: u16,
+        robot: RobotId,
+        robot_transport_key: PublicKey,
+        root_set: RootSet,
+        ownership: OwnershipState,
+        chassis_secret_hash: [u8; 32],
+        access_rows: Vec<AccessRow>,
+        current_epoch: u64,
+        revoked_accounts: Vec<AccountId>,
+        revoked_devices: Vec<PublicKey>,
+        high_water_ns: u64,
+        allow_cloud: bool,
+        min_robot_epoch: u32,
+        pruned_before_ns: u64,
+        device_pruned_before_ns: u64,
+    }
+
+    fn v5_file(mac_key: &[u8], version_in_body: u16) -> Vec<u8> {
+        let root = SigningKey::from_bytes(&[1; 32]);
+        let body = postcard::to_stdvec(&V5Body {
+            store_version: version_in_body,
+            robot: RobotId([5; 32]),
+            robot_transport_key: key(3),
+            root_set: RootSet::new(vec![PublicKey(root.verifying_key().to_bytes())], 1).unwrap(),
+            ownership: OwnershipState::Claimed(OWNER),
+            chassis_secret_hash: [0x5a; 32],
+            access_rows: vec![
+                AccessRow {
+                    account: OWNER,
+                    device: None,
+                    scope: Scope::OWNER_FULL,
+                    principal_kind: PrincipalKind::Human,
+                    source: PairingSource::Claim,
+                    name: Some("owner".into()),
+                    added_at_ns: 7,
+                    expires_at_ns: None,
+                    revoked: false,
+                    grant_issued_at_ns: None,
+                    device_cert_issued_at_ns: None,
+                },
+                AccessRow {
+                    account: AccountId([6; 32]),
+                    device: Some(key(22)),
+                    scope: Scope::CODE_PAIR_DEFAULT,
+                    principal_kind: PrincipalKind::Human,
+                    source: PairingSource::CodePaired,
+                    name: Some("revoked-guest".into()),
+                    added_at_ns: 8,
+                    expires_at_ns: None,
+                    revoked: true,
+                    grant_issued_at_ns: None,
+                    device_cert_issued_at_ns: None,
+                },
+            ],
+            current_epoch: 5,
+            revoked_accounts: vec![AccountId([8; 32])],
+            revoked_devices: vec![key(12)],
+            high_water_ns: 40,
+            allow_cloud: false,
+            min_robot_epoch: 2,
+            pruned_before_ns: 15,
+            device_pruned_before_ns: 25,
+        })
+        .unwrap();
+        let mut framed = Vec::new();
+        framed.extend_from_slice(b"CERPAIR\x01");
+        framed.extend_from_slice(&5u16.to_le_bytes());
+        framed.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        framed.extend_from_slice(&body);
+        let tag = crypto::hmac_sha256(mac_key, &framed);
+        framed.extend_from_slice(&tag);
+        framed
+    }
+
+    #[test]
+    fn a_v5_store_loads_owner_revocations_and_saves_as_v5() {
+        let mac = [0x55; 32];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trust.store");
+        let expected_v5 = v5_file(&mac, 5);
+        std::fs::write(&path, &expected_v5).unwrap();
+        let store = TrustStore::load(&path, &mac).unwrap();
+        assert_eq!(store.owner(), Some(OWNER));
+        assert_eq!(store.current_epoch(), 5);
+        assert_eq!(store.min_robot_epoch(), 2);
+        assert_eq!(store.pruned_before_ns(), 15);
+        assert_eq!(store.device_pruned_before_ns(), 25);
+        assert!(!store.allow_cloud());
+        assert_eq!(store.inner.owner_revoked_accounts, vec![AccountId([6; 32])]);
+        assert_eq!(store.inner.store_version, STORE_FORMAT_VERSION);
+        store.save(&mac).unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        assert_eq!(&saved[8..10], &5u16.to_le_bytes());
+        assert_eq!(saved, expected_v5);
+        let reloaded = TrustStore::load(&path, &mac).unwrap();
+        assert_eq!(reloaded.access_rows(), store.access_rows());
+        assert_eq!(
+            reloaded.inner.owner_revoked_accounts,
+            vec![AccountId([6; 32])]
+        );
+    }
+
+    #[test]
+    fn a_v5_store_with_a_bad_mac_or_mismatched_body_version_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trust.store");
+        std::fs::write(&path, v5_file(&[0x55; 32], 5)).unwrap();
+        assert!(matches!(
+            TrustStore::load(&path, &[0x56; 32]),
+            Err(PairingError::TamperDetected)
+        ));
+        std::fs::write(&path, v5_file(&[0x55; 32], 6)).unwrap();
+        assert!(matches!(
+            TrustStore::load(&path, &[0x55; 32]),
+            Err(PairingError::StoreCorrupt("format version mismatch"))
+        ));
+    }
+
+    #[test]
+    fn a_v4_store_with_a_bad_mac_or_mismatched_body_version_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trust.store");
+        std::fs::write(&path, v4_file(&[0x44; 32], 4)).unwrap();
+        assert!(matches!(
+            TrustStore::load(&path, &[0x45; 32]),
+            Err(PairingError::TamperDetected)
+        ));
+        std::fs::write(&path, v4_file(&[0x44; 32], 5)).unwrap();
+        assert!(matches!(
+            TrustStore::load(&path, &[0x44; 32]),
+            Err(PairingError::StoreCorrupt("format version mismatch"))
+        ));
     }
 
     #[test]
@@ -2674,23 +3560,28 @@ mod owner_certificate_state_tests {
         assert_eq!(store.access_rows()[1].device, None);
         assert!(store.access_rows()[1].revoked);
 
-        // A code pairing from a device the account never used.
-        store
-            .establish_code_pairing(
+        // A code pairing for a device with no row of its own is refused before
+        // writing any row.
+        assert!(matches!(
+            store.establish_code_pairing(
                 &code_witness(guest, 40),
                 guest,
                 "laptop".into(),
                 Scope::CODE_PAIR_DEFAULT,
                 50,
-            )
-            .unwrap();
-        // An establish_pairing call for a second new device.
+            ),
+            Err(PairingError::RevokedByOwner)
+        ));
+        // An establish_pairing call for a device with no row of its own writes
+        // the new row revoked.
         let tablet_pairing = VerifiedPairing::new(
             guest,
             Scope::CODE_PAIR_DEFAULT,
             PrincipalKind::Human,
             tablet,
             u64::MAX,
+            None,
+            50,
         );
         store
             .establish_pairing(&tablet_pairing, PairingSource::StrongChain, None, 50, None)
@@ -2700,26 +3591,168 @@ mod owner_certificate_state_tests {
             .iter()
             .map(|r| (r.account, r.device, r.revoked))
             .collect();
-        assert_eq!(
-            rows,
-            vec![
-                (guest, None, true),
-                (guest, Some(laptop), true),
-                (guest, Some(tablet), true),
-            ]
-        );
+        assert_eq!(rows, vec![(guest, None, true), (guest, Some(tablet), true)]);
         for device in [laptop, tablet] {
             assert!(store.is_allowed(&guest, &device, 50).is_none());
         }
         assert!(store.account_access(&guest, 50).is_none());
 
         store.owner_readmit(&OWNER, &guest).unwrap();
-        for device in [laptop, tablet] {
-            assert_eq!(
-                store.is_allowed(&guest, &device, 50).unwrap().device,
-                Some(device)
+        assert_eq!(
+            store.is_allowed(&guest, &tablet, 50).unwrap().device,
+            Some(tablet)
+        );
+        // After readmit, laptop can code-pair and receive its own active row.
+        store
+            .establish_code_pairing(
+                &code_witness(guest, 40),
+                guest,
+                "laptop".into(),
+                Scope::CODE_PAIR_DEFAULT,
+                51,
+            )
+            .unwrap();
+        assert_eq!(
+            store.is_allowed(&guest, &laptop, 51).unwrap().device,
+            Some(laptop)
+        );
+        assert!(store.account_access(&guest, 51).is_some());
+    }
+
+    #[test]
+    fn fresh_store_saves_as_v5_and_round_trips() {
+        let mac = [0x61; 32];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trust.store");
+        let root = SigningKey::from_bytes(&[1; 32]);
+        let roots = RootSet::new(vec![PublicKey(root.verifying_key().to_bytes())], 1).unwrap();
+        let store = TrustStore::provision(RobotId([5; 32]), key(3), roots, b"chassis", 1)
+            .unwrap()
+            .with_path(&path);
+        assert_eq!(store.inner.store_version, STORE_FORMAT_VERSION);
+        store.save(&mac).unwrap();
+
+        let saved = std::fs::read(&path).unwrap();
+        assert_eq!(&saved[8..10], &5u16.to_le_bytes());
+        let body_len = u32::from_le_bytes([saved[10], saved[11], saved[12], saved[13]]) as usize;
+        let v5_body: TrustStoreInnerV5 =
+            postcard::from_bytes(&saved[HEADER_LEN..HEADER_LEN + body_len]).unwrap();
+        assert_eq!(v5_body.store_version, STORE_FORMAT_VERSION_V5);
+
+        let expected_body = postcard::to_stdvec(&V5Body {
+            store_version: STORE_FORMAT_VERSION_V5,
+            robot: store.inner.robot,
+            robot_transport_key: store.inner.robot_transport_key,
+            root_set: store.inner.root_set.clone(),
+            ownership: store.inner.ownership,
+            chassis_secret_hash: store.inner.chassis_secret_hash,
+            access_rows: store.inner.access_rows.clone(),
+            current_epoch: store.inner.current_epoch,
+            revoked_accounts: store.inner.revoked_accounts.clone(),
+            revoked_devices: store.inner.revoked_devices.clone(),
+            high_water_ns: store.inner.high_water_ns,
+            allow_cloud: store.inner.allow_cloud,
+            min_robot_epoch: store.inner.min_robot_epoch,
+            pruned_before_ns: store.inner.pruned_before_ns,
+            device_pruned_before_ns: store.inner.device_pruned_before_ns,
+        })
+        .unwrap();
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&STORE_MAGIC);
+        expected.extend_from_slice(&5u16.to_le_bytes());
+        expected.extend_from_slice(&(expected_body.len() as u32).to_le_bytes());
+        expected.extend_from_slice(&expected_body);
+        expected.extend_from_slice(&crypto::hmac_sha256(&mac, &expected));
+        assert_eq!(saved, expected);
+
+        let reloaded = TrustStore::load(&path, &mac).unwrap();
+        assert_eq!(reloaded.robot_id(), store.robot_id());
+        assert_eq!(reloaded.robot_transport_key(), store.robot_transport_key());
+        assert_eq!(reloaded.ownership(), store.ownership());
+        assert_eq!(reloaded.inner.store_version, STORE_FORMAT_VERSION);
+        assert!(reloaded.inner.owner_revoked_accounts.is_empty());
+    }
+
+    #[test]
+    fn rowless_owner_revocation_saves_as_v6_and_readmit_returns_to_v5() {
+        let mac = [0x62; 32];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trust.store");
+        let root = SigningKey::from_bytes(&[1; 32]);
+        let roots = RootSet::new(vec![PublicKey(root.verifying_key().to_bytes())], 1).unwrap();
+        let mut store = TrustStore::provision(RobotId([5; 32]), key(3), roots, b"chassis", 1)
+            .unwrap()
+            .with_path(&path);
+        store
+            .claim(OWNER, b"chassis", PrincipalKind::Human, 10)
+            .unwrap();
+        store.save(&mac).unwrap();
+        assert_eq!(&std::fs::read(&path).unwrap()[8..10], &5u16.to_le_bytes());
+
+        let rowless_guest = AccountId([9; 32]);
+        store.owner_revoke(&OWNER, &rowless_guest).unwrap();
+        store.save(&mac).unwrap();
+        let saved_v6 = std::fs::read(&path).unwrap();
+        assert_eq!(&saved_v6[8..10], &6u16.to_le_bytes());
+
+        let mut reloaded = TrustStore::load(&path, &mac).unwrap();
+        assert_eq!(reloaded.inner.owner_revoked_accounts, vec![rowless_guest]);
+        assert!(reloaded.is_account_owner_revoked(&rowless_guest));
+
+        reloaded.owner_readmit(&OWNER, &rowless_guest).unwrap();
+        reloaded.save(&mac).unwrap();
+        let saved_v5 = std::fs::read(&path).unwrap();
+        assert_eq!(&saved_v5[8..10], &5u16.to_le_bytes());
+        let body_len =
+            u32::from_le_bytes([saved_v5[10], saved_v5[11], saved_v5[12], saved_v5[13]]) as usize;
+        let v5_body: TrustStoreInnerV5 =
+            postcard::from_bytes(&saved_v5[HEADER_LEN..HEADER_LEN + body_len]).unwrap();
+        assert_eq!(v5_body.store_version, STORE_FORMAT_VERSION_V5);
+
+        let after_readmit = TrustStore::load(&path, &mac).unwrap();
+        assert!(after_readmit.inner.owner_revoked_accounts.is_empty());
+        assert!(!after_readmit.is_account_owner_revoked(&rowless_guest));
+    }
+
+    #[test]
+    fn row_backed_owner_revocations_save_as_v5_regardless_of_order_or_duplicates() {
+        let mac = [0x63; 32];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trust.store");
+        let root = SigningKey::from_bytes(&[1; 32]);
+        let roots = RootSet::new(vec![PublicKey(root.verifying_key().to_bytes())], 1).unwrap();
+        let mut store = TrustStore::provision(RobotId([5; 32]), key(3), roots, b"chassis", 1)
+            .unwrap()
+            .with_path(&path);
+        store
+            .claim(OWNER, b"chassis", PrincipalKind::Human, 10)
+            .unwrap();
+        let guest_a = AccountId([6; 32]);
+        let guest_b = AccountId([7; 32]);
+        for (guest, dev) in [(guest_a, key(21)), (guest_b, key(22))] {
+            let pairing = VerifiedPairing::new(
+                guest,
+                Scope::CODE_PAIR_DEFAULT,
+                PrincipalKind::Human,
+                dev,
+                u64::MAX,
+                None,
+                20,
             );
+            store
+                .establish_pairing(&pairing, PairingSource::StrongChain, None, 20, None)
+                .unwrap();
+            store.owner_revoke(&OWNER, &guest).unwrap();
         }
-        assert!(store.account_access(&guest, 50).is_some());
+        // Reversed order + duplicates must still compare equal as sets and encode as v5.
+        store.inner.owner_revoked_accounts = vec![guest_b, guest_a, guest_b];
+        store.save(&mac).unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        assert_eq!(&saved[8..10], &5u16.to_le_bytes());
+
+        let reloaded = TrustStore::load(&path, &mac).unwrap();
+        assert!(reloaded.inner.owner_revoked_accounts.contains(&guest_a));
+        assert!(reloaded.inner.owner_revoked_accounts.contains(&guest_b));
+        assert_eq!(reloaded.inner.owner_revoked_accounts.len(), 2);
     }
 }

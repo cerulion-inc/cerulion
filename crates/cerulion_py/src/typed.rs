@@ -4,6 +4,7 @@
 use crate::align::{aligned_for_validation, MAX_FIELD_ALIGN};
 use crate::errors::{map_dynamic_err, EncodeError};
 use crate::frame::Frame;
+use cerulion_core::codegen::ScalarLiteral;
 use cerulion_core::dynamic::{
     parse_rosmsg, DynamicError, FrameValue, FrameValueKind, FrameView, MessageSchema, PrimArray,
     PrimType, SchemaSet,
@@ -130,6 +131,38 @@ impl PySchemaSet {
         })
     }
 
+    fn constants(&self, py: Python<'_>, name: &str) -> PyResult<Vec<(String, String, Py<PyAny>)>> {
+        let schema = self
+            .inner
+            .schemas()
+            .iter()
+            .rfind(|schema| schema.qualified_name() == name)
+            .ok_or_else(|| map_dynamic_err(py, DynamicError::UnknownSchema(name.to_owned())))?;
+        schema
+            .constants
+            .iter()
+            .map(|constant| {
+                let (tag, value) = match &constant.value {
+                    ScalarLiteral::Bool(value) => ("bool", value.into_py_any(py)?),
+                    ScalarLiteral::Int(value) => ("int", value.into_py_any(py)?),
+                    ScalarLiteral::Float(value) => {
+                        let value = if matches!(
+                            constant.field_type,
+                            cerulion_core::dynamic::FieldType::F32
+                        ) {
+                            *value as f32 as f64
+                        } else {
+                            *value
+                        };
+                        ("float", value.into_py_any(py)?)
+                    }
+                    ScalarLiteral::Str(value) => ("str", value.into_py_any(py)?),
+                };
+                Ok((constant.name.clone(), tag.to_owned(), value))
+            })
+            .collect()
+    }
+
     fn output_meta(&self, name: &str) -> PyResult<(u64, usize, Option<u32>)> {
         self.inner.output_meta(name).ok_or_else(|| {
             Python::attach(|py| map_dynamic_err(py, DynamicError::UnknownSchema(name.to_string())))
@@ -184,11 +217,13 @@ impl PySchemaSet {
         self.resolve_frame_bytes(py, bytes, name)
     }
 
+    #[pyo3(signature = (name, var_lens, timestamp_ns, sequence=0))]
     fn begin_frame(
         &self,
         name: &str,
         var_lens: Vec<usize>,
         timestamp_ns: u64,
+        sequence: u32,
     ) -> PyResult<Vec<u8>> {
         let layout = self
             .inner
@@ -206,9 +241,10 @@ impl PySchemaSet {
         // then shift the frame to the front (offsets are payload-relative).
         let mut frame = vec![0; total + MAX_FIELD_ALIGN];
         let start = frame.as_ptr().align_offset(MAX_FIELD_ALIGN);
-        encoder
+        let mut cursor = encoder
             .begin(&mut frame[start..start + total], &var_lens, timestamp_ns)
             .map_err(|e| Python::attach(|py| map_dynamic_err(py, e)))?;
+        cursor.set_sequence(sequence);
         frame.drain(..start);
         frame.truncate(total);
         Ok(frame)

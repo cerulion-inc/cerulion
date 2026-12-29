@@ -274,3 +274,307 @@ fn verifier_rejects_a_cert_whose_key_is_not_the_authenticated_peer() {
         "expected PeerKeyMismatch, got {err:?}"
     );
 }
+
+#[test]
+fn revoking_200_accounts_across_24h_prunes_epoch_below_2_kib_and_enforces_watermark() {
+    use cerulion_accountd::{
+        Db, RevocationTarget, DEFAULT_ACCOUNT_PRUNE_WINDOW_NS, DEFAULT_DEVICE_PRUNE_WINDOW_NS,
+    };
+    use cerulion_pairing::format::{Role, DEFAULT_SHARE_GRANT_TTL_NS, EPOCH_FORMAT_VERSION_V3};
+    use cerulion_pairing::{CertKind, PairingError};
+
+    const HOUR_NS: u64 = 3600 * 1_000_000_000;
+    const MIN_NS: u64 = 60 * 1_000_000_000;
+
+    let db = Db::open_in_memory().unwrap();
+    let ca = Ca::dev_provision(CaConfig::default(), NOW).unwrap();
+    let robot_bytes = [0x5Au8; 32];
+    let robot = RobotId(robot_bytes);
+    let owner = AccountId([0x01u8; 32]);
+    let chassis = b"prune-acceptance-chassis";
+
+    let mut store =
+        TrustStore::provision(robot, pk(&sk(33)), ca.root_set().clone(), chassis, NOW).unwrap();
+    store
+        .claim(owner, chassis, PrincipalKind::Human, NOW)
+        .unwrap();
+
+    // Establish an active non-owner 24h share grant at NOW; verify it expires offline after 24h.
+    let offline_guest = AccountId([0xFEu8; 32]);
+    let offline_guest_key = pk(&sk(40));
+    let offline_cert = ca.issue_device_cert(
+        offline_guest_key,
+        offline_guest,
+        PrincipalKind::Human,
+        Scope {
+            role: Role::OPERATOR,
+            caps: Scope::CAP_OBSERVE,
+        },
+        NOW,
+    );
+    let offline_grant = ca.issue_grant(
+        offline_guest,
+        robot,
+        Scope {
+            role: Role::OPERATOR,
+            caps: Scope::CAP_OBSERVE,
+        },
+        PrincipalKind::Human,
+        NOW,
+    );
+    assert_eq!(
+        offline_grant.grant.validity.not_after_ns,
+        NOW + DEFAULT_SHARE_GRANT_TTL_NS
+    );
+    let offline_pres = PairingPresentation {
+        intermediate: ca.intermediate().clone(),
+        device_cert: offline_cert,
+        grant: offline_grant,
+        delegation: None,
+    };
+    store
+        .verify_and_establish(&offline_pres, &offline_guest_key, NOW, None)
+        .unwrap();
+    assert!(store
+        .is_allowed(
+            &offline_guest,
+            &offline_guest_key,
+            NOW + DEFAULT_SHARE_GRANT_TTL_NS - 1
+        )
+        .is_some());
+    assert!(store
+        .is_allowed(
+            &offline_guest,
+            &offline_guest_key,
+            NOW + DEFAULT_SHARE_GRANT_TTL_NS
+        )
+        .is_none());
+
+    // Mint a credential at NOW for account 0x0001 (which will be revoked and later pruned).
+    let mut old_acct_bytes = [0u8; 32];
+    old_acct_bytes[0] = 0xAA;
+    old_acct_bytes[1] = 1;
+    let old_acct = AccountId(old_acct_bytes);
+    let old_dev_key = pk(&sk(41));
+    let old_pres_before_prune = PairingPresentation {
+        intermediate: ca.intermediate().clone(),
+        device_cert: ca.issue_device_cert(
+            old_dev_key,
+            old_acct,
+            PrincipalKind::Human,
+            Scope {
+                role: Role::OPERATOR,
+                caps: Scope::CAP_OBSERVE,
+            },
+            NOW,
+        ),
+        grant: ca.issue_grant(
+            old_acct,
+            robot,
+            Scope {
+                role: Role::OPERATOR,
+                caps: Scope::CAP_OBSERVE,
+            },
+            PrincipalKind::Human,
+            NOW,
+        ),
+        delegation: None,
+    };
+
+    // Also revoke a device key early: it must survive 24h pruning and only prune after 7d + 5m.
+    let revoked_dev_bytes = pk(&sk(42)).0;
+    db.add_revocation(
+        &robot_bytes,
+        RevocationTarget::Device(revoked_dev_bytes),
+        NOW,
+    )
+    .unwrap();
+
+    // Revoke 200 distinct accounts across >24h of virtual clock progression:
+    // 190 accounts on day 0 (1 minute apart), then advance past 24h + 5m and
+    // revoke 10 more accounts so the first 190 prune out and only the 10 active
+    // revocations remain in the signed epoch.
+    let mut last_time = NOW;
+    let mut active_revoked_acct = AccountId([0u8; 32]);
+    for i in 1u16..=200 {
+        let mut acct_bytes = [0u8; 32];
+        acct_bytes[0] = 0xAA;
+        acct_bytes[1] = (i & 0xFF) as u8;
+        acct_bytes[2] = (i >> 8) as u8;
+        let t = if i <= 190 {
+            NOW + (i as u64) * MIN_NS
+        } else {
+            NOW + 28 * HOUR_NS + ((i - 190) as u64) * MIN_NS
+        };
+        last_time = t;
+        db.add_revocation(&robot_bytes, RevocationTarget::Account(acct_bytes), t)
+            .unwrap();
+        if i == 200 {
+            active_revoked_acct = AccountId(acct_bytes);
+        }
+    }
+
+    // Inspect the latest epoch after pruning the 190 expired account revocations.
+    let row = db.latest_epoch(&robot_bytes).unwrap().unwrap();
+    assert!(
+        row.min_robot_epoch >= 1,
+        "pruning must increment min_robot_epoch"
+    );
+    assert!(
+        row.pruned_before_ns >= NOW + 190 * MIN_NS,
+        "pruned_before_ns must advance past pruned revocations"
+    );
+    assert_eq!(
+        row.revoked_accounts.len(),
+        10,
+        "only the 10 active account revocations should remain after pruning"
+    );
+    assert!(
+        row.revoked_accounts.contains(&active_revoked_acct.0),
+        "recently revoked account must remain active in the epoch"
+    );
+    assert!(
+        !row.revoked_accounts.contains(&old_acct.0),
+        "account revoked >24h+5m earlier must be pruned from the active set"
+    );
+    assert!(
+        row.revoked_devices.contains(&revoked_dev_bytes),
+        "revoked device must remain retained until 7d + 5m"
+    );
+
+    // Unpruned epoch (all prune floor fields 0) stays on access-epoch:v2 for
+    // backward compatibility with robots that have not upgraded yet.
+    let unpruned_v2 = ca.issue_epoch(robot, 1, 0, 0, 0, vec![old_acct], vec![], NOW);
+    assert_eq!(
+        unpruned_v2.epoch_data.version,
+        cerulion_pairing::format::EPOCH_FORMAT_VERSION_V2
+    );
+
+    let signed_epoch = ca.issue_epoch(
+        robot,
+        row.epoch,
+        row.min_robot_epoch,
+        row.pruned_before_ns,
+        row.device_pruned_before_ns,
+        row.revoked_accounts
+            .iter()
+            .copied()
+            .map(AccountId)
+            .collect(),
+        row.revoked_devices.iter().copied().map(PublicKey).collect(),
+        row.issued_at_ns,
+    );
+    assert_eq!(signed_epoch.epoch_data.version, EPOCH_FORMAT_VERSION_V3);
+    assert_eq!(
+        row.device_pruned_before_ns, 0,
+        "account-only pruning must not advance device_pruned_before_ns"
+    );
+
+    // Both canonical signing payload and postcard wire payload stay well below 2 KiB
+    // (well under the AWS KMS Ed25519 4096-byte raw-message ceiling).
+    let wire_bytes = signed_epoch.to_postcard().unwrap();
+    assert!(
+        wire_bytes.len() < 2048,
+        "signed access-epoch:v3 postcard payload ({} bytes) must stay below 2 KiB",
+        wire_bytes.len()
+    );
+    let canonical_bytes = signed_epoch.epoch_data.signing_payload();
+    assert!(
+        canonical_bytes.len() < 2048,
+        "signed access-epoch:v3 canonical payload ({} bytes) must stay below 2 KiB",
+        canonical_bytes.len()
+    );
+
+    // Apply the pruned v3 epoch on the robot trust store.
+    store
+        .apply_epoch(&signed_epoch, ca.intermediate(), last_time)
+        .unwrap();
+    assert_eq!(store.min_robot_epoch(), row.min_robot_epoch);
+    assert_eq!(store.pruned_before_ns(), row.pruned_before_ns);
+
+    // 1. Active (unpruned) revoked account is blocked with RevokedByEpoch.
+    let active_dev_key = pk(&sk(43));
+    let active_pres = PairingPresentation {
+        intermediate: ca.intermediate().clone(),
+        device_cert: ca.issue_device_cert(
+            active_dev_key,
+            active_revoked_acct,
+            PrincipalKind::Human,
+            Scope {
+                role: Role::OPERATOR,
+                caps: Scope::CAP_OBSERVE,
+            },
+            last_time,
+        ),
+        grant: ca.issue_grant(
+            active_revoked_acct,
+            robot,
+            Scope {
+                role: Role::OPERATOR,
+                caps: Scope::CAP_OBSERVE,
+            },
+            PrincipalKind::Human,
+            last_time,
+        ),
+        delegation: None,
+    };
+    assert!(matches!(
+        store.verify_new_pairing(&active_pres, &active_dev_key, last_time),
+        Err(PairingError::RevokedByEpoch { .. })
+    ));
+
+    // 2. Expired pre-prune grant (issued_at_ns <= pruned_before_ns) fails offline with PrePruneCredential.
+    // Re-issue a fresh device cert so the grant's own pre-prune check is exercised directly.
+    let pre_prune_grant_pres = PairingPresentation {
+        intermediate: ca.intermediate().clone(),
+        device_cert: ca.issue_device_cert(
+            old_dev_key,
+            old_acct,
+            PrincipalKind::Human,
+            Scope {
+                role: Role::OPERATOR,
+                caps: Scope::CAP_OBSERVE,
+            },
+            last_time,
+        ),
+        grant: old_pres_before_prune.grant,
+        delegation: None,
+    };
+    assert!(matches!(
+        store.verify_new_pairing(&pre_prune_grant_pres, &old_dev_key, last_time),
+        Err(PairingError::PrePruneCredential {
+            kind: CertKind::Grant,
+            issued_at_ns: NOW,
+            ..
+        })
+    ));
+
+    // 3. Explicit prune after 24h+5m clears remaining accounts, and after 7d+5m clears the device.
+    let after_all_accounts = last_time + DEFAULT_ACCOUNT_PRUNE_WINDOW_NS + 1;
+    let pruned_accounts = db
+        .prune_epoch(&robot_bytes, after_all_accounts)
+        .unwrap()
+        .expect("remaining accounts must prune after 24h + 5m");
+    assert!(pruned_accounts.revoked_accounts.is_empty());
+    assert_eq!(pruned_accounts.revoked_devices, vec![revoked_dev_bytes]);
+    assert_eq!(pruned_accounts.min_robot_epoch, row.min_robot_epoch + 1);
+
+    let after_device = NOW + DEFAULT_DEVICE_PRUNE_WINDOW_NS + HOUR_NS;
+    let pruned_device = db
+        .prune_epoch(&robot_bytes, after_device)
+        .unwrap()
+        .expect("revoked device must prune after 7d + 5m");
+    assert!(pruned_device.revoked_devices.is_empty());
+    assert_eq!(
+        pruned_device.min_robot_epoch,
+        pruned_accounts.min_robot_epoch + 1
+    );
+    assert_eq!(
+        pruned_device.pruned_before_ns, pruned_accounts.pruned_before_ns,
+        "device-only pruning must not alter pruned_before_ns"
+    );
+    assert_eq!(
+        pruned_device.device_pruned_before_ns, NOW,
+        "device pruning must advance device_pruned_before_ns to the pruned device's revoked_at_ns"
+    );
+}

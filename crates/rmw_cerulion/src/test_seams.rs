@@ -117,6 +117,62 @@ pub(crate) fn maybe_trigger_guard_between_probe_and_consume() {
 }
 
 // ---------------------------------------------------------------------
+// Post-wake scan seam: fire ONE extra trigger AFTER the fired-only probe
+// of a non-pumped wake and BEFORE the post-wake guard-flag scan. A scan
+// that swaps a slot the probe already marked ready would erase it.
+// ---------------------------------------------------------------------
+
+static TRIGGER_GUARD_BEFORE_POST_WAKE_SCAN: std::sync::Mutex<
+    Option<std::sync::Arc<crate::runtime::GuardShared>>,
+> = std::sync::Mutex::new(None);
+static POST_WAKE_SCAN_TRIGGERS_FIRED: AtomicU64 = AtomicU64::new(0);
+
+/// RAII arm of the post-wake scan seam: while held, the FIRST post-wake
+/// guard-flag scan of a non-pumped wake sets the given guard's flag once
+/// (self-clearing) right before the scan reads the flags.
+#[must_use = "the seam is armed only while the guard is held"]
+pub struct PostWakeScanTriggerGuard(());
+
+impl PostWakeScanTriggerGuard {
+    /// Arm the seam. The guard condition behind `shared` must outlive the
+    /// returned guard (the test owns it).
+    pub fn arm(shared: std::sync::Arc<crate::runtime::GuardShared>) -> Self {
+        *TRIGGER_GUARD_BEFORE_POST_WAKE_SCAN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(shared);
+        Self(())
+    }
+}
+
+impl Drop for PostWakeScanTriggerGuard {
+    fn drop(&mut self) {
+        *TRIGGER_GUARD_BEFORE_POST_WAKE_SCAN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// How many times the post-wake scan seam has fired in this process.
+pub fn post_wake_scan_triggers_fired() -> u64 {
+    POST_WAKE_SCAN_TRIGGERS_FIRED.load(Ordering::SeqCst)
+}
+
+/// The seam itself, called by `rmw_wait` right before the post-wake
+/// guard-flag scan of a non-pumped wake. A no-op unless armed; fires ONCE
+/// per arming. Only the flag is set: the wait is already awake, and the
+/// scan reads the flag.
+pub(crate) fn maybe_trigger_guard_before_post_wake_scan() {
+    let armed = TRIGGER_GUARD_BEFORE_POST_WAKE_SCAN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(shared) = armed {
+        shared.triggered.store(true, Ordering::Release);
+        POST_WAKE_SCAN_TRIGGERS_FIRED.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+// ---------------------------------------------------------------------
 // Publish-before-park seam: ONE publish lands after `rmw_wait`'s entry
 // probe found nothing and before its park starts, the window a publisher
 // on another thread or process can land in at any time.
@@ -777,6 +833,69 @@ pub(crate) fn maybe_reinstall_release_callback_in_adopt_forge_window() {
 static CLEAR_IN_ADOPT_REPORT_WINDOW: AtomicBool = AtomicBool::new(false);
 static ADOPT_REPORT_WINDOW_CLEARS_FIRED: AtomicU64 = AtomicU64::new(0);
 
+// ---------------------------------------------------------------------
+// `rmw_wait` blocking-boundary observer: signals tests the instant a
+// waiter has finished its entry probe with nothing ready and reached
+// `WaitSetData::fd_block`, so cross-process wake tests synchronize at
+// the actual block boundary without arbitrary sleeps.
+// ---------------------------------------------------------------------
+
+static WAIT_BLOCK_ENTRIES: AtomicU64 = AtomicU64::new(0);
+static WAIT_BLOCK_OBSERVERS: AtomicUsize = AtomicUsize::new(0);
+static WAIT_BLOCK_SIGNAL: std::sync::OnceLock<(std::sync::Mutex<u64>, std::sync::Condvar)> =
+    std::sync::OnceLock::new();
+
+fn wait_block_signal() -> &'static (std::sync::Mutex<u64>, std::sync::Condvar) {
+    WAIT_BLOCK_SIGNAL.get_or_init(|| (std::sync::Mutex::new(0), std::sync::Condvar::new()))
+}
+
+/// Monotonic count of `WaitSetData::fd_block` entries in this process.
+pub fn rmw_wait_block_entries() -> u64 {
+    WAIT_BLOCK_ENTRIES.load(Ordering::Acquire)
+}
+
+/// Block until `rmw_wait` has entered `WaitSetData::fd_block` at least once
+/// past `baseline`, or until `timeout` elapses. Returns `true` if the block
+/// boundary was reached.
+pub fn wait_until_rmw_wait_blocks(baseline: u64, timeout: std::time::Duration) -> bool {
+    WAIT_BLOCK_OBSERVERS.fetch_add(1, Ordering::AcqRel);
+    let (lock, cvar) = wait_block_signal();
+    let deadline = std::time::Instant::now() + timeout;
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let reached = loop {
+        if WAIT_BLOCK_ENTRIES.load(Ordering::Acquire) > baseline {
+            break true;
+        }
+        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            break false;
+        };
+        if remaining.is_zero() {
+            break false;
+        }
+        let (next_guard, res) = cvar
+            .wait_timeout(guard, remaining)
+            .unwrap_or_else(|e| e.into_inner());
+        guard = next_guard;
+        if res.timed_out() {
+            break WAIT_BLOCK_ENTRIES.load(Ordering::Acquire) > baseline;
+        }
+    };
+    drop(guard);
+    WAIT_BLOCK_OBSERVERS.fetch_sub(1, Ordering::AcqRel);
+    reached
+}
+
+/// Called by `WaitSetData::fd_block` right before entering `poll(2)`.
+pub(crate) fn notify_wait_entering_block() {
+    let next = WAIT_BLOCK_ENTRIES.fetch_add(1, Ordering::Release) + 1;
+    if WAIT_BLOCK_OBSERVERS.load(Ordering::Acquire) > 0 {
+        let (lock, cvar) = wait_block_signal();
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = next;
+        cvar.notify_all();
+    }
+}
+
 /// RAII arm of the POST-CHECK clear seam: while held, `take_adopted` clears
 /// the release callback in its report window — after the post-registration
 /// epoch re-read and before it returns.
@@ -828,6 +947,119 @@ pub fn capture_output_hash<R>(f: impl FnOnce() -> R) -> (R, Option<(u64, u32)>) 
     crate::replay::capture_output_for_test(f)
 }
 
+// ---------------------------------------------------------------------------
+// Guard wake seams (test builds only).
+// ---------------------------------------------------------------------------
+
+/// Block cap override in ms for the missed-wake stress test; 0 = the
+/// shipped 20 ms cap.
+static BLOCK_CAP_OVERRIDE_MS: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_block_cap_override_ms(ms: u64) {
+    BLOCK_CAP_OVERRIDE_MS.store(ms, Ordering::SeqCst);
+}
+
+pub(crate) fn block_cap_override_ms() -> u64 {
+    BLOCK_CAP_OVERRIDE_MS.load(Ordering::SeqCst)
+}
+
+/// A trigger to run once, right after a wait registers on its guards and
+/// before it reads their flags again. The test supplies the trigger as a
+/// closure, so the seam itself reads no guard.
+static TRIGGER_AFTER_REGISTER: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+static TRIGGERS_AFTER_REGISTER_FIRED: AtomicU64 = AtomicU64::new(0);
+
+pub struct TriggerAfterRegisterGuard;
+
+impl TriggerAfterRegisterGuard {
+    pub fn arm(trigger: impl FnOnce() + Send + 'static) -> Self {
+        *TRIGGER_AFTER_REGISTER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(trigger));
+        Self
+    }
+}
+
+impl Drop for TriggerAfterRegisterGuard {
+    fn drop(&mut self) {
+        *TRIGGER_AFTER_REGISTER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+pub fn triggers_after_register_fired() -> u64 {
+    TRIGGERS_AFTER_REGISTER_FIRED.load(Ordering::SeqCst)
+}
+
+pub(crate) fn maybe_trigger_guard_after_register() {
+    let armed = TRIGGER_AFTER_REGISTER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(trigger) = armed {
+        trigger();
+        TRIGGERS_AFTER_REGISTER_FIRED.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Make every wait set's guard wake channel creation fail, to exercise the
+/// fallback to the 20 ms cap.
+static FAIL_GUARD_WAKE_CREATE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_fail_guard_wake_create(fail: bool) {
+    FAIL_GUARD_WAKE_CREATE.store(fail, Ordering::SeqCst);
+}
+
+pub(crate) fn guard_wake_create_fails() -> bool {
+    FAIL_GUARD_WAKE_CREATE.load(Ordering::SeqCst)
+}
+
+/// Read the missed-wake counter.
+pub fn guard_wake_cap_misses() -> u64 {
+    crate::runtime::GUARD_WAKE_CAP_MISSES.load(Ordering::SeqCst)
+}
+
+/// A trigger to run once, right before a wait adds itself to its guards'
+/// lists.
+static TRIGGER_BEFORE_REGISTER: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+static TRIGGERS_BEFORE_REGISTER_FIRED: AtomicU64 = AtomicU64::new(0);
+
+pub struct TriggerBeforeRegisterGuard;
+
+impl TriggerBeforeRegisterGuard {
+    pub fn arm(trigger: impl FnOnce() + Send + 'static) -> Self {
+        *TRIGGER_BEFORE_REGISTER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(trigger));
+        Self
+    }
+}
+
+impl Drop for TriggerBeforeRegisterGuard {
+    fn drop(&mut self) {
+        *TRIGGER_BEFORE_REGISTER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+pub fn triggers_before_register_fired() -> u64 {
+    TRIGGERS_BEFORE_REGISTER_FIRED.load(Ordering::SeqCst)
+}
+
+pub(crate) fn maybe_trigger_guard_before_register() {
+    let armed = TRIGGER_BEFORE_REGISTER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(trigger) = armed {
+        trigger();
+        TRIGGERS_BEFORE_REGISTER_FIRED.fetch_add(1, Ordering::SeqCst);
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::EnvVarGuard;

@@ -2557,7 +2557,7 @@ fn deliver_and_run_until(
     let start = Instant::now();
     while !done(rt) {
         assert!(
-            start.elapsed() < Duration::from_secs(5),
+            start.elapsed() < Duration::from_secs(30),
             "the live loop never reached {what}"
         );
         live_iteration(rt);
@@ -2625,13 +2625,19 @@ fn a_held_external_producer_is_released_at_its_deadline_not_the_sweep() {
     assert_eq!(releases(&rt, "stuck"), 0, "and the slot is still held");
 
     let first_wait = rt.live_timeout_for_test();
+    let mut longest_wait = Duration::ZERO;
+    let mut total_wait = Duration::ZERO;
     let mut iterations = 0u32;
     while releases(&rt, "stuck") == 0 {
         assert!(
-            held_at.elapsed() < Duration::from_secs(5),
+            held_at.elapsed() < Duration::from_secs(30),
             "the held slot was never released"
         );
-        live_iteration(&mut rt);
+        // The same step `live_iteration` runs, with the wait it sized kept.
+        let wait = rt.live_timeout_for_test();
+        longest_wait = longest_wait.max(wait);
+        total_wait += wait;
+        rt.run_live_step_once_for_test(wait);
         iterations += 1;
     }
     let delay = held_at.elapsed();
@@ -2643,12 +2649,19 @@ fn a_held_external_producer_is_released_at_its_deadline_not_the_sweep() {
         first_wait <= Duration::from_millis(TIMEOUT_MS) && first_wait > FLOOR,
         "the held event bounds the wait at its {TIMEOUT_MS} ms release deadline, not the {SWEEP:?} sweep: {first_wait:?}"
     );
-    // Waiting out the sweep instead, with nothing else to wake the loop, the
-    // release lands no sooner than 250 ms after the deferral. The bound leaves
-    // a loaded host room for late wakes.
+    // No wall limit on the delay: a stall of the machine adds to it. The waits that
+    // the loop sized are judged instead, and a stall can only shorten those. A loop
+    // that waits out the sweep, on its first wait or on a later one, has one long
+    // wait. A loop that polls the deadline but releases at the sweep has many short
+    // ones, and they add up to far more than the deadline.
     assert!(
-        delay < Duration::from_millis(200),
-        "the release lands near its {TIMEOUT_MS} ms deadline, before the {SWEEP:?} sweep: {delay:?}"
+        longest_wait <= Duration::from_millis(TIMEOUT_MS),
+        "every wait up to the release is bounded by the {TIMEOUT_MS} ms deadline, not the {SWEEP:?} sweep: {longest_wait:?}"
+    );
+    assert!(
+        total_wait < Duration::from_millis(3 * TIMEOUT_MS),
+        "the release lands near its {TIMEOUT_MS} ms deadline, before the {SWEEP:?} sweep: \
+         {iterations} waits add up to {total_wait:?}"
     );
     assert_eq!(
         fires(&rt, "producer"),

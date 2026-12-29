@@ -115,7 +115,7 @@ fn a_callback_blocked_on_the_other_executor_trips_the_watchdog() {
         w["entity"], "sub:/left#0",
         "the holder's entity is named: {v:#}"
     );
-    assert_eq!(w["node"], "right", "{v:#}");
+    assert_eq!(w["node"], "/right", "{v:#}");
     assert!(stderr_of(&out, "two_exec").contains("WATCHDOG"));
     println!("REPLAY T5 watchdog: fired after {after:?}, naming {}", w);
 }
