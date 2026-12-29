@@ -1046,6 +1046,8 @@ pub struct RcpPlane {
     max_deferred_estop_replies: usize,
     #[cfg(test)]
     before_engage_holds: Mutex<Vec<Arc<ConnectHold>>>,
+    #[cfg(test)]
+    read_loop_exited: Notify,
 }
 
 /// TEST SEAM: a hold on the forward of one request, between its open
@@ -1107,7 +1109,14 @@ impl RcpPlane {
             max_deferred_estop_replies: MAX_DEFERRED_ESTOP_REPLIES,
             #[cfg(test)]
             before_engage_holds: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            read_loop_exited: Notify::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn read_loop_exited_for_test(&self) {
+        self.read_loop_exited.notified().await;
     }
 
     /// TEST SEAM: override the response-body wait bound for an in-flight rcp
@@ -2628,6 +2637,8 @@ async fn serve_session(
             admit_estop_on_close(&plane, &device_key, &caller, extra).await;
         }
     }
+    #[cfg(test)]
+    plane.read_loop_exited.notify_one();
     // The desk sent its last message: the forwarder sends what the reader
     // admitted, then requests already forwarded and any deferred estop fallback
     // replies may still answer, within the drain bound, which runs from the

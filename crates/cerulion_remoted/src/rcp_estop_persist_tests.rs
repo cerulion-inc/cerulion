@@ -897,7 +897,7 @@ async fn expired_persist_wait_reports_unpersisted_without_cancelling_write() {
 async fn clear_during_persist_wait_returns_superseded_and_never_resurrects_latch() {
     let dir = tempfile::tempdir().unwrap();
     let token_file = write_unit_token(dir.path());
-    let mock = MockRcpd::start(MockMode::DeskEstop500OpsOk).await;
+    let mock = MockRcpd::start(MockMode::DeskSessionLost404OpsOk).await;
     let (shared, desk_key) = paired_shared_trust(91, 92);
     let gate = PersistGate::new(false);
     let lease = open_test_lease(dir.path()).with_on_persist_for_test(gate.hook());
@@ -914,10 +914,37 @@ async fn clear_during_persist_wait_returns_superseded_and_never_resurrects_latch
     );
 
     let (server_ep, client_ep, mut send, mut recv, _server_task) =
-        connect_rcp_pair(plane, 91, 92, desk_key).await;
+        connect_rcp_pair(plane.clone(), 91, 92, desk_key).await;
 
-    send_json(&mut send, &estop_req(1, "will-be-cleared")).await;
+    // Put the stream on the lost-session path so fallback runs in the reader loop.
+    send_json(&mut send, &initialize_req(1)).await;
+    let _ = recv_json(&mut recv).await;
+    send_json(&mut send, &ping_req(2)).await;
+    let lost_reply = recv_json(&mut recv).await;
+    assert_eq!(
+        lost_reply.pointer("/error/message"),
+        Some(&json!(SESSION_LOST))
+    );
+    plane.session_loss_seen_for_test().await;
+
+    send_json(&mut send, &estop_req(3, "will-be-cleared")).await;
     gate.wait_entered().await;
+    mock.wait_estop_count(1).await;
+
+    // Send a ping before clearing and assert its reply arrives first, proving
+    // estop id 3 was admitted, its fallback was triggered, and its reply is
+    // being withheld waiting on persistence.
+    send_json(&mut send, &ping_req(4)).await;
+    let ping_reply = recv_json(&mut recv).await;
+    assert_eq!(
+        ping_reply.get("id"),
+        Some(&json!(4)),
+        "expected ping reply (id=4) while estop id=3 reply is withheld on persist, got: {ping_reply}"
+    );
+    assert_eq!(
+        ping_reply.pointer("/error/message"),
+        Some(&json!(SESSION_LOST))
+    );
 
     // Authorized clear lands while the fallback reply is waiting on persistence.
     lease.clear().expect("clear during persist wait succeeds");
@@ -925,7 +952,7 @@ async fn clear_during_persist_wait_returns_superseded_and_never_resurrects_latch
 
     gate.release();
     let reply = recv_json(&mut recv).await;
-    assert_eq!(reply.get("id"), Some(&json!(1)));
+    assert_eq!(reply.get("id"), Some(&json!(3)));
     assert_eq!(
         reply.pointer("/error/code"),
         Some(&json!(DENIED_CODE)),
@@ -1425,18 +1452,40 @@ async fn frame_after_read_loop_exit_during_drain_does_not_stall_close_or_shutdow
     .await
     .expect("ping reached mock rcpd");
 
-    // Drop the desk's receive side and trigger a local refusal so the server
-    // writer observes stream reset and marks `out.is_closed() == true`.
+    // Drop the desk's receive side and nudge the server writer with local
+    // refusals until `serve_session` deterministically exits its read loop into
+    // `forwarding.join()` (which stays blocked on the held ping).
     drop(recv);
-    send_json(&mut send, &json!({"jsonrpc": "2.0", "id": 2})).await;
-    // Send a frame that causes `serve_session` to observe `out.is_closed()` and
-    // exit its read loop into `forwarding.join()`.
-    send_json(&mut send, &ping_req(3)).await;
-    // Send another frame while `serve_session` is blocked in `forwarding.join()`
-    // draining the held ping. If `_reader` were still alive, it would read this
-    // frame and hold `InFlightGuard` + `PendingReadGuard` until `ping(1)` ends,
-    // stalling both connection close and `RcpdEstop::shut_down()` for 3 s.
-    send_json(&mut send, &ping_req(4)).await;
+    let exited = plane.read_loop_exited_for_test();
+    tokio::pin!(exited);
+    let mut nudge_id = 2u64;
+    tokio::time::timeout(TEST_STEP, async {
+        loop {
+            let bytes = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": nudge_id})).unwrap();
+            nudge_id += 1;
+            let _ = write_frame(&mut send, &bytes).await;
+            tokio::select! {
+                () = &mut exited => return,
+                () = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+        }
+    })
+    .await
+    .expect("serve_session exited read loop after desk recv dropped");
+
+    // Now `serve_session` has exited its read loop and is blocked draining the
+    // held ping. Send another frame (tolerating a stopped/failed write because
+    // the server has already dropped `reader` and `frames`). Without the
+    // post-loop reader cleanup, `_reader` stays alive, reads this frame, and
+    // holds `InFlightGuard` + `PendingReadGuard`, stalling close and shutdown
+    // for the full `OPS_ESTOP_SHUTDOWN_DRAIN` (3 s).
+    let post_exit = serde_json::to_vec(&ping_req(999)).unwrap();
+    let _ = write_frame(&mut send, &post_exit).await;
+    // With the post-loop reader cleanup, dropping `reader` drops the server's
+    // `RecvStream`, so `send.stopped()` resolves immediately. Without it,
+    // `_reader` stays alive and reads `post_exit`, holding `InFlightGuard` and
+    // `PendingReadGuard` and stalling close + shutdown for 3 s.
+    let _ = tokio::time::timeout(Duration::from_millis(200), send.stopped()).await;
 
     let start = tokio::time::Instant::now();
     server_ep.close().await;
