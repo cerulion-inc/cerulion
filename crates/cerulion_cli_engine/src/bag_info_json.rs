@@ -3535,6 +3535,7 @@ mod tests {
                     max_frame_len: 128,
                     first_log_time: Some(1_000),
                     last_log_time: Some(2_000),
+                    has_rcp_command: false,
                 }]
             } else {
                 Vec::new()
@@ -3970,6 +3971,7 @@ mod tests {
             max_frame_len: 32,
             first_log_time: Some(1_000),
             last_log_time: Some(2_000),
+            has_rcp_command: false,
         });
         inputs.scan.total_frames += 5;
 

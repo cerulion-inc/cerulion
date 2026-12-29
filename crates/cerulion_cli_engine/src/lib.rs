@@ -33,6 +33,8 @@ pub mod account_robots;
 // like `replay_cmd`.
 #[cfg(unix)]
 pub mod bag_cmd;
+#[cfg(unix)]
+mod bag_rcp_guard;
 // Machine-readable JSON report for `cerulion bag info <BAG> --json`.
 #[cfg(unix)]
 pub mod bag_info_json;
