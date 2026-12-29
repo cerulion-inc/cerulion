@@ -40,8 +40,17 @@ pub(crate) enum Input {
     CommandUnreadable(Option<u64>),
 }
 
+#[derive(Debug, Default, PartialEq, Clone, Copy, CerulionState)]
+pub(crate) enum Ack {
+    #[default]
+    Ordinary,
+    Estop,
+    Clear(u64),
+}
+
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Outputs {
+    pub(crate) ack: Ack,
     pub(crate) target_stamp: Option<u64>,
     pub(crate) observation: Option<Observation>,
     pub(crate) outcomes: Vec<Outcome>,
@@ -89,6 +98,7 @@ impl Driver {
                 }
                 self.state = self.held_state();
                 return Outputs {
+                    ack: Ack::Clear(call_id),
                     observation: self.observe(),
                     outcomes: vec![self.outcome(call_id, OutcomeKind::Completed, None)],
                     ..Outputs::default()
@@ -96,10 +106,14 @@ impl Driver {
             }
         };
         self.generation = self.generation.max(generation);
-        self.stop(latch, reason, Some((call_id, OutcomeKind::Completed)))
+        let mut output = self.stop(latch, reason, Some((call_id, OutcomeKind::Completed)));
+        if latch {
+            output.ack = Ack::Estop;
+        }
+        output
     }
 
-    fn fault(&mut self, reason: &str, id: Option<u64>) -> Outputs {
+    pub(crate) fn fault(&mut self, reason: &str, id: Option<u64>) -> Outputs {
         self.generation = self.next_generation();
         self.stop(true, reason, id.map(|id| (id, OutcomeKind::Rejected)))
     }
@@ -124,6 +138,7 @@ impl Driver {
         Outputs {
             target_stamp: self.stamp(),
             observation,
+            ack: Ack::Ordinary,
             outcomes: preempted.into_iter().chain(acknowledgement).collect(),
         }
     }
@@ -155,6 +170,16 @@ impl Driver {
             observation: self.observe(),
             ..Outputs::default()
         })
+    }
+
+    // Bound both the lifetime union and the worst-case escaped JSON payload.
+    pub(crate) fn accepts(&self, sample: &JointSample) -> bool {
+        let new = sample
+            .joints
+            .keys()
+            .filter(|name| !self.measured.contains_key(*name));
+        sample.joints.keys().all(|name| name.len() <= 128)
+            && self.measured.len() + new.count() <= 32
     }
 
     pub(crate) fn retain_measurement(&mut self, sample: JointSample) {
@@ -228,6 +253,7 @@ impl Driver {
             })
             .collect();
         Outputs {
+            ack: Ack::Ordinary,
             target_stamp: (first || moving).then_some(stamp),
             observation,
             outcomes,
@@ -237,7 +263,7 @@ impl Driver {
     fn observe(&mut self) -> Option<Observation> {
         let sample = self.latest.as_ref()?;
         self.unobserved_feedback = false;
-        self.observation_seq += 1;
+        self.observation_seq = self.observation_seq.saturating_add(1);
         Some(Observation {
             seq: self.observation_seq,
             observed_at_ns: sample.stamp_ns,
@@ -269,7 +295,12 @@ impl Driver {
         }
     }
 
-    fn outcome(&self, call_id: u64, outcome: OutcomeKind, reason: Option<&str>) -> Outcome {
+    pub(crate) fn outcome(
+        &self,
+        call_id: u64,
+        outcome: OutcomeKind,
+        reason: Option<&str>,
+    ) -> Outcome {
         let quiet = self.latest.as_ref().is_some_and(JointSample::is_quiet);
         let motion = match self.operation() {
             Some(_) => StopMotion::Moving,
@@ -315,6 +346,10 @@ impl Driver {
 
     fn stamp(&self) -> Option<u64> {
         self.latest.as_ref().map(|sample| sample.stamp_ns)
+    }
+
+    pub(crate) fn measured(&self) -> &Setpoints {
+        &self.measured
     }
 
     pub(crate) fn setpoints(&self) -> &Setpoints {
