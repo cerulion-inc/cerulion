@@ -5705,7 +5705,16 @@ jobs:
           CI_SELECTED_PACKAGES: ${{ needs.changes.outputs.pkgs }}
         run: |
           python3 -B tools/scripts/ci_built_tests.py phase wsd-fixtures -- cargo build --timings --locked -p cerulion_core -p test_node_cdylib -p test_node_params_no_symbol_cdylib --lib --test doc_inventory_discipline_test
-          python3 -B tools/scripts/ci_built_tests.py build --group packages cerulion_rcpd cerulion_dds cerulion-wire cerulion_mdns cerulion_tf temi_safety_gate cerulion_wsd
+          python3 -B tools/scripts/ci_built_tests.py build --group packages cerulion_rcp cerulion_rcpd cerulion_dds cerulion-wire cerulion_mdns cerulion_tf temi_safety_gate cerulion_wsd
+      - name: cerulion_rcp tests
+        if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_rcp')
+        run: python3 -B tools/scripts/ci_built_tests.py run -- cargo test -p cerulion_rcp
+      - name: selection marker, cerulion_rcp
+        if: ${{ !contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_rcp') }}
+        env:
+          SELECTED: ${{ needs.changes.outputs.pkgs }}
+        run: |
+          echo "selection: skipped cerulion_rcp (selected: $SELECTED)"
       - name: cerulion_rcpd tests
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_rcpd')
         run: python3 -B tools/scripts/ci_built_tests.py run -- cargo test -p cerulion_rcpd
@@ -7471,7 +7480,16 @@ jobs:
       - name: Build misc-b package tests once and run their doctests
         env:
           CI_SELECTED_PACKAGES: ${{ needs.changes.outputs.pkgs }}
-        run: python3 -B tools/scripts/ci_built_tests.py build --group packages cerulion_rcpd cerulion_dds cerulion-wire cerulion_mdns cerulion_tf temi_safety_gate cerulion_wsd
+        run: python3 -B tools/scripts/ci_built_tests.py build --group packages cerulion_rcp cerulion_rcpd cerulion_dds cerulion-wire cerulion_mdns cerulion_tf temi_safety_gate cerulion_wsd
+      - name: cerulion_rcp tests
+        if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_rcp')
+        run: python3 -B tools/scripts/ci_built_tests.py run -- cargo test -p cerulion_rcp
+      - name: selection marker, cerulion_rcp
+        if: ${{ !contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_rcp') }}
+        env:
+          SELECTED: ${{ needs.changes.outputs.pkgs }}
+        run: |
+          echo "selection: skipped cerulion_rcp (selected: $SELECTED)"
       - name: cerulion_rcpd tests
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_rcpd')
         run: python3 -B tools/scripts/ci_built_tests.py run -- cargo test -p cerulion_rcpd
