@@ -54,6 +54,12 @@ pub(crate) struct Outputs {
     pub(crate) target_stamp: Option<u64>,
     pub(crate) observation: Option<Observation>,
     pub(crate) outcomes: Vec<Outcome>,
+    /// These replies describe a freeze.
+    pub(crate) froze: bool,
+    /// An unsent freeze settled on this observation and motion.
+    pub(crate) settled: Option<(u64, StopMotion)>,
+    /// A move ended the unsent freeze.
+    pub(crate) resumed: bool,
 }
 
 impl Driver {
@@ -125,9 +131,7 @@ impl Driver {
         } else {
             self.held_state()
         };
-        if !self.measured.is_empty() {
-            self.setpoints.clone_from(&self.measured);
-        }
+        self.freeze();
         let observation = self.observe();
         let preempted =
             interrupted.map(|id| self.outcome(id, OutcomeKind::Preempted, Some(reason)));
@@ -140,15 +144,57 @@ impl Driver {
             observation,
             ack: Ack::Ordinary,
             outcomes: preempted.into_iter().chain(acknowledgement).collect(),
+            froze: true,
+            ..Outputs::default()
         }
     }
 
-    fn start_move(
-        &mut self,
-        id: u64,
+    fn freeze(&mut self) {
+        if !self.measured.is_empty() {
+            self.setpoints.clone_from(&self.measured);
+        }
+    }
+
+    /// Move an unsent freeze to the sample just recorded.
+    pub(crate) fn follow(&mut self, output: &mut Outputs) {
+        self.freeze();
+        output.target_stamp = self.stamp();
+    }
+
+    /// Observe the sample an unsent freeze settled on, reusing the newest
+    /// observation when it already shows that sample.
+    pub(crate) fn settle(&mut self) -> Outputs {
+        let observation = if self.unobserved_feedback {
+            self.observe()
+        } else {
+            None
+        };
+        Outputs {
+            observation,
+            settled: Some((self.observation_seq, self.stop_motion())),
+            ..Outputs::default()
+        }
+    }
+
+    pub(crate) fn admits(&self, input: &Input) -> bool {
+        match input {
+            Input::Command(CommandFrame {
+                command:
+                    Command::MoveJoints {
+                        targets,
+                        stop_generation,
+                    },
+                ..
+            }) => self.admit(*stop_generation, targets.clone()).is_ok(),
+            _ => false,
+        }
+    }
+
+    fn admit(
+        &self,
         generation: u64,
         targets: IndexMap<String, JointTarget>,
-    ) -> Result<Outputs, &'static str> {
+    ) -> Result<(&JointSample, Trajectory), &'static str> {
         if self.latched() {
             return Err("estopped");
         }
@@ -159,11 +205,21 @@ impl Driver {
             return Err("operation_in_progress");
         }
         let sample = self.latest.as_ref().ok_or("source_stale")?;
-        let trajectory = Trajectory::plan(sample, targets)?;
-        for (name, _) in trajectory.targets() {
-            self.setpoints
-                .insert(name.to_owned(), sample.joints[name].position);
-        }
+        Ok((sample, Trajectory::plan(sample, targets)?))
+    }
+
+    fn start_move(
+        &mut self,
+        id: u64,
+        generation: u64,
+        targets: IndexMap<String, JointTarget>,
+    ) -> Result<Outputs, &'static str> {
+        let (sample, trajectory) = self.admit(generation, targets)?;
+        let starts: Vec<_> = trajectory
+            .targets()
+            .map(|(name, _)| (name.to_owned(), sample.joints[name].position))
+            .collect();
+        self.setpoints.extend(starts);
         self.state = State::Moving(id, trajectory);
         Ok(Outputs {
             target_stamp: self.stamp(),
@@ -188,43 +244,7 @@ impl Driver {
         }
     }
 
-    /// Rebuild an unsent freeze from feedback retained after it was made.
-    pub(crate) fn refreeze(&mut self, output: &mut Outputs) {
-        if output.target_stamp == self.stamp() {
-            return;
-        }
-        if matches!(self.state, State::Idle) {
-            self.state = State::Holding;
-        }
-        self.setpoints.clone_from(&self.measured);
-        output.target_stamp = self.stamp();
-        // This is the newest observation, so rebuild it under the same number.
-        if let Some(old) = &output.observation {
-            self.observation_seq = old.seq.saturating_sub(1);
-        }
-        output.observation = self.observe();
-        let motion = self.outcome(0, OutcomeKind::Unknown, None).stop.motion;
-        for reply in &mut output.outcomes {
-            reply.observation_seq = self.observation_seq;
-            reply.stop.motion = motion;
-        }
-    }
-
-    /// Whether a move after this batch's stop could be admitted.
-    pub(crate) fn may_admit(
-        &self,
-        generation: u64,
-        targets: &IndexMap<String, JointTarget>,
-    ) -> bool {
-        !self.latched()
-            && generation >= self.generation
-            && self
-                .latest
-                .as_ref()
-                .is_some_and(|sample| Trajectory::plan(sample, targets.clone()).is_ok())
-    }
-
-    fn is_new_measurement(&self, sample: &JointSample) -> bool {
+    pub(crate) fn is_new_measurement(&self, sample: &JointSample) -> bool {
         self.stamp().is_none_or(|last| sample.stamp_ns > last)
     }
 
@@ -280,6 +300,7 @@ impl Driver {
         };
         self.record_measurement(sample);
         let observe = first || terminal.is_some() || self.sample_phase == 0;
+        let froze = matches!(terminal, Some((_, OutcomeKind::Unknown, ..)));
         let observation = observe.then(|| self.observe()).flatten();
         let outcomes = terminal
             .into_iter()
@@ -293,6 +314,8 @@ impl Driver {
             target_stamp: (first || moving).then_some(stamp),
             observation,
             outcomes,
+            froze,
+            ..Outputs::default()
         }
     }
 
@@ -331,18 +354,22 @@ impl Driver {
         }
     }
 
+    fn stop_motion(&self) -> StopMotion {
+        let quiet = self.latest.as_ref().is_some_and(JointSample::is_quiet);
+        match self.operation() {
+            Some(_) => StopMotion::Moving,
+            None if quiet => StopMotion::Stopped,
+            None => StopMotion::Stopping,
+        }
+    }
+
     pub(crate) fn outcome(
         &self,
         call_id: u64,
         outcome: OutcomeKind,
         reason: Option<&str>,
     ) -> Outcome {
-        let quiet = self.latest.as_ref().is_some_and(JointSample::is_quiet);
-        let motion = match self.operation() {
-            Some(_) => StopMotion::Moving,
-            None if quiet => StopMotion::Stopped,
-            None => StopMotion::Stopping,
-        };
+        let motion = self.stop_motion();
         Outcome {
             call_id,
             outcome,
@@ -380,7 +407,7 @@ impl Driver {
         }
     }
 
-    fn stamp(&self) -> Option<u64> {
+    pub(crate) fn stamp(&self) -> Option<u64> {
         self.latest.as_ref().map(|sample| sample.stamp_ns)
     }
 

@@ -228,9 +228,9 @@ Treat a missing reply as an unknown result. Restart the driver if the stop
 generation is exhausted.
 
 `hold` and `estop` freeze the joints at the latest measured pose and preempt
-the active move, even if the command names an older generation. That pose
-and the stop's observation and replies include feedback that arrived after
-the stop in the same tick, up to the next admitted move. An e-stop
+the active move, even if the command names an older generation. Until that
+target is staged or a later move is admitted, the pose follows newer
+feedback, and the stop's unsent replies cite an observation of that sample. An e-stop
 rejects further moves until a clear names its current generation. If either
 input loses a frame, the driver freezes at the newest measured pose, including
 any feedback retained in that batch. A dropped frame or unreadable command
