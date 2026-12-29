@@ -5739,6 +5739,7 @@ jobs:
           SELECTED: ${{ needs.changes.outputs.pkgs }}
         run: |
           echo "selection: skipped cerulion_rcp (selected: $SELECTED)"
+      # doc-pin: cerulion_rcpd::cerulion_rcpd reads examples
       - name: cerulion_rcpd tests
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_rcpd')
         run: python3 -B tools/scripts/ci_built_tests.py run -- cargo test -p cerulion_rcpd

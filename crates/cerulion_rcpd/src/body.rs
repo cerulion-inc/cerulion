@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! One immutable Body built from the Robot card and URDF.
 
+pub(crate) mod release;
 mod urdf;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,6 +24,7 @@ pub struct BodyView {
     card: RobotCard,
     joints: Vec<urdf::Joint>,
     differences: Vec<Value>,
+    plan: release::Plan,
     fingerprint: String,
     sources: [Source; 2],
 }
@@ -102,6 +104,7 @@ impl BodyView {
             card,
             joints,
             differences,
+            plan: release::Plan::Real("graph_missing"),
             fingerprint: fingerprint(&records),
             sources: records.map(|(role, path, bytes)| Source {
                 role,
@@ -109,6 +112,19 @@ impl BodyView {
                 sha256: cerud::hash::sha256_hex(bytes),
             }),
         })
+    }
+
+    /// Whether the Body and workspace match a release-listed simulation.
+    pub fn is_release_simulation(&self) -> bool {
+        self.plan == release::Plan::Simulation
+    }
+
+    /// Why the workspace was not recognized as a release-listed simulation.
+    pub fn simulation_refusal(&self) -> Option<&'static str> {
+        match self.plan {
+            release::Plan::Real(reason) => Some(reason),
+            release::Plan::Simulation => None,
+        }
     }
 
     /// The `rcp.body/1` document sent by both MCP reads.
@@ -132,7 +148,7 @@ impl BodyView {
             "identity": self.card.identity,
             "embodiment": self.card.embodiment,
             "signature": "absent",
-            "confirmation": { "status": "unconfirmed", "fingerprint": self.fingerprint },
+            "confirmation": { "status": self.plan.confirmation(), "fingerprint": self.fingerprint },
             "joints": self.joints.iter().map(urdf::Joint::json).collect::<Vec<_>>(),
             "limits": { "complete": missing.is_empty(), "missing": missing },
             "sensors": sensors,
