@@ -578,6 +578,12 @@ mod unfinished_service_cleanup {
         }
     }
 
+    fn isolated_tempdir() -> tempfile::TempDir {
+        // Keep iceoryx2 Unix datagram socket paths below macOS's 104-byte `sun_path` limit;
+        // the default macOS `TMPDIR` under `/var/folders/.../T/` exceeds it.
+        tempfile::tempdir_in("/tmp").expect("create isolated tempdir in /tmp")
+    }
+
     fn isolated_temp_config(root_dir: &Path) -> Config {
         let mut config = iceoryx_test_config();
         let root_str = root_dir
@@ -778,7 +784,7 @@ mod unfinished_service_cleanup {
     #[serial]
     fn dead_node_cleanup_reclaims_unfinished_service_file_so_a_new_node_can_create_it() {
         bounded_with_children(|reaper| {
-            let temp = tempfile::tempdir().expect("create isolated tempdir");
+            let temp = isolated_tempdir();
             let cfg = isolated_temp_config(temp.path());
             let config_path = temp.path().join("iox2_config.json");
             fs::write(
@@ -865,7 +871,7 @@ mod unfinished_service_cleanup {
     #[serial]
     fn dead_node_cleanup_never_removes_a_live_creators_service_file() {
         bounded_with_children(|reaper| {
-            let temp = tempfile::tempdir().expect("create isolated tempdir");
+            let temp = isolated_tempdir();
             let cfg = isolated_temp_config(temp.path());
             let config_path = temp.path().join("iox2_config.json");
             fs::write(
@@ -983,7 +989,7 @@ mod unfinished_service_cleanup {
         super::bounded(|| {
             const CHURN_ITERATIONS: usize = 120;
 
-            let temp = tempfile::tempdir().expect("create isolated tempdir");
+            let temp = isolated_tempdir();
             let cfg = isolated_temp_config(temp.path());
             let tm = TransportManager::detached_with_config(
                 super::transport_config("publisher_churn_probe"),
