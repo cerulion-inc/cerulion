@@ -1785,7 +1785,10 @@ mod reservation_tests {
         let code = strip_line_comments(src);
         // ASSEMBLED at run time so this file's own source never contains the
         // whole needle — otherwise the walk finds THIS test.
-        let marker = format!("{}{}", "fn close_capture(&mut self,", " now_ns: u64) {");
+        let marker = format!(
+            "{}{}",
+            "fn close_capture(&mut self,", " now_ns: u64, stopping: bool) {"
+        );
         let start = code.find(&marker).expect("close_capture must exist");
         // A GENEROUS window: it must reach every marker below, and over-reading
         // can only make this test STRICTER (a marker found further away still
@@ -1845,7 +1848,10 @@ mod reservation_tests {
         let code = strip_line_comments(src);
         // ASSEMBLED at run time so this file's own source never contains the
         // whole needle — otherwise the walk finds THIS test.
-        let marker = format!("{}{}", "fn close_capture(&mut self,", " now_ns: u64) {");
+        let marker = format!(
+            "{}{}",
+            "fn close_capture(&mut self,", " now_ns: u64, stopping: bool) {"
+        );
         let start = code.find(&marker).expect("close_capture must exist");
         let end = code[start + marker.len()..]
             .find("\n    fn ")
@@ -14067,18 +14073,32 @@ impl Recorder {
     /// Count the frames behind a tap that still waits for its publisher's
     /// proof. They are not recorded, so the recording must say so. A queue that
     /// cannot be read leaves a lower bound and does not stop the finalize.
+    /// A tap that lost frames and never had a proven source ends as a gap.
     fn count_waiting_tail(&mut self) {
         for tap in &mut self.taps {
             let (Some(gate), Some(sub)) = (&mut tap.gate, &mut tap.sub) else {
                 continue;
             };
-            if gate.parked.take().is_none() {
+            let waiting = gate.parked.take().is_some();
+            let undecided = !gate.is_decided();
+            if !waiting && !(undecided && tap.unproven_dropped > 0) {
                 continue;
             }
             // Every publisher slot can have left a full queue behind.
             let depth = tap.tap_buffer_depth * sub.max_publishers();
             let (behind, read) = Self::discard_queue(sub, depth, |_| true);
-            let lost = 1 + behind;
+            let lost = u64::from(waiting) + behind;
+            if undecided {
+                Self::end_tap(
+                    tap,
+                    tap_source::Why::Gap("the recording ended first".into()),
+                    lost,
+                    read.err().as_ref(),
+                    &mut self.discovery_known,
+                    &mut self.discovery_ledger,
+                );
+                continue;
+            }
             tap.drop_unproven(lost);
             tracing::warn!(
                 topic = %tap.topic,
@@ -16295,7 +16315,7 @@ impl Recorder {
         // requester waited for a verdict that could never come, and the incident
         // bag did not exist.
         self.resolve_flashback_at_shutdown(now_ns);
-        // After the capture closed: its drain check reads the waiting frames.
+        // For a recorder that closed no capture just now.
         self.count_waiting_tail();
         self.log_flashback_terminal(now_ns);
         if self.window_only() {
@@ -16406,7 +16426,7 @@ impl Recorder {
             tracing::info!(
                 "flashback: the recorder is stopping with a capture still recording —                  writing what the window holds rather than discarding it"
             );
-            self.close_capture(now_ns);
+            self.close_capture(now_ns, true);
         }
         // (2) Join whatever is being written, then report it.
         //
@@ -16737,7 +16757,7 @@ impl Recorder {
         // vanished run's taps are silent by definition, so the rest of the window
         // could add nothing to the bag, and waiting it out would hold the
         // shutdown open for the length of a window nobody is filling.
-        self.close_capture(now_ns);
+        self.close_capture(now_ns, true);
         let joined = match self.flashback.as_mut() {
             Some(plane) => plane.join_writer(remaining),
             None => return,
@@ -17230,7 +17250,7 @@ impl Recorder {
         if !due {
             return;
         }
-        self.close_capture(now_ns);
+        self.close_capture(now_ns, false);
     }
 
     /// Close the active capture NOW and start writing its bag.
@@ -17278,7 +17298,7 @@ impl Recorder {
             .collect()
     }
 
-    fn close_capture(&mut self, now_ns: u64) {
+    fn close_capture(&mut self, now_ns: u64, stopping: bool) {
         // The ON-LOOP stall starts HERE, at the TOP of the close.
         //
         // An anchor after `finish_capture` returns would exclude
@@ -17369,6 +17389,11 @@ impl Recorder {
             );
         }
         pre_close_drain_stops.extend(self.taps_left_undrained_after_pass());
+        if stopping {
+            // After the check that reads the waiting frames, before the coverage
+            // and health below. A running recorder may still record them.
+            self.count_waiting_tail();
+        }
         if !pre_close_drain_stops.is_empty() {
             tracing::warn!(
                 stops = ?pre_close_drain_stops,
@@ -27172,7 +27197,7 @@ mod schema_resolution_tests {
     fn an_exact_tap_name_is_authoritative_and_never_overwritten() {
         // The `graph run --record` shape: the name came from the graph. Even if
         // the workspace catalog binds that hash to something else (a stale copy,
-        // a hash collision), the graph wins — Principle #5.
+        // a hash collision), the graph wins - Principle #5.
         let mut topics = vec![TopicSchema {
             topic: "/lowstate".into(),
             schema_name: "graph/DeclaredType".into(),
@@ -33962,6 +33987,7 @@ mod tap_source_tests {
         let _initial = mgr.create_publisher("/initial", SLICE, 0).unwrap();
         let _a = mgr.create_subscriber("/a").unwrap();
         let _leases = exhaust_leases(&mgr, "/a");
+        let _silent = mgr.create_subscriber("/silent").unwrap();
         for finish_early in [true, false] {
             let dir = tempfile::tempdir().unwrap();
             let mut rec = recorder(&mgr, dir.path());
@@ -33981,6 +34007,10 @@ mod tap_source_tests {
             let summary = rec.finalize().unwrap();
             assert_eq!(summary.record_health.topics["/a"].frames_lost, 2);
             assert_eq!(summary.record_health.topics["/a"].frames_recorded, 0);
+            let saved = refused_attach_retry_tests::read_saved_coverage(&summary.bag_paths[0]);
+            assert!(saved.untapped["/a"].is_coverage_gap());
+            assert!(saved.tapped.contains_key("/silent"));
+            assert!(!saved.untapped.contains_key("/silent"));
         }
     }
 
@@ -34003,6 +34033,9 @@ mod tap_source_tests {
             "the waiting frame is not recorded: {stops:?}"
         );
         assert!(format!("{stops:?}").contains("/a"));
+        // A capture that closes while the recorder runs takes nothing away.
+        let path = open_capture(&mut rec, 1);
+        rec.close_capture(2, false);
 
         drop(leases);
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -34012,6 +34045,11 @@ mod tap_source_tests {
             std::thread::yield_now();
         }
         assert!(rec.taps_left_undrained_after_pass().is_empty());
+        rec.finalize().unwrap();
+        let (health, coverage) = saved_capture(&path);
+        assert_eq!(health.topics["/a"].frames_lost, 0);
+        assert!(!coverage.untapped.contains_key("/a"));
+        assert_eq!(coverage.pre_close_drain_incomplete, Some(true));
     }
 
     /// The topic already publishes when it is found, so its first look fails.
@@ -34114,11 +34152,22 @@ mod tap_source_tests {
         plane.active_path().expect("an open capture").to_owned()
     }
 
+    fn saved_capture(path: &std::path::Path) -> (RecordHealth, RecordCoverage) {
+        let bag = cerulion_bag::BagReader::open(path).unwrap();
+        let health = bag.attachment(CAPTURE_RECORDER_HEALTH_ATTACHMENT).unwrap();
+        let health = serde_json::from_slice(&health.unwrap().data).unwrap();
+        (
+            health,
+            refused_attach_retry_tests::read_saved_coverage(path),
+        )
+    }
+
     /// The frame waits for its proof, or its publisher left and it was dropped.
+    /// The capture was open, or shutdown opens it for a run that vanished.
     #[test]
     #[serial]
     fn a_capture_closed_by_shutdown_reports_its_unproven_frames() {
-        for departed in [false, true] {
+        for (departed, vanished) in [(false, false), (true, false), (false, true)] {
             let mgr = manager(false);
             let mut initial = mgr.create_publisher("/initial", SLICE, 0).unwrap();
             let _a = mgr.create_subscriber("/a").unwrap();
@@ -34133,10 +34182,24 @@ mod tap_source_tests {
             pass(&mut rec);
             pass(&mut rec);
             rec.harvest_window(1);
-            let path = open_capture(&mut rec, 2);
+            if vanished {
+                rec.pending_run_vanished = Some(
+                    cerulion_core::flashback::trigger::CaptureRequest::run_vanished("run", "gone"),
+                );
+            } else {
+                open_capture(&mut rec, 2);
+            }
             assert_eq!(rec.finalize().unwrap().frames_lost, 1);
 
-            let coverage = refused_attach_retry_tests::read_saved_coverage(&path);
+            let mut files = std::fs::read_dir(dir.path()).unwrap();
+            let path = files
+                .find_map(|f| {
+                    Some(f.unwrap().path()).filter(|p| p.extension() == Some("mcap".as_ref()))
+                })
+                .unwrap();
+            let (health, coverage) = saved_capture(&path);
+            assert_eq!(health.topics["/a"].frames_lost, 1);
+            assert!(coverage.untapped["/a"].is_coverage_gap());
             assert_eq!(coverage.pre_close_drain_incomplete, Some(true));
             let topic = "/a".to_string();
             assert_eq!(

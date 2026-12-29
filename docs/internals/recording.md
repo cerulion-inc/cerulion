@@ -322,6 +322,17 @@ by definition and must stay so:
 - The topics `bag record --all` and `--regex` pick at the start follow the same
   rule (`BagdConfig::exclude_mirrored_taps`). A topic given by name is recorded
   from whoever publishes it.
+- **Limitation: older injectors.** An injector from an older build states no role
+  in its publisher's port name. If the topic carries a network marker, no
+  publisher on it states a role and the mirror registry does not name it, a tap
+  under this rule ends as a coverage gap after two seconds. Upgrade and restart
+  gateways and network daemons together with the recorder. A topic given by name
+  still records.
+- **Limitation: lease quota.** A topic that `--all` or `--regex` picks at the
+  start takes a local observation lease when a local publisher feeds it, like a
+  discovered topic. If the topic already has as many local observers as its limit
+  allows (16 by default) and none leaves within two seconds, the tap ends as a
+  coverage gap. A topic given by name takes no lease.
 - **A mirror's frames are never recorded.** A queue can hold frames of a
   publisher that already left, so each frame is checked against the publishers
   proven so far. Under a lease the check stops once the queue was empty.
@@ -331,7 +342,10 @@ by definition and must stay so:
   is not a loss. One pass discards at most one queue's worth per tap. An ending
   tap reads that much once and then closes, so with several full publisher
   queues its count is a lower bound. The end of the recording counts every
-  queue behind a waiting frame, after an open capture has closed. A capture whose
+  queue behind a waiting frame. A tap that lost frames and never had a proven
+  source is then a coverage gap; one that saw no frame is not. A capture that
+  shutdown closes counts them after its drain check and before its coverage and
+  health are written. One that closes earlier leaves them waiting. A capture whose
   window holds a waiting frame or a counted drop reads `pre_close_drain_incomplete`.
   A publisher that attaches, sends and leaves between two drains never connects
   to the tap, so its frames are not counted.
