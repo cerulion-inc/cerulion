@@ -2278,72 +2278,11 @@ fn repair_existing_prefix(
             return Ok(());
         }
         ensure_prefix_lib_dir(prefix, staged_lib).map_err(stage_err)?;
-        let repair_lock = RepairDirLock::acquire(staged_lib);
-        if repair_lock.is_some() {
-            // Another caller may have repaired the link while this one waited.
-            // Keep the link that caller may already have returned to its user.
-            if !std::fs::read_link(link).is_ok_and(|existing| existing == target)
-                && !entry_is_same_file(link, target)
-            {
-                replace_link_atomically(staged_lib, target, link).map_err(stage_err)?;
-            }
-        } else {
-            replace_link_atomically(staged_lib, target, link).map_err(stage_err)?;
-        }
-        drop(repair_lock);
+        replace_link_atomically(staged_lib, target, link).map_err(stage_err)?;
     }
     sweep_stale_entries(state_dir, STAGING_DIR_PREFIX);
     sweep_stale_entries(staged_lib, STAGING_LINK_PREFIX);
     Ok(())
-}
-
-/// Best-effort exclusive lock on the `prefix/lib` directory itself, so
-/// concurrent repairs of a missing or stale link replace it only once.
-/// No lock file is created. The directory is opened following symlinks, as
-/// the prefix may itself be a symlink.
-#[cfg(unix)]
-struct RepairDirLock(std::fs::File);
-
-#[cfg(unix)]
-impl RepairDirLock {
-    const WAIT: std::time::Duration = std::time::Duration::from_secs(2);
-
-    /// Returns `None` when the directory cannot be opened or locked, or when
-    /// the bounded wait expires. The caller then repairs without the lock.
-    fn acquire(staged_lib: &Path) -> Option<Self> {
-        let dir = std::fs::File::from(open_staging_parent_dir(staged_lib).ok()?);
-        let start = std::time::Instant::now();
-        loop {
-            match dir.try_lock() {
-                Ok(()) => return Some(Self(dir)),
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    #[cfg(test)]
-                    maybe_pause_staging(StagingPausePoint::RepairLockContended);
-                    if start.elapsed() >= Self::WAIT {
-                        return None;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-                Err(std::fs::TryLockError::Error(e))
-                    if e.kind() == std::io::ErrorKind::Interrupted =>
-                {
-                    if start.elapsed() >= Self::WAIT {
-                        return None;
-                    }
-                }
-                Err(std::fs::TryLockError::Error(_)) => return None,
-            }
-        }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for RepairDirLock {
-    fn drop(&mut self) {
-        // Unlock explicitly: a forked child may still hold a duplicate of
-        // this descriptor until it execs.
-        let _ = self.0.unlock();
-    }
 }
 
 /// True when both paths exist and name the same inode, following symlinks.
@@ -3804,7 +3743,6 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 enum StagingPausePoint {
     BeforePrefixPublish,
     BeforeLinkReplace,
-    RepairLockContended,
 }
 
 #[cfg(all(test, unix))]
@@ -4031,108 +3969,6 @@ mod staging_pause_tests {
             1,
             "no .staging-* or .lock leftovers may remain in state dir: {final_state:?}"
         );
-    }
-
-    #[test]
-    fn concurrent_repair_replaces_stale_link_only_once() {
-        use std::os::unix::fs::MetadataExt;
-
-        let root = tempfile::tempdir().expect("tempdir");
-        let (lib, expected_target) = make_lib_dir(root.path());
-        let state = root.path().join("state-serialized");
-        let prefix = stage_ament_prefix_under(&state, &lib).expect("seed prefix");
-        let link = prefix.join("lib").join(RMW_LIB_FILENAME);
-        let stale_target = PathBuf::from("/wrong/target.so");
-        std::fs::remove_file(&link).expect("remove seeded link");
-        std::os::unix::fs::symlink(&stale_target, &link).expect("plant stale symlink");
-
-        let spawn = |point: StagingPausePoint| {
-            let (entered_tx, entered_rx) = mpsc::sync_channel(1);
-            let (release_tx, release_rx) = mpsc::sync_channel(1);
-            let worker_state = state.clone();
-            let worker_lib = lib.clone();
-            let worker = std::thread::spawn(move || {
-                let _guard = PauseHookGuard::install(StagingPauseHook {
-                    point,
-                    entered: entered_tx,
-                    release: release_rx,
-                    timeout: PAUSE_TIMEOUT,
-                });
-                stage_ament_prefix_under(&worker_state, &worker_lib)
-            });
-            (worker, entered_rx, release_tx)
-        };
-
-        let (first, first_entered, first_release) = spawn(StagingPausePoint::BeforeLinkReplace);
-        first_entered
-            .recv_timeout(PAUSE_TIMEOUT)
-            .expect("first caller did not pause before replacing the link");
-
-        let (second, second_entered, second_release) =
-            spawn(StagingPausePoint::RepairLockContended);
-        second_entered
-            .recv_timeout(PAUSE_TIMEOUT)
-            .expect("second caller did not wait for the first caller's repair");
-        assert_eq!(
-            std::fs::read_link(&link).expect("link before replacement"),
-            stale_target
-        );
-
-        first_release.send(()).expect("release first caller");
-        assert_eq!(
-            first.join().expect("first join").expect("first repair"),
-            prefix
-        );
-        let first_inode = std::fs::symlink_metadata(&link)
-            .expect("link after first repair")
-            .ino();
-        assert_eq!(
-            std::fs::read_link(&link).expect("link after first repair"),
-            expected_target
-        );
-
-        second_release.send(()).expect("release second caller");
-        assert_eq!(
-            second.join().expect("second join").expect("second repair"),
-            prefix
-        );
-        assert_eq!(
-            std::fs::read_link(&link).expect("final link"),
-            expected_target
-        );
-        assert_eq!(
-            std::fs::symlink_metadata(&link)
-                .expect("final link metadata")
-                .ino(),
-            first_inode,
-            "second caller must keep the link published by the first caller"
-        );
-        assert_eq!(
-            read_dir_names(&prefix.join("lib")),
-            vec![RMW_LIB_FILENAME.to_string()]
-        );
-    }
-
-    #[test]
-    fn repair_falls_back_when_directory_lock_times_out() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let (lib, expected_target) = make_lib_dir(root.path());
-        let state = root.path().join("state-timeout");
-        let prefix = stage_ament_prefix_under(&state, &lib).expect("seed prefix");
-        let staged_lib = prefix.join("lib");
-        let link = staged_lib.join(RMW_LIB_FILENAME);
-        std::fs::remove_file(&link).expect("remove seeded link");
-        std::os::unix::fs::symlink("/wrong/target.so", &link).expect("plant stale symlink");
-
-        let held = RepairDirLock::acquire(&staged_lib).expect("hold directory lock");
-        let repaired = stage_ament_prefix_under(&state, &lib);
-        drop(held);
-        assert_eq!(repaired.expect("repair after lock timeout"), prefix);
-        assert_eq!(std::fs::read_link(&link).expect("link"), expected_target);
-
-        // The fallback and the previous holder leave the directory unlocked.
-        let again = RepairDirLock::acquire(&staged_lib);
-        assert!(again.is_some());
     }
 
     #[test]
