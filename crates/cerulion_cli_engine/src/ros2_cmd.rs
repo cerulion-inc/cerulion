@@ -1712,26 +1712,44 @@ fn same_inode(file: &std::fs::File, path: &Path) -> bool {
 /// left untouched. Returns `true` when the entry is gone afterwards.
 #[cfg(unix)]
 fn remove_staging_path(path: &Path) -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return true;
+    let Some(parent) = path.parent() else {
+        return false;
     };
-    if meta.file_type().is_symlink() {
-        // `remove_file` unlinks the symlink itself and never follows it.
-        let _ = std::fs::remove_file(path);
-    } else if meta.is_dir() {
-        let Some(parent) = path.parent() else {
-            return false;
-        };
-        let Some(name) = path.file_name() else {
-            return false;
-        };
-        let Ok(parent_fd) = open_staging_parent_dir(parent) else {
-            return false;
-        };
-        // Open the staging directory itself with `O_NOFOLLOW`, then inspect
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    let Ok(parent_fd) = open_staging_parent_dir(parent) else {
+        return matches!(
+            std::fs::symlink_metadata(path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        );
+    };
+    remove_staging_entry_at(&parent_fd, name)
+}
+
+/// Remove a staging entry using only operations relative to `parent_fd`.
+/// The sweeper passes the same descriptor it used to validate and lock the
+/// entry, so retargeting the parent path cannot redirect the removal.
+#[cfg(unix)]
+fn remove_staging_entry_at(
+    parent_fd: &rustix::fd::OwnedFd,
+    name: impl rustix::path::Arg + Copy,
+) -> bool {
+    let stat = || rustix::fs::statat(parent_fd, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW);
+    let meta = match stat() {
+        Ok(meta) => meta,
+        Err(rustix::io::Errno::NOENT) => return true,
+        Err(_) => return false,
+    };
+    let kind = rustix::fs::FileType::from_raw_mode(meta.st_mode);
+    if kind.is_symlink() {
+        // Unlinks the symlink itself and never follows it.
+        let _ = rustix::fs::unlinkat(parent_fd, name, rustix::fs::AtFlags::empty());
+    } else if kind.is_dir() {
+        // Open the staging directory itself with O_NOFOLLOW, then inspect
         // and remove only through that descriptor. A later path swap, including
-        // replacing `lib` with a symlink, cannot redirect the removals.
-        let Ok(staging_fd) = openat_dir_nofollow(&parent_fd, name) else {
+        // replacing lib with a symlink, cannot redirect the removals.
+        let Ok(staging_fd) = openat_dir_nofollow(parent_fd, name) else {
             return false;
         };
         let Some(names) = dir_entry_names_fd(&staging_fd) else {
@@ -1743,12 +1761,12 @@ fn remove_staging_path(path: &Path) -> bool {
         if !names.is_empty() && !remove_staged_lib_dir(&staging_fd) {
             return false;
         }
-        if !fd_matches_name(&parent_fd, name, &staging_fd) {
+        if !fd_matches_name(parent_fd, name, &staging_fd) {
             return false;
         }
-        let _ = rustix::fs::unlinkat(&parent_fd, name, rustix::fs::AtFlags::REMOVEDIR);
+        let _ = rustix::fs::unlinkat(parent_fd, name, rustix::fs::AtFlags::REMOVEDIR);
     }
-    std::fs::symlink_metadata(path).is_err()
+    matches!(stat(), Err(rustix::io::Errno::NOENT))
 }
 
 /// Remove `lib` inside an already-opened staging directory, only when `lib` is
@@ -2015,6 +2033,24 @@ impl Drop for StagingLease {
     }
 }
 
+#[cfg(all(test, unix))]
+type SweepHook = std::cell::RefCell<Option<Box<dyn FnOnce()>>>;
+
+#[cfg(all(test, unix))]
+std::thread_local! {
+    static SWEEP_BEFORE_ENTRY_REMOVE: SweepHook =
+        const { std::cell::RefCell::new(None) };
+    static SWEEP_BEFORE_LOCK_REMOVE: SweepHook =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, unix))]
+fn run_sweep_hook(hook: &'static std::thread::LocalKey<SweepHook>) {
+    if let Some(callback) = hook.with(|h| h.borrow_mut().take()) {
+        callback();
+    }
+}
+
 /// Best-effort cleanup of leftover hidden staging entries from killed runs.
 /// Only entries with a generated name and a regular lock file carrying the
 /// Cerulion ownership marker are considered. Skips any entry whose companion
@@ -2043,7 +2079,6 @@ fn sweep_stale_entries(dir: &Path, entry_prefix: &str) {
         return;
     };
     for base in candidates {
-        let entry_path = dir.join(&base);
         let lock_name = format!("{base}{STAGING_LOCK_SUFFIX}");
         let stat_lock = || {
             rustix::fs::statat(
@@ -2089,8 +2124,17 @@ fn sweep_stale_entries(dir: &Path, entry_prefix: &str) {
             }
             _ => false,
         };
-        if same && has_staging_owner_marker(&lock_file) && remove_staging_path(&entry_path) {
-            let _ = rustix::fs::unlinkat(&dir_fd, lock_name.as_str(), rustix::fs::AtFlags::empty());
+        if same && has_staging_owner_marker(&lock_file) {
+            #[cfg(test)]
+            run_sweep_hook(&SWEEP_BEFORE_ENTRY_REMOVE);
+            // Remove the entry, then its lock, both relative to the directory
+            // in which the lock was validated, and both while holding the lock.
+            if remove_staging_entry_at(&dir_fd, base.as_str()) {
+                #[cfg(test)]
+                run_sweep_hook(&SWEEP_BEFORE_LOCK_REMOVE);
+                let _ =
+                    rustix::fs::unlinkat(&dir_fd, lock_name.as_str(), rustix::fs::AtFlags::empty());
+            }
         }
         // A lock file kept beside unexpected contents must be
         // available to the next sweep even if a forked child still
@@ -4380,6 +4424,74 @@ mod staging_safety_tests {
         assert_eq!(
             std::fs::read(&marker_target).expect("marker target kept"),
             b"cerulion-ros2-staging v1\npid=99999\n"
+        );
+    }
+
+    #[test]
+    fn sweep_removes_entry_and_lock_in_the_directory_it_validated() {
+        use std::cell::Cell;
+        use std::os::unix::fs::symlink;
+        use std::rc::Rc;
+
+        let (root, state, _lib, target) = setup();
+        let other = root.path().join("other-state");
+        std::fs::create_dir(&other).expect("other state");
+        let linked_state = root.path().join("linked-state");
+        symlink(&state, &linked_state).expect("state symlink");
+
+        let name = ".staging-501-0-0000000000000501";
+        let lock_name = format!("{name}.lock");
+        std::fs::create_dir_all(state.join(name).join("lib")).expect("dead dir");
+        symlink(&target, state.join(name).join("lib").join(RMW_LIB_FILENAME)).expect("dead link");
+        write_lock(&state.join(lock_name.as_str()));
+
+        // The other directory has an entry with the same name but no lock.
+        std::fs::create_dir(other.join(name)).expect("other entry");
+        std::fs::write(other.join(lock_name.as_str()), b"other lock").expect("other lock");
+
+        {
+            let linked_state = linked_state.clone();
+            let other = other.clone();
+            SWEEP_BEFORE_ENTRY_REMOVE.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || {
+                    std::fs::remove_file(&linked_state).expect("unlink state symlink");
+                    symlink(&other, &linked_state).expect("retarget state symlink");
+                }));
+            });
+        }
+        let checked = Rc::new(Cell::new(false));
+        {
+            let checked = checked.clone();
+            let entry = state.join(name);
+            let lock = state.join(lock_name.as_str());
+            SWEEP_BEFORE_LOCK_REMOVE.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || {
+                    assert!(
+                        std::fs::symlink_metadata(&entry).is_err(),
+                        "entry is removed before its lock"
+                    );
+                    let lock_file = std::fs::File::open(&lock).expect("lock still present");
+                    assert!(
+                        matches!(lock_file.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+                        "sweep still holds the lock after removing the entry"
+                    );
+                    checked.set(true);
+                }));
+            });
+        }
+
+        sweep_stale_entries(&linked_state, STAGING_DIR_PREFIX);
+
+        assert!(checked.get(), "sweep reached lock removal");
+        assert!(std::fs::symlink_metadata(state.join(name)).is_err());
+        assert!(std::fs::symlink_metadata(state.join(&lock_name)).is_err());
+        assert!(
+            other.join(name).is_dir(),
+            "retargeted directory entry is kept"
+        );
+        assert_eq!(
+            std::fs::read(other.join(&lock_name)).expect("other lock kept"),
+            b"other lock"
         );
     }
 
