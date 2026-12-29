@@ -406,6 +406,13 @@ pub struct ToolHost {
     /// admission. Lock order when both locks are taken is strictly
     /// `latch_io` then `remote_gen`.
     remote_gen: Mutex<RemoteEstopEpoch>,
+    /// Nonzero, and changed by each `estop` that carried an unreadable
+    /// generation. While nonzero, only a clear with neither a generation nor
+    /// a remote caller is admitted; that clear resets it once it has
+    /// succeeded. It is bumped without a lock, before `engages`, and a clear
+    /// reads it after `engages`. Kept apart from `RemoteEstopEpoch` so an
+    /// epoch switch preserves it.
+    needs_local_clear: AtomicU64,
     /// How many times `estop` has been called; a clear refuses when it moved
     /// between the clear's request and the clear taking effect.
     engages: AtomicU64,
@@ -561,6 +568,7 @@ impl ToolHost {
             rcp: Rcp::V1,
             latch_io: Mutex::new(()),
             remote_gen: Mutex::new(RemoteEstopEpoch::default()),
+            needs_local_clear: AtomicU64::new(0),
             engages: AtomicU64::new(0),
             fencing_state: Mutex::new(FencingHighWater::default()),
             lease_clock_ns: None,
@@ -1012,11 +1020,20 @@ impl ToolHost {
             self.latch.store(true, Ordering::SeqCst);
             true
         } else {
+            self.require_local_clear_if_unreadable();
             // Count the engage, then close the latch, before anything that can
             // fail or wait.
             self.engages.fetch_add(1, Ordering::SeqCst);
             self.latch.store(true, Ordering::SeqCst);
             true
+        }
+    }
+
+    /// When the `estop` in scope carried an unreadable generation, require a
+    /// local clear.
+    fn require_local_clear_if_unreadable(&self) {
+        if crate::caller::unreadable_estop_gen() {
+            self.needs_local_clear.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -1152,6 +1169,7 @@ impl ToolHost {
         }
         // Closed again under the lock: a clear that opened the latch after
         // the lock-free close has released the lock by now.
+        self.require_local_clear_if_unreadable();
         self.latch.store(true, Ordering::SeqCst);
         let latch_file_error = if matches!(self.latch_file.try_exists(), Ok(true)) {
             None
@@ -1185,6 +1203,17 @@ impl ToolHost {
         let _io = self.latch_io.lock().unwrap_or_else(PoisonError::into_inner);
         let caller = crate::caller::current();
         let remote_gen = crate::caller::estop_gen();
+        let remote_clear = remote_call_in_scope();
+        let held = || remote_clear && self.needs_local_clear.load(Ordering::SeqCst) != 0;
+        let overtaken_message = || {
+            if held() {
+                "an estop arrived with a repeated or malformed x-cerulion-estop-gen header; \
+                 a local estop_clear over stdio or loopback without x-cerulion-estop-gen or \
+                 x-cerulion-caller is required, or a restart of cerulion-rcpd"
+            } else {
+                "an estop engaged after the clear was requested; the e-stop is engaged"
+            }
+        };
         let record = |outcome: ReceiptOutcome| {
             self.receipts
                 .try_record(&caller, ESTOP_CLEAR_TOOL, digest, outcome)
@@ -1195,6 +1224,7 @@ impl ToolHost {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             self.engages.load(Ordering::SeqCst) != seen
+                || held()
                 || remote_gen.is_some_and(|generation| {
                     state.epoch == generation.epoch && state.max_engage_seq > generation.seq
                 })
@@ -1204,7 +1234,7 @@ impl ToolHost {
             return Opened::refused(overtaken, |receipt| {
                 refusal(
                     "estop_overtaken",
-                    "an estop engaged after the clear was requested; the e-stop is engaged",
+                    overtaken_message(),
                     receipt,
                     json!({ "estopped": self.estopped() }),
                 )
@@ -1253,6 +1283,7 @@ impl ToolHost {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let overtaken_during_io = self.engages.load(Ordering::SeqCst) != seen
+            || held()
             || remote_gen.is_some_and(|generation| {
                 state.epoch == generation.epoch && state.max_engage_seq > generation.seq
             });
@@ -1265,7 +1296,7 @@ impl ToolHost {
             return Opened::refused(overtaken, |receipt| {
                 refusal(
                     "estop_overtaken",
-                    "an estop engaged after the clear was requested; the e-stop is engaged",
+                    overtaken_message(),
                     receipt,
                     json!({ "estopped": self.estopped() }),
                 )
@@ -1326,13 +1357,27 @@ impl ToolHost {
         // this clear waits is not cleared by it.
         let seen = self.engages.load(Ordering::SeqCst);
         let _serial = self.call_lock.lock().await;
+        let answered = if remote_call_in_scope() {
+            0
+        } else {
+            self.needs_local_clear.load(Ordering::SeqCst)
+        };
         // `open_latch` returns with `latch_io` released; a receipt it could
         // not write is logged after that.
         let (intent, was_estopped) = match self.open_latch(&digest, seen).log_failure() {
             Ok(opened) => opened,
             Err(refused) => return refused,
         };
+        // Settled when this drops, before `call_lock` is released.
+        let mut settling = LocalClearSettling {
+            required: &self.needs_local_clear,
+            engages: &self.engages,
+            answered,
+            seen,
+            outcome: None,
+        };
         if !was_estopped {
+            settling.outcome = Some(true);
             // Nothing was latched: the graph is not told.
             self.record(ESTOP_CLEAR_TOOL, &digest, ReceiptOutcome::Ok);
             let body = json!({
@@ -1350,6 +1395,7 @@ impl ToolHost {
         let call_id = self.next_call_id();
         let frame = Journal::frame(call_id, ESTOP_CLEAR_TOOL, &clean);
         let answer = self.journal_clear(call_id, frame).await;
+        settling.outcome = Some(!matches!(answer, Err(JournalError::Estopped)));
         let (result, graph_error) = match answer {
             Ok(result) => {
                 self.record(ESTOP_CLEAR_TOOL, &digest, ReceiptOutcome::Ok);
@@ -1388,6 +1434,40 @@ impl ToolHost {
         });
         CallToolResult::success(vec![ContentBlock::text(body.to_string())])
     }
+}
+
+/// A local clear between opening the latch and learning whether its frame
+/// was published. `required` stays nonzero until then and is reset only under
+/// `call_lock`. Dropping this resets
+/// `required` unless the clear was overtaken or a newer requirement arrived.
+/// A cancelled clear settles by whether any `estop` came after it.
+struct LocalClearSettling<'a> {
+    required: &'a AtomicU64,
+    engages: &'a AtomicU64,
+    answered: u64,
+    seen: u64,
+    outcome: Option<bool>,
+}
+
+impl Drop for LocalClearSettling<'_> {
+    fn drop(&mut self) {
+        let cleared = self
+            .outcome
+            .unwrap_or_else(|| self.engages.load(Ordering::SeqCst) == self.seen);
+        if cleared && self.answered != 0 {
+            let _ = self.required.compare_exchange(
+                self.answered,
+                0,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
+    }
+}
+
+/// Whether the call in scope carries a generation or a remote caller.
+fn remote_call_in_scope() -> bool {
+    crate::caller::estop_gen().is_some() || crate::caller::remote().is_some()
 }
 
 /// The `reason` argument of `estop` and `estop_clear`, cut to
@@ -2099,5 +2179,69 @@ mod tests {
                 && r.fencing_token == Some(1)
         }));
         crate::audit::verify_log(&receipts).expect("receipt hash chain must verify");
+    }
+
+    #[test]
+    fn unreadable_estop_closes_the_latch_without_waiting_for_the_generation_lock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (host, latch) = host("unreadable_nowait", &dir.path().join("log.jsonl"));
+        let held = host.remote_gen.lock().expect("lock remote_gen");
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let closed = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .expect("runtime");
+                runtime.block_on(crate::caller::unreadable_estop_gen_scope(async {
+                    host.admit_estop(None)
+                }));
+                let _ = done_tx.send(());
+            });
+            // The bound only ends a wait on the lock held here.
+            let admitted = done_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+            let closed = latch.load(Ordering::SeqCst);
+            drop(held);
+            admitted && closed
+        });
+        assert!(closed, "the estop must close the latch at once");
+
+        let seen = host.engages.load(Ordering::SeqCst);
+        let generation = crate::caller::EstopGeneration { epoch: 1, seq: 1 };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let opened = runtime.block_on(crate::caller::estop_gen_scope(generation, async {
+            host.open_latch("d", seen)
+        }));
+        assert!(opened.result.is_err(), "a tagged clear is refused");
+        assert!(host.estopped());
+    }
+
+    #[tokio::test]
+    async fn cancelled_local_clear_keeps_the_hold_only_if_an_estop_overtook_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (host, _latch) = host("cancelled_local_clear", &dir.path().join("log.jsonl"));
+        let generation = crate::caller::EstopGeneration { epoch: 1, seq: 1 };
+        let tagged_refused = || async {
+            let result =
+                crate::caller::estop_gen_scope(generation, host.call(ESTOP_CLEAR_TOOL, None)).await;
+            result.is_error == Some(true)
+        };
+        for overtake in [true, false] {
+            crate::caller::unreadable_estop_gen_scope(async { host.admit_estop(None) }).await;
+            // No graph answers, so the first poll stops while waiting for it.
+            let mut clear = Box::pin(host.call(ESTOP_CLEAR_TOOL, None));
+            tokio::select! {
+                biased;
+                _ = &mut clear => panic!("the clear must wait for the graph"),
+                () = std::future::ready(()) => {}
+            }
+            assert!(!host.estopped(), "the clear opened the latch");
+            if overtake {
+                host.admit_estop(None);
+            }
+            drop(clear);
+            assert_eq!(tagged_refused().await, overtake);
+        }
     }
 }

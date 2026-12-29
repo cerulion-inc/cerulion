@@ -74,7 +74,9 @@ address is loopback; binding any other address logs a warning, and only
 `localhost`, `127.0.0.1` and `::1` are accepted as the `Host` header. A
 request may carry `x-cerulion-caller: <caller>` (1 to 200 characters from
 `[A-Za-z0-9:._@/-]`); a tool call it carries is receipted under that caller
-instead of `rcp-agent`, and a repeated or malformed value fails the call.
+instead of `rcp-agent`, and a repeated or malformed value fails the call,
+except `estop`, which still runs with the caller `http:unknown` on its
+receipts and its frame.
 
 ### From Python
 
@@ -250,6 +252,16 @@ newline (under RCP 2, the start file holds a fixed note, not a reason; see
 [RCP version switch](#rcp-version-switch)), and a daemon that starts and finds
 that file starts with the latch closed (so does one that cannot tell whether
 the file exists).
+
+An `estop` with a repeated or malformed `x-cerulion-estop-gen` header (the
+generation `cerulion-remoted` orders e-stop calls by) still closes the latch.
+Every `estop_clear` that carries that header or names a caller, including
+each clear forwarded by `cerulion-remoted` and each one from a non-loopback
+address, is then refused with `estop_overtaken`. To lift that refusal, clear
+the e-stop with an `estop_clear` that carries neither header, over stdio or
+from a loopback address. A local clear that is refused, including
+one overtaken by a newer `estop`, does not lift it. Restarting the daemon also
+lifts it.
 
 `estop_clear` takes the same optional `reason` (at most 200 characters; any
 other argument is refused as `invalid_args`, receipted
