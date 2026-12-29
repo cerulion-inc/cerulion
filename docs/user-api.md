@@ -4531,9 +4531,20 @@ below; that is why they exist.
 | `CERULION_RECORD_DISCOVERY_SETTLE_MS` | How long the recorder holds bag creation open for late-appearing topics, in ms. This is a CAP: the hold is released as soon as 500 ms have passed with nothing new discovered and the recorder's first look at the live topics is in, so a graph whose topic set is already complete pays about that 500 ms and not the cap. Default **2000**. `0` disables the hold. Discovery continues after the file opens. A new topic records only from attachment. The equivalent flag is `cerulion bagd --discovery-settle-ms`. |
 | `CERULION_RECORD_SCHEMA_DEMAND_MS` | The budget, in ms, for resolving a recorded channel's schema over the network when the local corpus does not name it (default **4000**). Each topic gets its own budget, so one that appears late in a recording is still looked up; its frames wait in memory until the answer arrives or the budget ends. `0` disables the networked rungs. It matters most on a `ros2 attach` robot, where the bridged routes are exactly the channels a local schema store may not know. Flag equivalent: `cerulion bagd --schema-demand-timeout-ms`. |
 
-Live discovery excludes network mirrors. While a discovered tap is open, a
-network mirror cannot take over its topic, even if the local publisher stops.
-Another local publisher can still use that topic.
+Live discovery never records a network mirror. The recorder decides once where a
+topic it discovers comes from:
+
+- **A local publisher:** a network mirror cannot take over the topic while the
+  recording runs, even if the publisher stops. Another local publisher can.
+- **The run's own network input:** it is recorded, also after it restarts. If
+  another publisher takes its place, the recording of that topic ends and
+  `cerulion bag info` reports it as a gap.
+- **A network mirror:** the topic is excluded for the rest of the recording, even
+  if a local publisher takes the name later. A warning names it. To record it,
+  start a new recording.
+
+Frames that arrive but cannot be proven to be local or the run's own are not
+recorded. They count as `frames_lost`.
 
 If a new channel needs a different definition of a type already in the file,
 the recorder keeps the earlier definition. It records the new channel's name,

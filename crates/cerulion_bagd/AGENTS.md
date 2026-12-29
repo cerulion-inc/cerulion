@@ -48,7 +48,7 @@ Only ignored firehose benches measure high-rate loss.
   (baseline, change, tail or hand-over). Arm-time finds do not start it.
 - BagdSummary::channel_set_closed_after measures max(settle, schema wait). Late channels
   join with their first valid header even on deferral. Only finalize gives placeholders.
-- Discovery taps iox2_ co-tenants up to DISCOVERY_MAX_TAPS. `SourceTracker`: attribute frames per publisher id; lease only once a local publisher is live.
+- Discovery taps iox2_ co-tenants up to DISCOVERY_MAX_TAPS. `SourceGate`: decide a source once, never reopen a tap, never record a mirror, count every drop.
   Regrade all channels on registration. Check shipped bindings and viewer dependencies.
 - MULTI-PROCESS trace rings ride `!no_rings`, not `record` (single-process ones ride
   `--record`); either way read `run.json`/`trace_rings`, never infer one from the run shape.

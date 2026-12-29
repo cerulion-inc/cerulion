@@ -334,6 +334,42 @@ pub(crate) fn is_network_mirror(
     })
 }
 
+/// The live network injectors of one topic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetworkInjectors {
+    /// Injectors of every kind.
+    pub total: usize,
+    /// The ones a running graph holds for its own declared ingress. The rest
+    /// mirror another machine.
+    pub run_owned: usize,
+}
+
+/// Open-only count of a topic's injectors. Refuses while the run-owned count
+/// moves between two reads, so the two counts describe one moment.
+// hot-path-alloc-ok-fn: cold admission and refusal text, never frame delivery.
+pub(crate) fn network_injectors(
+    node: &Node<CerService>,
+    topic: &str,
+    wait: TeardownWait,
+) -> TransportResult<NetworkInjectors> {
+    let count = |name: String, label| {
+        marker_holders_with(
+            node,
+            &name,
+            topic,
+            label,
+            wait.budget(),
+            &mut |builder, verifier| builder.open_with_attributes(verifier),
+        )
+    };
+    let run_owned = count(run_ingress_service_name(topic), RUN_INGRESS_MARKER)?;
+    let total = count(marker_service_name(topic), MIRROR_MARKER)?;
+    if count(run_ingress_service_name(topic), RUN_INGRESS_MARKER)? != run_owned {
+        return Err(identity_error(topic, "its run ingress is changing"));
+    }
+    Ok(NetworkInjectors { total, run_owned })
+}
+
 /// Open-only check for an active graph run-gateway ingress bridge.
 /// Fails closed on a malformed or torn-down marker just like [`is_network_mirror`].
 // hot-path-alloc-ok-fn: cold admission and refusal text, never frame delivery.
@@ -342,7 +378,7 @@ pub(crate) fn is_run_ingress(
     topic: &str,
     wait: TeardownWait,
 ) -> TransportResult<bool> {
-    open_marker_presence_with(
+    marker_holders_with(
         node,
         &run_ingress_service_name(topic),
         topic,
@@ -350,6 +386,7 @@ pub(crate) fn is_run_ingress(
         wait.budget(),
         &mut |builder, verifier| builder.open_with_attributes(verifier),
     )
+    .map(|holders| holders > 0)
 }
 
 /// [`is_network_mirror`] with its teardown budget and its open of an existing
@@ -364,7 +401,7 @@ fn is_network_mirror_with(
         &AttributeVerifier,
     ) -> Result<MarkerService, EventOpenError>,
 ) -> TransportResult<bool> {
-    open_marker_presence_with(
+    marker_holders_with(
         node,
         &marker_service_name(topic),
         topic,
@@ -372,10 +409,11 @@ fn is_network_mirror_with(
         teardown,
         open,
     )
+    .map(|holders| holders > 0)
 }
 
 // hot-path-alloc-ok-fn: cold admission and refusal text, never frame delivery.
-fn open_marker_presence_with(
+fn marker_holders_with(
     node: &Node<CerService>,
     raw_name: &str,
     topic: &str,
@@ -385,7 +423,7 @@ fn open_marker_presence_with(
         MarkerBuilder,
         &AttributeVerifier,
     ) -> Result<MarkerService, EventOpenError>,
-) -> TransportResult<bool> {
+) -> TransportResult<usize> {
     let name = service_name_for(raw_name, topic, &identity_error)?;
     let verifier = verifier(topic, &identity_error)?;
     let opened = teardown.open(
@@ -402,8 +440,8 @@ fn open_marker_presence_with(
         |e| matches!(e, EventOpenError::IsMarkedForDestruction),
     );
     match opened {
-        Ok(service) => Ok(service.dynamic_config().number_of_notifiers() > 0),
-        Err(MarkerOpenError::Open(EventOpenError::DoesNotExist)) => Ok(false),
+        Ok(service) => Ok(service.dynamic_config().number_of_notifiers()),
+        Err(MarkerOpenError::Open(EventOpenError::DoesNotExist)) => Ok(0),
         Err(MarkerOpenError::Open(e)) => Err(malformed_error(
             name.as_str(),
             format!("opening it as the marker of topic '{topic}' failed with {e}"),

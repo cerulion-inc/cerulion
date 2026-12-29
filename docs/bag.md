@@ -1200,9 +1200,12 @@ That block is the renderer's own output for the manifest above it, kept in step
 by `bag_cmd::tests::the_bag_info_example_in_docs_bag_md_is_what_the_renderer_prints`.
 Two rows carry more than their tag when they have more to say: a `remote_mirror`
 names the origin robot or says `origin unavailable` if discovery found only
-the transport marker. An `attach_failed` carries the transport's own
-message: the tag alone does not distinguish two robots' mirrors, nor slot
-exhaustion from a service that vanished.
+the transport marker. It means that a mirror was seen, so the topic stays
+excluded for the rest of the recording. It does not say that the topic's current
+producer is a mirror. An `attach_failed` carries the message: the tap could not
+be opened, or it ended because the source of its frames could not be proven. In
+the second case the topic can also be listed as tapped, with the frames recorded
+before it ended.
 
 A bag with **no** manifest predates the manifest itself, and `bag info` says so
 explicitly: an absence of information, never a clean bill of health. A bag that

@@ -149,6 +149,9 @@ pub enum UntappedReason {
     /// another robot's data (the "one data source = one topic" decision,
     /// which `cerulion bag record --all` already honours by
     /// folding mirrors out of auto-selection).
+    ///
+    /// Final for the recording. It says that a mirror WAS seen, not that the
+    /// topic's current producer is one.
     RemoteMirror {
         /// The origin robot, or "origin unavailable" for a marker without attribution.
         robot: String,
@@ -163,7 +166,8 @@ pub enum UntappedReason {
     AppearedAfterBagCreation,
     /// The data-only tap could not be opened (slot exhaustion, a borrow budget
     /// below the recorder's floor, a service that vanished between the scan and
-    /// the open). Carries the transport's own message.
+    /// the open), or it was open and had to end because the topic's source could
+    /// not be proven. Carries the message.
     AttachFailed {
         /// The transport error, verbatim.
         error: String,

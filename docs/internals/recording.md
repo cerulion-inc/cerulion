@@ -296,27 +296,39 @@ by definition and must stay so:
   (`gather_mirror_provenance_checked`; an empty windowed listen is not
   evidence of absence), retried at arm time up to `MIRROR_GATHER_ATTEMPTS` ×
   `MIRROR_GATHER_WINDOW`; the retry cost is paid only on an incomplete gather.
-  Discovery also checks the transport marker before admitting a new topic.
+  Discovery also checks the transport marker before admitting a new topic
+  (`tap_source::mirror_seen`).
   A marker without attribution reports `remote_mirror` with origin unavailable.
   A marker read error reports `attach_failed` and leaves the tap slot free.
   A caller that chose the topics from its own incomplete gather keeps
   `Some(false)`, whatever the recorder's gather settles.
-- A discovered tap decides whose frames it records per publisher, never per
-  topic (`SourceTracker`): publishers change between drive passes, and a queue
-  can hold frames of one that already left. Each frame carries its publisher's
-  id. An id is attributed once, while that publisher is attached: the run's own
-  network ingress and local publishers are recorded, another robot's mirror is
-  not. The first local publisher makes the tap take a local observation lease,
-  held until after the subscriber drops, so no injector can replace it. A topic
-  with subscribers only takes no lease, which would refuse the ingress it waits
-  for. A frame whose attached publisher cannot be attributed yet is parked and
-  blocks the drain. One whose publisher left unattributed is dropped and counted
-  in `frames_lost`, because nothing can say it was not a mirror's. A publisher
-  that attaches, sends and leaves between two drains never connects to the tap,
-  so its frames do not arrive and are not counted.
-- A tap whose topic only a mirror produces releases its subscriber and its place
-  in the tap limit, and the topic leaves the known set. Discovery reopens the
-  same tap, with its channel, for the next producer.
+- **A discovered topic's source is decided once** (`tap_source::SourceGate`), and
+  a tap that ended is never reopened. A topic with subscribers only stays
+  undecided and holds no lease, which would refuse the ingress it waits for.
+  - A local publisher makes the tap take a local observation lease. The lease is
+    kept only if a publisher is still attached under it. It then refuses every
+    network mirror until the tap closes, and a local replacement still records.
+  - The run's own network ingress is recorded without a lease. A restarted
+    ingress is proven by its markers before its first frame is recorded, so that
+    frame is kept. Any other publisher in its place ends the tap: its frames
+    count as lost and the topic is a coverage gap.
+  - A network mirror ends the tap before anything is recorded, even with a local
+    publisher beside it.
+- **A mirror's frames are never recorded.** A queue can hold frames of a
+  publisher that already left, so each frame is checked against the publishers
+  proven so far. Under a lease the check stops once the queue was empty.
+- **Frames that are dropped are counted** in `frames_lost`: those of a publisher
+  that left before it was proven, those of a publisher that is not proven within
+  two seconds, and those queued when a tap ends. A frame known to be a mirror's
+  is not a loss. One pass discards at most one queue's worth per tap. An ending
+  tap reads that much once and then closes, so with several full publisher
+  queues its count is a lower bound. A publisher that attaches, sends and leaves
+  between two drains never connects to the tap, so its frames are not counted.
+- **An excluded mirror topic stays out for the rest of the recording**, even if a
+  local producer takes the name later. `remote_mirror` says that a mirror was
+  seen, not that the current producer is one. A warning names the topic, and the
+  tap gives its slot back: topics the tap limit refused are considered again.
+- A tap that recorded or lost a frame stays listed as tapped after it ends.
 - `all_channels_exact` is deprecated in place; readers consult `replay_grade`.
 - Replay's side of the contract: a recorded topic outside the bag's embedded
   graph marked `source: discovered` lands in the unmodelled class and is

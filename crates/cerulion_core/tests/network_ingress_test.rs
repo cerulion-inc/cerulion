@@ -723,6 +723,33 @@ fn run_gateway_ingress_carries_mirror_origin_and_refuses_local_source_lease() {
         .expect("releasing the run-gateway bridge clears the mirror marker");
 }
 
+#[test]
+fn network_injectors_tells_a_runs_ingress_from_a_mirror_beside_it() {
+    use cerulion_core::transport::mirror_origin::NetworkInjectors;
+    let (transport, topic) = setup_with_network("injectors");
+    let slice = MaxSliceLen::const_new(256);
+    let injectors = || {
+        let counts = transport
+            .network_injectors(&topic, cerulion_core::transport::TeardownWait::Bounded)
+            .unwrap();
+        let NetworkInjectors { total, run_owned } = counts;
+        (total, run_owned)
+    };
+    assert_eq!(injectors(), (0, 0));
+    transport
+        .register_run_ingress_topic(&topic, 1, slice)
+        .unwrap();
+    assert_eq!(injectors(), (1, 1));
+    let mirror = transport
+        .create_remote_ingress_injector(&topic, 1, slice)
+        .unwrap();
+    assert_eq!(injectors(), (2, 1));
+    transport.unregister_ingress_topic(&topic).unwrap();
+    assert_eq!(injectors(), (1, 0));
+    drop(mirror);
+    assert_eq!(injectors(), (0, 0));
+}
+
 /// Under the paired default (`LanAccess::Paired`), `register_run_ingress_topic`
 /// refuses unauthenticated LAN ingress (no frames cross into local SHM) while
 /// still retaining its native mirror-origin marker until teardown.

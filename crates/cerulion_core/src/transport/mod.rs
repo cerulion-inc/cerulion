@@ -4392,6 +4392,18 @@ impl TransportManager {
         mirror_origin::is_run_ingress(&self.node, topic, wait)
     }
 
+    /// How many network injectors are live on this topic, and how many of them
+    /// belong to a running graph's own ingress. The two checks above answer
+    /// separately, so they cannot tell a run's ingress from one that shares the
+    /// topic with a mirror.
+    pub fn network_injectors(
+        &self,
+        topic: &str,
+        wait: TeardownWait,
+    ) -> TransportResult<mirror_origin::NetworkInjectors> {
+        mirror_origin::network_injectors(&self.node, topic, wait)
+    }
+
     /// Hold an explicitly local observer's source local until its subscriber drops.
     /// Refuses a live network mirror; never starts a session or changes frame delivery.
     /// Marker listener quotas come from the native event configuration (default 16);

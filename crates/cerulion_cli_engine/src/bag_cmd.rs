@@ -3249,7 +3249,7 @@ fn untapped_detail(reason: &cerulion_bagd::UntappedReason) -> String {
     use cerulion_bagd::UntappedReason as R;
     match reason {
         R::RemoteMirror { robot } => format!(
-            "{} (robot {})",
+            "{} (mirror of robot {} seen, excluded for the rest of the recording)",
             reason.tag(),
             crate::topic_cmd::sanitize_display(robot)
         ),
@@ -11745,7 +11745,7 @@ mod tests {
         assert!(
             text.contains(
                 "by rule (not a coverage gap): /bagd/status [excluded_internal], /go2/lidar \
-                 [remote_mirror (robot go2)]"
+                 [remote_mirror (mirror of robot go2 seen, excluded for the rest of the recording)]"
             ),
             "BOTH exclusions by rule are still ACCOUNTED FOR, just not as gaps — and the mirror \
              names the robot it belongs to (F10): {text}"
@@ -12435,11 +12435,14 @@ mod tests {
         // The two mirrors are DISTINGUISHABLE — the whole point of the variant
         // carrying a robot at all.
         assert!(
-            text.contains("/go2/lidar [remote_mirror (robot go2)]"),
+            text.contains(
+                "/go2/lidar [remote_mirror (mirror of robot go2 seen, excluded for the rest of \
+                 the recording)]"
+            ),
             "{text}"
         );
         assert!(
-            text.contains("/spot/lidar [remote_mirror (robot spot)]"),
+            text.contains("/spot/lidar [remote_mirror (mirror of robot spot seen,"),
             "{text}"
         );
         // The transport's own message rides the GAP row, beside its topic.
