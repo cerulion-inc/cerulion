@@ -7,6 +7,7 @@ Run from the workspace root:
 """
 
 import json
+import math
 import os
 import socket
 import struct
@@ -64,6 +65,21 @@ class GlBackend(unittest.TestCase):
         ]
         for headless, system, environ, want in cases:
             self.assertEqual(world.gl_backend(headless, system, environ), want, (headless, system, environ))
+
+
+class ApplySetpoints(unittest.TestCase):
+    def test_a_frame_with_any_non_finite_position_is_refused_whole(self):
+        actuator = [2, 0, 3, 1]
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            ctrl = [0.25, -0.5, 1.0, 0.75]
+            self.assertFalse(world.apply_setpoints(ctrl, actuator, [(1, 0.4), (0, bad)]))
+            self.assertEqual(ctrl, [0.25, -0.5, 1.0, 0.75])
+
+    def test_a_frame_with_all_finite_positions_updates_each_joint(self):
+        ctrl = [0.25, -0.5, 1.0, 0.75]
+        actuator = [2, 0, 3, 1]
+        self.assertTrue(world.apply_setpoints(ctrl, actuator, [(1, 0.4), (3, -0.2)]))
+        self.assertEqual(ctrl, [0.4, -0.2, 1.0, 0.75])
 
 
 def read_exactly(sock, n):
@@ -154,6 +170,40 @@ class HeadlessRun(unittest.TestCase):
             self.assertGreaterEqual(len(images[slot]), 9, slot)
         self.assertAlmostEqual(pan[0], 0.0, places=3)
         self.assertAlmostEqual(pan[-1], 0.5, delta=0.02)
+        self.assertEqual(proc.returncode, 0)
+
+    def test_a_non_finite_setpoint_frame_is_refused_whole_in_the_worker_loop(self):
+        ours, theirs = socket.socketpair()
+        ours.settimeout(30)
+        proc = subprocess.Popen(
+            [sys.executable, "-B", "-I", "nodes/mujoco_world/worker/world.py", "--scene", "scene/kitchen.xml",
+             "--urdf", "body/robot.urdf", "--front-camera", "front", "--wrist-camera", "wrist_cam", "--headless"],
+            stdin=theirs, stdout=theirs, cwd=WORKSPACE)
+        theirs.close()
+        try:
+            kind, _ = read_frame(ours)
+            self.assertEqual(kind, "H")
+            # Finite setpoint for shoulder_pan (joint 0), followed by frames pairing
+            # NaN/+inf on joint 0 with a finite target on shoulder_lift (joint 1).
+            ours.sendall(b"\x0b\x00\x00\x00S\x01\x00" + struct.pack("<d", 0.5))
+            for bad in (float("nan"), float("inf")):
+                body = b"\x02\x00" + struct.pack("<d", bad) + b"\x01" + struct.pack("<d", 0.5)
+                ours.sendall(struct.pack("<IB", len(body) + 1, ord("S")) + body)
+            pan, lift = [], []
+            last_t = 0
+            while last_t < 1_500_000_000:
+                kind, body = read_frame(ours)
+                if kind == "J":
+                    last_t = struct.unpack_from("<Q", body)[0]
+                    pan.append(struct.unpack_from("<d", body, 9)[0])
+                    lift.append(struct.unpack_from("<d", body, 9 + 24)[0])
+        finally:
+            ours.close()
+            proc.wait(10)
+        self.assertTrue(math.isfinite(pan[-1]), pan[-1])
+        self.assertAlmostEqual(pan[-1], 0.5, delta=0.05)
+        self.assertTrue(math.isfinite(lift[-1]), lift[-1])
+        self.assertAlmostEqual(lift[-1], lift[0], delta=0.05)
         self.assertEqual(proc.returncode, 0)
 
 
