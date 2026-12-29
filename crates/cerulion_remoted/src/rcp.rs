@@ -113,10 +113,11 @@
 //! deadline or a second signal ends, a SIGKILL or a crash may end it with no
 //! line or `DELETE`. An `estop` over this plane reaches rcpd in its own
 //! stream when the stream can forward it, and starts this retrying delivery
-//! under the same engager generation only when the stream cannot forward it
-//! (a lost session, no upstream, a spent e-stop-in-flight bound, a full
-//! forward queue, a connect failure, an aborted stream or stopped outbound
-//! writer before sending, or a 4xx HTTP rejection from rcpd). A library host
+//! under the same engager generation only when the stream does not confirm
+//! forwarding with a 2xx response head (a lost session, no upstream, a spent
+//! e-stop-in-flight bound, a full forward queue, a connect or send error, a
+//! response-head timeout, an aborted stream or stopped outbound writer before
+//! a 2xx response head, or any non-2xx HTTP status from rcpd). A library host
 //! has no rcp link and refuses `engage-estop`.
 //!
 //! A request sent with rcpd's session id that rcpd answers with HTTP `404`
@@ -412,15 +413,15 @@ const ESTOP_QUEUE_FULL_PENDING: &str =
     "refused: this rcp stream's forward queue is full; the robot's ops e-stop is engaged and \
      delivery to rcpd is pending";
 
-/// The error message of an `estop` that failed before reaching rcpd (connect
-/// error or pre-send timeout) when the retrying ops delivery to rcpd is
-/// pending.
-const ESTOP_CONNECT_FAILED_PENDING: &str =
-    "rcpd could not be reached on this stream; the robot's ops e-stop is engaged and delivery to \
-     rcpd is pending";
+/// The error message of an `estop` that received no response head from rcpd
+/// (connect failure, send/connection drop, or head timeout) when the retrying
+/// ops delivery to rcpd is pending.
+const ESTOP_FORWARD_FAILED_PENDING: &str =
+    "rcpd did not answer this estop on this stream; the robot's ops e-stop is engaged and \
+     delivery to rcpd is pending";
 
-/// The error message of an `estop` rejected by rcpd with a 4xx HTTP status
-/// before tool dispatch when the retrying ops delivery to rcpd is pending.
+/// The error message of an `estop` answered by rcpd with a non-2xx HTTP status
+/// (4xx or 5xx) when the retrying ops delivery to rcpd is pending.
 const ESTOP_HTTP_REJECTED_PENDING: &str =
     "rcpd rejected this estop on this stream; the robot's ops e-stop is engaged and delivery to \
      rcpd is pending";
@@ -1504,7 +1505,7 @@ enum FallbackStatus {
 
 /// Ensures an authorized rcp-plane `estop` that engaged the ops latch starts
 /// the retrying ops delivery if its stream drops, aborts, or stops before
-/// sending the HTTP request to `rcpd`.
+/// `rcpd` answers with a 2xx response head.
 struct EstopFallbackGuard {
     plane: Arc<RcpPlane>,
     device_key: [u8; 32],
@@ -2240,65 +2241,55 @@ async fn forward(
     };
     let sent_session = upstream.session_id().is_some();
     let canonical = Bytes::from(canonical);
-    let head = {
-        let estop_fallback = &mut estop_fallback;
-        let check = &check;
-        let upstream = &upstream;
-        let id = &id;
-        let method = &method;
-        let canonical = &canonical;
-        let admitted_lease = &admitted_lease;
-        async move {
-            let mut sender = connect::<Full<Bytes>>(upstream.addr)
-                .await
-                .map_err(NoHead::BeforeSend)?;
-            #[cfg(any(test, feature = "test-seam"))]
-            check.plane.after_connect_for_test(id.as_ref()).await;
-            let lease_headers = check
-                .evaluate(class, method, canonical, estop_gen, admitted_lease.as_ref())
-                .map_err(NoHead::Refused)?;
-            let mut builder = upstream
-                .request(Method::POST, "application/json, text/event-stream")
-                .header(CONTENT_TYPE, "application/json");
-            if let Some((epoch, seq)) = estop_gen {
-                if epoch != 0 {
-                    builder = builder.header(ESTOP_GEN_HEADER, format_estop_gen(epoch, seq));
-                }
+    let head = async {
+        let mut sender = connect::<Full<Bytes>>(upstream.addr)
+            .await
+            .map_err(NoHead::Failed)?;
+        #[cfg(any(test, feature = "test-seam"))]
+        check.plane.after_connect_for_test(id.as_ref()).await;
+        let lease_headers = check
+            .evaluate(
+                class,
+                &method,
+                &canonical,
+                estop_gen,
+                admitted_lease.as_ref(),
+            )
+            .map_err(NoHead::Refused)?;
+        let mut builder = upstream
+            .request(Method::POST, "application/json, text/event-stream")
+            .header(CONTENT_TYPE, "application/json");
+        if let Some((epoch, seq)) = estop_gen {
+            if epoch != 0 {
+                builder = builder.header(ESTOP_GEN_HEADER, format_estop_gen(epoch, seq));
             }
-            match lease_headers {
-                Some(RcpLeaseHeaders::Active {
-                    lease_id,
-                    fencing_token,
-                    remaining_ms,
-                }) => {
-                    builder = builder
-                        .header(LEASE_ID_HEADER, lease_id)
-                        .header(FENCING_TOKEN_HEADER, fencing_token.to_string())
-                        .header(LEASE_REMAINING_MS_HEADER, remaining_ms.to_string());
-                }
-                Some(RcpLeaseHeaders::Clear { high_water_token }) => {
-                    builder = builder.header(LEASE_CLEAR_GEN_HEADER, high_water_token.to_string());
-                }
-                Some(RcpLeaseHeaders::Blocked { reason }) => {
-                    builder = builder.header(LEASE_BLOCKED_HEADER, reason);
-                }
-                None => {}
-            }
-            let request = builder
-                .body(Full::new(canonical.clone()))
-                .map_err(|e| NoHead::BeforeSend(format!("cannot build the rcpd request: {e}")))?;
-            // Disarm the drop-fallback guard immediately before handing the
-            // HTTP request to hyper: once bytes may reach rcpd, only a
-            // definite pre-dispatch HTTP rejection (4xx) triggers fallback,
-            // preserving single delivery on healthy or ambiguous sends.
-            if let Some(guard) = estop_fallback.as_mut() {
-                guard.disarm();
-            }
-            sender
-                .send_request(request)
-                .await
-                .map_err(|e| NoHead::AfterSend(format!("rcpd request failed: {e}")))
         }
+        match lease_headers {
+            Some(RcpLeaseHeaders::Active {
+                lease_id,
+                fencing_token,
+                remaining_ms,
+            }) => {
+                builder = builder
+                    .header(LEASE_ID_HEADER, lease_id)
+                    .header(FENCING_TOKEN_HEADER, fencing_token.to_string())
+                    .header(LEASE_REMAINING_MS_HEADER, remaining_ms.to_string());
+            }
+            Some(RcpLeaseHeaders::Clear { high_water_token }) => {
+                builder = builder.header(LEASE_CLEAR_GEN_HEADER, high_water_token.to_string());
+            }
+            Some(RcpLeaseHeaders::Blocked { reason }) => {
+                builder = builder.header(LEASE_BLOCKED_HEADER, reason);
+            }
+            None => {}
+        }
+        let request = builder
+            .body(Full::new(canonical.clone()))
+            .map_err(|e| NoHead::Failed(format!("cannot build the rcpd request: {e}")))?;
+        sender
+            .send_request(request)
+            .await
+            .map_err(|e| NoHead::Failed(format!("rcpd request failed: {e}")))
     };
     let head = tokio::time::timeout(upstream.head_timeout, head).await;
     drop(head_in);
@@ -2317,11 +2308,11 @@ async fn forward(
             }
             return None;
         }
-        Ok(Err(NoHead::BeforeSend(reason))) => {
+        Ok(Err(NoHead::Failed(reason))) => {
             let (code, text) = if let Some(mut guard) = estop_fallback.take() {
                 estop_fallback_reply(
                     guard.trigger(),
-                    ESTOP_CONNECT_FAILED_PENDING,
+                    ESTOP_FORWARD_FAILED_PENDING,
                     "rcpd did not answer this request",
                 )
             } else {
@@ -2330,18 +2321,15 @@ async fn forward(
             fail(reason, code, text).await;
             return None;
         }
-        Ok(Err(NoHead::AfterSend(reason))) => {
-            fail(reason, UPSTREAM_CODE, "rcpd did not answer this request").await;
-            return None;
-        }
         Err(_) => {
-            let (code, text) = match estop_fallback.take() {
-                Some(mut guard) if guard.armed => estop_fallback_reply(
+            let (code, text) = if let Some(mut guard) = estop_fallback.take() {
+                estop_fallback_reply(
                     guard.trigger(),
-                    ESTOP_CONNECT_FAILED_PENDING,
+                    ESTOP_FORWARD_FAILED_PENDING,
                     "rcpd did not answer this request",
-                ),
-                _ => (UPSTREAM_CODE, "rcpd did not answer this request"),
+                )
+            } else {
+                (UPSTREAM_CODE, "rcpd did not answer this request")
             };
             fail(
                 format!(
@@ -2366,11 +2354,20 @@ async fn forward(
     }
     let status = response.status();
     if status == StatusCode::ACCEPTED {
+        if let Some(guard) = estop_fallback.as_mut() {
+            guard.disarm();
+        }
         return None;
     }
     if status == StatusCode::NOT_FOUND && sent_session {
         tracing::warn!("cerulion_remoted: rcpd answered HTTP 404 for the rcp stream's MCP session");
-        let (code, text) = if class == RcpClass::Estop {
+        let (code, text) = if let Some(mut guard) = estop_fallback.take() {
+            estop_fallback_reply(
+                guard.trigger(),
+                ESTOP_SESSION_LOST_PENDING,
+                ESTOP_SESSION_LOST,
+            )
+        } else if class == RcpClass::Estop {
             let status = estop_gen.map_or(FallbackStatus::Unavailable, |(_, seq)| {
                 check.plane.deliver_estop_fallback(&check.device_key, seq)
             });
@@ -2383,12 +2380,13 @@ async fn forward(
         return None;
     }
     if !status.is_success() {
-        let (code, text) = if class == RcpClass::Estop && status.is_client_error() {
-            // 4xx statuses (such as 401 after a token rotation or 400/403/404)
-            // are returned by rcpd's HTTP/MCP transport layer before tool
-            // dispatch, so starting fallback cannot double-deliver. 5xx
-            // statuses are left without fallback because rcpd may have
-            // dispatched the estop before failing.
+        let (code, text) = if let Some(mut guard) = estop_fallback.take() {
+            estop_fallback_reply(
+                guard.trigger(),
+                ESTOP_HTTP_REJECTED_PENDING,
+                "rcpd did not answer this request",
+            )
+        } else if class == RcpClass::Estop {
             let status = estop_gen.map_or(FallbackStatus::Unavailable, |(_, seq)| {
                 check.plane.deliver_estop_fallback(&check.device_key, seq)
             });
@@ -2402,6 +2400,11 @@ async fn forward(
         };
         fail(format!("rcpd answered HTTP {status}"), code, text).await;
         return None;
+    }
+    // rcpd accepted the request with a 2xx response head: disarm fallback so
+    // a healthy forwarded estop is delivered once.
+    if let Some(guard) = estop_fallback.as_mut() {
+        guard.disarm();
     }
     let head_timeout = upstream.head_timeout;
     let persist = (class == RcpClass::Estop)
@@ -2421,12 +2424,8 @@ async fn forward(
 enum NoHead {
     /// The checks just before the send refused the request; the reply text.
     Refused(String),
-    /// Failed before sending the HTTP request to rcpd (connect or request
-    /// construction).
-    BeforeSend(String),
-    /// Failed while sending or waiting for the response after handing the
-    /// request to hyper.
-    AfterSend(String),
+    /// rcpd could not be reached or failed the request.
+    Failed(String),
 }
 
 fn header_text(response: &Response<Incoming>, name: &str) -> Option<String> {
