@@ -51,12 +51,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cerud::receipt::{args_digest, Receipt, ReceiptLog, ReceiptOutcome};
 use cerud::CerudError;
-use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool, ToolAnnotations};
+use rmcp::model::{CallToolResult, ContentBlock, JsonObject, MetaObject, Tool, ToolAnnotations};
 use serde_json::{json, Value};
 
+use crate::body::DESCRIBE_ROBOT;
 use crate::journal::{Journal, JournalError, MAX_CALL_JSON_BYTES};
 use crate::manifest::{EstopClear, SafetyClass, ToolSpec};
-use crate::{Rcp, RcpdError};
+use crate::{BodyView, Rcp, RcpdError};
 
 /// The built-in emergency stop tool.
 pub const ESTOP_TOOL: &str = "estop";
@@ -399,6 +400,7 @@ pub struct ToolHost {
     estop_clear: EstopClear,
     /// Which RCP version this host serves.
     rcp: Rcp,
+    body: Option<Arc<BodyView>>,
     /// Held while the latch file, intent receipt, and journal urgent queue
     /// change together. Never blocks a fresh `estop` from closing `latch`.
     latch_io: Mutex<()>,
@@ -566,6 +568,7 @@ impl ToolHost {
             call_lock: tokio::sync::Mutex::new(()),
             estop_clear: EstopClear::Agent,
             rcp: Rcp::V1,
+            body: None,
             latch_io: Mutex::new(()),
             remote_gen: Mutex::new(RemoteEstopEpoch::default()),
             needs_local_clear: AtomicU64::new(0),
@@ -645,6 +648,18 @@ impl ToolHost {
         self.rcp
     }
 
+    /// Attach the Body loaded from the manifest.
+    #[must_use]
+    pub fn with_body(mut self, body: Option<Arc<BodyView>>) -> Self {
+        self.body = body;
+        self
+    }
+
+    /// The shared Body, exposed only under RCP 2.
+    pub fn body(&self) -> Option<&BodyView> {
+        self.body.as_deref().filter(|_| self.rcp.is_v2())
+    }
+
     /// The handle for state reads.
     pub fn journal(&self) -> &Journal {
         &self.journal
@@ -688,7 +703,7 @@ impl ToolHost {
     }
 
     /// `tools/list`: the manifest's tools, then `estop`, then `estop_clear`
-    /// under `limits.estop_clear: agent`.
+    /// under `limits.estop_clear: agent`, then `describe_robot` if a Body is served.
     pub fn list(&self) -> Vec<Tool> {
         let mut out: Vec<Tool> = self.tools.iter().map(manifest_tool).collect();
         let estop = estop_schema().as_object().cloned().unwrap_or_default();
@@ -722,6 +737,17 @@ impl ToolHost {
                 .annotate(builtin_annotations().destructive(true)),
             );
         }
+        if self.body().is_some() {
+            let schema = json!({"type":"object","properties":{},"additionalProperties":false});
+            out.push(
+                Tool::new(
+                    DESCRIBE_ROBOT,
+                    "Read the declared Robot card and URDF as a Body document.",
+                    Arc::new(schema.as_object().cloned().unwrap_or_default()),
+                )
+                .annotate(safety_annotations(SafetyClass::Read).idempotent(true)),
+            );
+        }
         out
     }
 
@@ -736,6 +762,26 @@ impl ToolHost {
         }
         let args_value = Value::Object(args.clone());
         let digest = args_digest(&args_value);
+        if let (DESCRIBE_ROBOT, Some(body)) = (name, self.body()) {
+            if !args.is_empty() {
+                let receipt =
+                    self.record(name, &digest, ReceiptOutcome::Error("invalid_args".into()));
+                return refusal(
+                    "invalid_args",
+                    "describe_robot takes no arguments",
+                    receipt.as_ref(),
+                    Value::Null,
+                );
+            }
+            let receipt = self.record(name, &digest, ReceiptOutcome::Ok);
+            let mut result =
+                CallToolResult::success(vec![ContentBlock::text(body.body_json().to_string())]);
+            result.meta = Some(MetaObject(JsonObject::from_iter([(
+                "receipt".into(),
+                json!(receipt.as_ref().map(receipt_json)),
+            )])));
+            return result;
+        }
         let Some(spec) = self.tools.iter().find(|t| t.name == name) else {
             let verb = if valid_tool_name(name) {
                 name
@@ -745,11 +791,12 @@ impl ToolHost {
             let receipt = self.record(verb, &digest, ReceiptOutcome::Denied);
             return refusal(
                 "not_in_manifest",
-                match self.estop_clear {
-                    EstopClear::Agent => {
+                match (self.body().is_some(), self.estop_clear) {
+                    (true, _) => "no such tool: see tools/list for available tools",
+                    (false, EstopClear::Agent) => {
                         "no such tool: only the manifest's tools, estop and estop_clear exist"
                     }
-                    EstopClear::Operator => {
+                    (false, EstopClear::Operator) => {
                         "no such tool: only the manifest's tools and estop exist"
                     }
                 },
@@ -761,6 +808,15 @@ impl ToolHost {
         if let Err(reason) = crate::schema::validate(&spec.input_schema, &args) {
             let receipt = self.record(name, &digest, ReceiptOutcome::Error("invalid_args".into()));
             return refusal("invalid_args", &reason, receipt.as_ref(), class);
+        }
+        if self.body().is_some() && spec.safety_class.is_mutating() {
+            let receipt = self.record(name, &digest, ReceiptOutcome::Denied);
+            return refusal(
+                "limits_missing",
+                "the manifest tool has no binding to the Body limits",
+                receipt.as_ref(),
+                class,
+            );
         }
         let remote_scope = if crate::caller::remote().is_some() {
             match self.journal.remote_scope() {

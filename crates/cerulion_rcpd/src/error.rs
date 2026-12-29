@@ -25,6 +25,14 @@ pub enum RcpdError {
         /// The parser's explanation.
         reason: String,
     },
+    /// A Body manifest section or source could not be loaded.
+    #[error("Body {path:?}: {reason}")]
+    Body {
+        /// The manifest or source that failed.
+        path: PathBuf,
+        /// One-line explanation of the failure.
+        reason: String,
+    },
     /// The graph YAML named by the manifest could not be read.
     #[error("cannot read graph {}: {source}", path.display())]
     GraphRead {

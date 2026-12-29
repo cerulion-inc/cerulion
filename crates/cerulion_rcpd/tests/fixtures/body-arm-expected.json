@@ -1,0 +1,20 @@
+{
+  "schema": "rcp.body/1",
+  "identity": {"make": "Example", "model": "Arm", "serial": "unknown", "hardware_revision": "unknown", "firmware": "unknown"},
+  "embodiment": "arm",
+  "signature": "absent",
+  "confirmation": {"status": "unconfirmed", "fingerprint": "5dec745b7c65b755fba466bd2d33b199abfccaab803770beafd18b5cc9a8ad46"},
+  "joints": [
+    {"name": "shoulder", "group": "arm", "kind": "revolute", "position": {"lower": -1.25, "upper": 1.5, "unit": "rad"}, "speed": {"max": 2.0, "unit": "rad/s"}, "effort": {"max": 3.0, "unit": "N*m"}},
+    {"name": "elbow", "group": "arm", "kind": "revolute", "position": {"lower": 0.0, "upper": 2.5, "unit": "rad"}, "speed": {"max": 1.0, "unit": "rad/s"}, "effort": {"max": 1.5, "unit": "N*m"}},
+    {"name": "gripper", "group": "gripper", "kind": "prismatic", "position": {"lower": 0.001, "upper": 0.04, "unit": "m"}, "speed": {"max": 0.05, "unit": "m/s"}, "effort": {"max": 8.0, "unit": "N"}}
+  ],
+  "limits": {"complete": true, "missing": []},
+  "sensors": [{"name": "front", "kind": "camera", "available": false}, {"name": "wrist", "kind": "camera", "available": false}],
+  "sources": [
+    {"role": "robot_card", "path": "body/robot-card.yaml", "sha256": "5ed5a5ba57d9c4f476d610d46d4407a751b7d3a2b7cb12926c59d7183730e175"},
+    {"role": "urdf", "path": "body/robot.urdf", "sha256": "7e3989dc330db1e66c05a709ecdd3eb96299fc0f83f6b663a236ddf6e5980ec2"}
+  ],
+  "differences": [],
+  "unavailable": ["identity.serial", "identity.hardware_revision", "identity.firmware"]
+}

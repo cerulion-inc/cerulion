@@ -1,0 +1,14 @@
+schema: rcp.card/1
+identity:
+  make: Example
+  model: Arm
+  serial: unknown
+  hardware_revision: unknown
+  firmware: unknown
+embodiment: arm
+groups:
+  arm: [elbow, shoulder]
+  gripper: [gripper]
+sensors:
+  - {name: front, kind: camera}
+  - {name: wrist, kind: camera}

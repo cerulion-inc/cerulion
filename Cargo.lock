@@ -1730,6 +1730,7 @@ dependencies = [
  "native_ros2_messages",
  "rcgen",
  "rmcp",
+ "roxmltree",
  "rustls",
  "rustls-platform-verifier",
  "serde",
