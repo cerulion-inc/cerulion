@@ -42,6 +42,7 @@ pub(crate) struct Driver {
     commands: CerulionSubscriber,
     outcomes: CerulionPublisher,
     observations: CerulionPublisher,
+    pub(crate) command_topic: String,
     pub(crate) observation_topic: String,
     seen: VecDeque<String>,
     seq: u64,
@@ -167,6 +168,7 @@ impl Rig {
             commands: mgr.create_subscriber(&loaded.journal.calls_topic).unwrap(),
             outcomes: publisher(&loaded.journal.results_topic),
             observations: publisher(&loaded.driver.as_ref().unwrap().observation_topic),
+            command_topic: loaded.journal.calls_topic.clone(),
             observation_topic: loaded.driver.as_ref().unwrap().observation_topic.clone(),
             seen: VecDeque::new(),
             seq: 11,
@@ -224,6 +226,11 @@ impl Rig {
         )
         .await;
         let body: Value = serde_json::from_str(&reply.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(
+            reply.is_error == Some(true),
+            body.get("error").is_some(),
+            "{name}: {body}"
+        );
         body["error"]["code"].as_str().unwrap_or("ok").to_owned()
     }
 
@@ -495,6 +502,11 @@ async fn arm_tools_exist_only_for_an_arm_body_under_rcp_2() {
             Rcp::V2,
             vec!["estop", "estop_clear", "describe_robot"],
         ),
+        (
+            CARD,
+            Rcp::V2,
+            vec!["estop", "estop_clear", "describe_robot"],
+        ),
         (CARD, Rcp::V1, vec!["estop", "estop_clear"]),
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -507,6 +519,7 @@ async fn arm_tools_exist_only_for_an_arm_body_under_rcp_2() {
         assert_eq!(names, listed);
         for name in ["state", "hold", "move_joints"] {
             let reply = host.call(name, None).await;
+            assert_eq!(reply.is_error, Some(true), "{name}");
             let body: Value =
                 serde_json::from_str(&reply.content[0].as_text().unwrap().text).unwrap();
             assert_eq!(body["error"]["code"], "not_in_manifest", "{name}");
@@ -797,7 +810,8 @@ async fn estop_clear_refuses_without_a_fresh_synchronized_stop() {
     let stale = "no driver observation received in the last second";
     // Nothing observed yet.
     let mut rig = Rig::start(CARD, URDF, false, true).await;
-    let (_, reply) = call(&rig.client, "estop_clear", json!({})).await;
+    let (error, reply) = call(&rig.client, "estop_clear", json!({})).await;
+    assert!(error);
     assert_eq!(
         reply["error"],
         json!({"code":"source_stale","message":stale})
@@ -805,14 +819,16 @@ async fn estop_clear_refuses_without_a_fresh_synchronized_stop() {
     // An observation older than one second.
     rig.observe(1, true).await;
     tokio::time::sleep(Duration::from_millis(1100)).await;
-    let (_, reply) = call(&rig.client, "estop_clear", json!({})).await;
+    let (error, reply) = call(&rig.client, "estop_clear", json!({})).await;
+    assert!(error);
     assert_eq!(
         reply["error"],
         json!({"code":"source_stale","message":stale})
     );
     // The driver's stop is open while the daemon's is closed.
     rig.observe(1, false).await;
-    let (_, reply) = call(&rig.client, "estop_clear", json!({})).await;
+    let (error, reply) = call(&rig.client, "estop_clear", json!({})).await;
+    assert!(error);
     assert_eq!(
         reply["error"],
         json!({"code":"estopped",
@@ -847,7 +863,8 @@ async fn estop_clear_is_overtaken_by_a_newer_stop() {
         }
     );
     rig.observe(0, true).await;
-    let (_, reply) = call(&rig.client, "estop_clear", json!({})).await;
+    let (error, reply) = call(&rig.client, "estop_clear", json!({})).await;
+    assert!(error);
     assert_eq!(reply["error"], overtaken);
     assert!(rig.driver.quiet_for(Duration::from_millis(100)).await);
     assert_eq!(rig.stages("estop_clear"), ["denied"]);
@@ -1057,4 +1074,48 @@ async fn a_hold_cancelled_after_dispatch_still_records_its_outcome() {
     .await
     .unwrap();
     assert!(rig.driver.quiet_for(Duration::from_millis(100)).await);
+}
+
+#[tokio::test]
+async fn a_remote_estop_reaches_the_driver_while_its_command_topic_is_excluded() {
+    // docs/rcp.md, Arm driver tools: emergency-stop operations remain
+    // available independently of network scope, while remote `hold` and
+    // `estop_clear` are refused `local_only` when the command topic is
+    // excluded.
+    let mut rig = Rig::start(CARD, URDF, false, false).await;
+    rig.observe(0, false).await;
+    let _excluded = rig
+        .manager
+        .exclude_remote_topic(&rig.driver.command_topic)
+        .unwrap();
+    assert_eq!(rig.remote("hold", json!({})).await, "local_only");
+    rig.latch.store(true, Ordering::SeqCst);
+    rig.observe(1, true).await;
+    assert_eq!(rig.remote("estop_clear", json!({})).await, "local_only");
+    assert!(rig.driver.quiet_for(Duration::from_millis(50)).await);
+
+    let (stopped, frame) = tokio::join!(
+        cerulion_rcpd::caller::scope(
+            "iroh:arm-oracle".into(),
+            rig.host.call(
+                "estop",
+                Some(json!({"reason": "scope"}).as_object().unwrap().clone()),
+            ),
+        ),
+        async {
+            let frame = rig.driver.next().await;
+            rig.driver.outcome(&frame, "completed", None, true, 2);
+            frame
+        }
+    );
+    assert_ne!(stopped.is_error, Some(true));
+    let body: Value = serde_json::from_str(&stopped.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(body["outcome"], "completed");
+    assert_eq!(body["estopped"], true);
+    assert_eq!(body["graph_acknowledged"], true);
+    assert_eq!(frame["tool"], "estop");
+    assert_eq!(frame["caller"], "iroh:arm-oracle");
+    assert_eq!(rig.stages("hold"), ["denied"]);
+    assert_eq!(rig.stages("estop_clear"), ["denied"]);
+    assert_eq!(rig.stages("estop"), ["intent", "ok"]);
 }

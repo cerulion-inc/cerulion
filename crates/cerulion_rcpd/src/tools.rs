@@ -560,8 +560,10 @@ impl ToolHost {
         self.body.as_deref().filter(|_| self.rcp.is_v2())
     }
 
+    /// The arm Body when the host also has a driver to serve its tools.
     fn arm_body(&self) -> Option<&BodyView> {
-        self.body().filter(|body| body.is_arm())
+        self.body()
+            .filter(|body| body.is_arm() && self.journal.has_driver())
     }
 
     /// The handle for state reads.
@@ -1548,5 +1550,140 @@ mod tests {
         let seen = h.stops.engages.load(Ordering::SeqCst);
         let (_, was) = h.open_latch("d", seen).result.expect("clear");
         assert!(was && !h.estopped() && latch_path(&r).exists());
+    }
+
+    /// Hold a mutex on a dedicated OS thread so the tokio runtime never blocks
+    /// on it; dropping the guard always releases the lock and joins the thread.
+    struct HoldMutex {
+        release: Option<std::sync::mpsc::Sender<()>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl HoldMutex {
+        fn lock<T: Send + 'static>(mutex: Arc<std::sync::Mutex<T>>) -> Self {
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                let _guard = mutex.lock().expect("lock");
+                let _ = locked_tx.send(());
+                let _ = release_rx.recv();
+            });
+            locked_rx.recv().expect("helper acquired lock");
+            Self {
+                release: Some(release_tx),
+                thread: Some(thread),
+            }
+        }
+
+        fn release(mut self) {
+            drop(self.release.take());
+            if let Some(thread) = self.thread.take() {
+                thread.join().expect("helper exited");
+            }
+        }
+    }
+
+    impl Drop for HoldMutex {
+        fn drop(&mut self) {
+            drop(self.release.take());
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hold_and_estop_publish_before_writing_their_intent_receipt() {
+        // docs/rcp.md, Arm driver tools: `hold` and `estop` publish first and
+        // write their intent receipt right after. Holding the receipt log
+        // mutex from a helper thread proves the command reaches the transport
+        // before the receipt write runs.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (host, mgr, commands) = arm_host("publish_before_intent", dir.path());
+        let outcomes = commands.replace("/commands", "/outcomes");
+        let commands_sub = mgr.create_subscriber(&commands).expect("commands sub");
+        let mut outcomes_pub = mgr
+            .create_publisher_simple(&outcomes, cerulion_core::wire::MaxSliceLen::const_new(4096))
+            .expect("outcomes pub");
+        let log_path = dir.path().join("log.jsonl");
+
+        for (tool, latched, generation) in [("hold", false, 0u64), (ESTOP_TOOL, true, 1u64)] {
+            let before_count = cerud::receipt::read_all(&log_path)
+                .unwrap_or_default()
+                .len();
+            let held = HoldMutex::lock(host.receipts.0.clone());
+            let h = host.clone();
+            let name = tool.to_owned();
+            let call_task = tokio::spawn(async move { h.call_mcp(name, None, || false).await });
+
+            let frame = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let mut got = None;
+                    commands_sub
+                        .try_receive(|m| {
+                            let text = RosString::build_reader(m.payload())
+                                .data()
+                                .expect("utf-8")
+                                .to_owned();
+                            got = Some(serde_json::from_str::<serde_json::Value>(&text).unwrap());
+                        })
+                        .expect("receive");
+                    if let Some(frame) = got {
+                        return frame;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("command must publish while the receipt log mutex is held");
+            assert_eq!(frame["tool"], tool);
+            assert_eq!(
+                cerud::receipt::read_all(&log_path)
+                    .unwrap_or_default()
+                    .len(),
+                before_count,
+                "{tool}: intent receipt must not exist while the log mutex is held"
+            );
+
+            held.release();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let entries = cerud::receipt::read_all(&log_path).unwrap_or_default();
+                    if entries.len() > before_count {
+                        let newest = &entries[before_count];
+                        assert_eq!(newest.verb, tool);
+                        assert_eq!(newest.outcome, cerud::receipt::ReceiptOutcome::Intent);
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("intent receipt must be written after releasing the receipt log mutex");
+
+            let outcome = serde_json::json!({
+                "call_id": frame["call_id"],
+                "outcome": "completed",
+                "observation_seq": 1,
+                "stop": {"latched": latched, "generation": generation, "motion": "stopped"},
+            })
+            .to_string();
+            let mut proxy = outcomes_pub.loan_proxy::<RosString>().expect("loan");
+            proxy.set_data(&outcome).expect("set");
+            drop(proxy);
+
+            let reply = tokio::time::timeout(Duration::from_secs(5), call_task)
+                .await
+                .expect("call completed")
+                .expect("task joined");
+            assert_ne!(reply.is_error, Some(true), "{tool}");
+            let stages: Vec<String> = cerud::receipt::read_all(&log_path)
+                .expect("receipts")
+                .into_iter()
+                .skip(before_count)
+                .map(|r| format!("{}:{:?}", r.verb, r.outcome))
+                .collect();
+            assert_eq!(stages, [format!("{tool}:Intent"), format!("{tool}:Ok")]);
+        }
     }
 }

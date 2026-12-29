@@ -737,7 +737,8 @@ an eye topic. Unknown `driver` keys are refused. A driver needs an arm Body
 (a card with `embodiment: arm`): without one the daemon refuses to start,
 because no limit check could apply to its commands. RCP 1 rejects `driver`.
 
-An arm Body adds `state {}` and `hold {}`. `state` reads the newest driver
+An arm Body with a `driver` adds `state {}` and `hold {}`; without a `driver`
+they are neither listed nor served. `state` reads the newest driver
 observation as JSON, even while stopped, or returns `source_stale` if none
 has arrived. A remote caller reads an observation only when its producer
 admitted remote access when it was captured and its topic admits remote
@@ -769,4 +770,14 @@ observed stop generation and opens the daemon's latch only after the driver
 acknowledges that generation and the terminal receipt is durable. A newer
 stop wins, even one that engages while the clear waits to be published: that
 clear returns `estop_overtaken` and publishes nothing. The latch file stays
-on disk.
+on disk. Remote `hold` and `estop_clear` calls respect network scope
+(`local_only` when excluded), while `estop` remains available independently
+of network scope.
+
+The `cerulion_rcp` codec refuses any malformed command frame, a malformed
+`estop` included, and does not enforce a driver's fault response. A driver
+must therefore latch its stop and halt on any command frame it cannot read;
+`examples/rcp_so101/nodes/so101_driver` advances its stop generation, freezes
+to its last measured pose, preempts any active move with reason
+`command_unreadable`, and rejects the command with `command_unreadable` when
+an unambiguous `call_id` can still be read from a JSON object.
