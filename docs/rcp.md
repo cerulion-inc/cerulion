@@ -857,6 +857,13 @@ on disk. Remote `hold` and `estop_clear` calls respect network scope
 (`local_only` when excluded), while `estop` remains available independently
 of network scope.
 
+`hold` stays lease-free in `cerulion-rcpd` because it only stops motion: the
+daemon does not check control leases or fencing tokens on `hold`, while still
+enforcing its e-stop latch and remote network scope (`local_only` when
+excluded). Over `cerulion-remoted`, `hold` is classified as `Act`, so
+`cerulion-remoted` enforces `Act` access scope and the ops e-stop latch while
+forwarding lease headers rather than refusing on lease state.
+
 On a driver's observation and outcome topics, `cerulion-rcpd` accepts frames
 only from live, named publishers and drops frames from `cerulion_bag_play`,
 any node whose name begins with `cerulion_replay_`, any unnamed publisher, or
