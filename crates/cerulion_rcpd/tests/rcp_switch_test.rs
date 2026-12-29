@@ -483,6 +483,7 @@ fn invalid_body_refuses_on_one_stderr_line_before_starting() {
 }
 
 #[test]
+#[serial]
 fn body_path_validation_rejects_rooted_or_prefixed_windows_paths() {
     let dir = tempfile::tempdir().unwrap();
     let manifest = dir.path().join("rcp.yaml");
