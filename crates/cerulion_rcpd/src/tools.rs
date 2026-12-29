@@ -2771,4 +2771,101 @@ mod tests {
         );
         assert!(!host.stops.overtake(1, 0));
     }
+    /// Run an already-open driver clear and call `interfere` after its first
+    /// receipt, while the clear waits for `latch_io`. Returns the error code,
+    /// if any, and the clear's receipt stages.
+    async fn interfere_with_open_clear<F, Fut>(
+        host: &Arc<ToolHost>,
+        dir: &Path,
+        generation: Option<crate::caller::EstopGeneration>,
+        interfere: F,
+    ) -> (Option<String>, Vec<String>)
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let log = dir.join("log.jsonl");
+        let stages = || -> Vec<String> {
+            cerud::receipt::read_all(&log)
+                .unwrap_or_default()
+                .iter()
+                .filter(|r| r.verb == ESTOP_CLEAR_TOOL)
+                .map(|r| format!("{:?}", r.outcome))
+                .collect()
+        };
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = Arc::clone(host);
+        let holder = std::thread::spawn(move || {
+            let _io = holder.latch_io.lock().expect("latch_io");
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().expect("holder acquired latch_io");
+        let h = Arc::clone(host);
+        let clear = tokio::spawn(async move {
+            let call = h.driver_clear(String::new(), "d".into(), None, None);
+            match generation {
+                Some(generation) => crate::caller::estop_gen_scope(generation, call).await,
+                None => call.await,
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while stages().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the clear writes a receipt before it commits");
+        interfere().await;
+        drop(release_tx);
+        holder.join().expect("holder");
+        let reply = clear.await.expect("clear task");
+        let body: serde_json::Value =
+            serde_json::from_str(&reply.content[0].as_text().expect("text").text).expect("JSON");
+        let code = body["error"]["code"].as_str().map(str::to_owned);
+        assert_eq!(reply.is_error == Some(true), code.is_some(), "{body}");
+        (code, stages())
+    }
+
+    fn open_clear_observation(seq: u64, latched: bool, generation: u64) -> String {
+        format!(
+            r#"{{"seq":{seq},"observed_at_ns":1,"motion":"stopped","operation":null,"stop":{{"latched":{latched},"generation":{generation}}},"joints":{{"shoulder":{{"position":0.25,"velocity":0,"effort":0}}}}}}"#
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_overtaken_already_open_clear_is_never_receipted_ok() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (host, mgr, commands) = arm_host("open_clear_overtaken", dir.path());
+        let mut publisher = mgr
+            .create_publisher_simple(
+                &commands.replace("/commands", "/observations"),
+                cerulion_core::wire::MaxSliceLen::const_new(4096),
+            )
+            .expect("observation publisher");
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !matches!(host.driver_observation(false), Ok(Some(_))) {
+                let mut proxy = publisher.loan_proxy::<RosString>().expect("loan");
+                proxy
+                    .set_data(&open_clear_observation(1, false, 0))
+                    .expect("set");
+                drop(proxy);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the journal saw the observation");
+        let generation = crate::caller::EstopGeneration { epoch: 7, seq: 3 };
+        let (code, stages) = interfere_with_open_clear(&host, dir.path(), Some(generation), || {
+            let host = Arc::clone(&host);
+            async move {
+                assert!(host.admit_estop(None));
+            }
+        })
+        .await;
+        assert_eq!(code.as_deref(), Some("estop_overtaken"));
+        assert_eq!(stages, ["Intent", "Denied"]);
+        assert_eq!(host.remote_gen.lock().unwrap().cleared_through_seq, 0);
+    }
 }

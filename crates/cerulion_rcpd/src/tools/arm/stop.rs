@@ -214,10 +214,11 @@ impl ToolHost {
                         "call estop to synchronize the driver's stop before clearing",
                     ));
                 }
-                // The receipt is durable before the clear advances the
-                // generation or resets the hold.
-                let receipt = self
-                    .record(ESTOP_CLEAR_TOOL, &call.digest, ReceiptOutcome::Ok)
+                // The intent is durable before the clear advances the
+                // generation or resets the hold. The outcome is recorded
+                // after that decision, so a refused clear is never `ok`.
+                let intent = self
+                    .record(ESTOP_CLEAR_TOOL, &call.digest, ReceiptOutcome::Intent)
                     .ok_or_else(|| {
                         refusal(
                             "receipt_failed",
@@ -243,9 +244,11 @@ impl ToolHost {
                     return Err(refuse_overtaken());
                 }
                 reset_hold_if_answered();
+                // The clear has taken effect, so a failed `ok` is only logged.
+                let receipt = self.record(ESTOP_CLEAR_TOOL, &call.digest, ReceiptOutcome::Ok);
                 return Ok(receipted_read(
                     json!({"estopped":false,"was_estopped":false}),
-                    Some(&receipt),
+                    Some(receipt.as_ref().unwrap_or(&intent)),
                 ));
             }
             let frame = command_frame(

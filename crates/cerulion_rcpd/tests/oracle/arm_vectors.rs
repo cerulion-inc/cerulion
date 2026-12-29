@@ -844,7 +844,7 @@ async fn estop_clear_refuses_without_a_fresh_synchronized_stop() {
     assert!(rig.driver.quiet_for(Duration::from_millis(100)).await);
     assert_eq!(
         rig.stages("estop_clear"),
-        ["denied", "denied", "denied", "ok"]
+        ["denied", "denied", "denied", "intent", "ok"]
     );
 }
 
@@ -864,6 +864,7 @@ async fn an_already_open_clear_whose_receipt_fails_fences_no_estop() {
     let body: Value = serde_json::from_str(&reply.content[0].as_text().unwrap().text).unwrap();
     assert_eq!(reply.is_error, Some(true), "{body}");
     assert_eq!(body["error"]["code"], "receipt_failed");
+    assert!(rig.stages("estop_clear").is_empty());
 
     // The refused clear did not advance the generation, so this estop lands.
     let (stopped, frame) = tokio::join!(
