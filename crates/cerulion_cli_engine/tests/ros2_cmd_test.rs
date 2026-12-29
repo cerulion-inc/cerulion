@@ -3982,6 +3982,7 @@ fn staging_is_safe_under_concurrent_callers() {
 #[cfg(unix)]
 #[test]
 fn staging_recovers_partial_and_stale_prefixes_under_concurrency() {
+    #[cfg(target_os = "linux")]
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Barrier};
 
@@ -4029,28 +4030,42 @@ fn staging_recovers_partial_and_stale_prefixes_under_concurrency() {
         expected_target
     );
 
-    // 3. Stale symlink refreshed concurrently while an observer verifies the
-    // link path never disappears mid-refresh.
+    // 3. Stale symlink refreshed concurrently. On Linux, an observer checks
+    // that the link path never disappears mid-refresh. On macOS 26, a read_link
+    // racing a plain rename can fail transiently even while the symlink is
+    // present, so other Unix hosts skip this observer. The replacement code is
+    // shared by all Unix platforms, and
+    // stale_symlink_refresh_keeps_live_link_visible_until_atomic_rename checks
+    // the link while the replacement is paused before the rename on every Unix.
     let s3 = root.path().join("stale-link");
     let p3 = stage_ament_prefix_under(&s3, &lib).expect("seed p3");
     let link3 = p3.join("lib").join(RMW_LIB_FILENAME);
     std::fs::remove_file(&link3).expect("remove link");
     std::os::unix::fs::symlink("/wrong/target.so", &link3).expect("plant stale link");
-    let b3 = Arc::new(Barrier::new(9));
+    let b3 = Arc::new(Barrier::new(if cfg!(target_os = "linux") { 9 } else { 8 }));
+    #[cfg(target_os = "linux")]
     let done3 = Arc::new(AtomicBool::new(false));
-    let obs_link = link3.clone();
-    let obs_b = Arc::clone(&b3);
-    let obs_done = Arc::clone(&done3);
-    let obs = std::thread::spawn(move || {
-        obs_b.wait();
-        let mut missing = 0usize;
-        while !obs_done.load(Ordering::Relaxed) {
-            if std::fs::read_link(&obs_link).is_err() {
-                missing += 1;
+    #[cfg(target_os = "linux")]
+    let obs = {
+        let obs_link = link3.clone();
+        let obs_b = Arc::clone(&b3);
+        let obs_done = Arc::clone(&done3);
+        std::thread::spawn(move || {
+            obs_b.wait();
+            let mut missing = 0usize;
+            let mut errors = Vec::new();
+            while !obs_done.load(Ordering::Relaxed) {
+                if let Err(e) = std::fs::read_link(&obs_link) {
+                    missing += 1;
+                    // Keep a sample so a persistent failure cannot exhaust memory.
+                    if errors.len() < 8 {
+                        errors.push((e.kind(), e.raw_os_error()));
+                    }
+                }
             }
-        }
-        missing
-    });
+            (missing, errors)
+        })
+    };
     let hs3: Vec<_> = (0..8)
         .map(|_| {
             let s = s3.clone();
@@ -4065,12 +4080,15 @@ fn staging_recovers_partial_and_stale_prefixes_under_concurrency() {
     for h in hs3 {
         assert_eq!(h.join().expect("join"), p3);
     }
-    done3.store(true, Ordering::Relaxed);
-    assert_eq!(
-        obs.join().expect("observer join"),
-        0,
-        "symlink must never disappear during atomic refresh"
-    );
+    #[cfg(target_os = "linux")]
+    {
+        done3.store(true, Ordering::Relaxed);
+        let (missing, errors) = obs.join().expect("observer join");
+        assert_eq!(
+            missing, 0,
+            "symlink must never disappear during atomic refresh; read_link errors (kind, raw os error): {errors:?}"
+        );
+    }
     assert_eq!(std::fs::read_link(&link3).expect("link"), expected_target);
 
     // 4. Stray regular file at the symlink path.
