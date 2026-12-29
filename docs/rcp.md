@@ -16,7 +16,13 @@ agent drives this way, with a recording that replays with no agent. Its demo
 script expects an [ASPIRE](https://github.com/NVlabs/ASPIRE) embodiment that is
 not yet published; the plant and the replay run from this repository alone.
 
+With an RCP 2 arm driver, `hold` and `estop` are published before their
+receipt is written (see [Arm driver tools](#arm-driver-tools)).
+
 Runs started with `--local`, `--network off` or `CERULION_NETWORK=off` keep their graph, state and tool journal local. Remote requests are refused before reaching those topics; configured external eye requests also respect this scope. Cached private state stays local after its producer exits. Remote graph topic diagnostics require an eligible live producer; local observations retain history. Local tool calls remain available. Emergency-stop operations remain available independently of network scope.
+
+With an RCP 2 arm driver, only `estop` is independent of network scope;
+a remote `estop_clear` respects it (see [Arm driver tools](#arm-driver-tools)).
 
 ## Try it in simulation
 
@@ -157,6 +163,9 @@ tools:                  # optional
 is used, and without a graph the host name. `graph` is the graph YAML whose
 nodes `robot://graph` lists. Unknown keys are refused.
 
+Under RCP 2 a `driver` section can replace `journal` (see
+[Arm driver tools](#arm-driver-tools)).
+
 `input_schema` takes a subset of JSON Schema: an object root with
 `properties`, `required` and `additionalProperties` (default `false`), and
 properties of type `number` or `integer` (`minimum`, `maximum`), `string`
@@ -196,7 +205,8 @@ declares.
 
 `tools/list` returns the manifest's tools in the order the manifest declares
 them, then the built-in `estop`, then, under `limits.estop_clear: agent`, the
-built-in `estop_clear`. RCP 2 may add [the Body tool](#the-body-rcp-2-experimental).
+built-in `estop_clear`. RCP 2 may add [the Body tool](#the-body-rcp-2-experimental) and
+[arm driver tools](#arm-driver-tools).
 Manifest calls run these steps in order:
 
 1. A name the manifest does not declare is refused (`not_in_manifest`) and
@@ -231,6 +241,17 @@ A refused call returns `isError: true` with
 are handled one at a time, in the order they arrive.
 
 ## E-stop
+
+This section describes RCP 1 and RCP 2 without a `driver`. Under RCP 2 the
+`args` of every `estop` and `estop_clear` frame also carry
+`stop_generation`, as in
+`{"call_id": N, "tool": "estop", "args": {"reason": ..., "stop_generation": G}}`.
+With a `driver`, [Arm driver tools](#arm-driver-tools) replaces this section's frames,
+results, receipts and ordering: `estop` publishes before its receipt, and
+`estop_clear` opens the latch only after the driver acknowledges the clear.
+The paragraph below on a repeated or malformed `x-cerulion-estop-gen` header
+still applies, except that a local clear the driver does not acknowledge
+does not lift the refusal either.
 
 `estop` takes an optional `reason` (cut to 200 characters). It closes the
 latch before anything else, without waiting for a call in flight; publishes
@@ -611,6 +632,9 @@ call already sent to rcpd is stopped by rcpd's own latch, which closes on an
 the `estop` reaches it and has not yet published, and the call it is running
 has already reached the graph, which receives the e-stop frame next.
 
+The arm driver tool `hold` does not check these lease headers (see
+[Arm driver tools](#arm-driver-tools)).
+
 The `estop` that an ops `engage-estop` sends goes over the same loopback link
 and token file, on an MCP session of its own, with the `reason` `the robot's
 ops e-stop was engaged (engage-estop)`; rcpd receipts and journals it under
@@ -862,6 +886,16 @@ clear returns `estop_overtaken` and publishes nothing. The latch file stays
 on disk. Remote `hold` and `estop_clear` calls respect network scope
 (`local_only` when excluded), while `estop` remains available independently
 of network scope.
+
+With a driver, a refused `estop_clear` such as `estop_overtaken` or
+`source_stale` is receipted `denied` and its error carries no `estopped`
+field. A published clear is receipted `ok` or `error:<outcome>`, and any
+outcome other than an acknowledged clear leaves the latch closed. When
+neither side is latched, `estop_clear` writes one `ok` receipt before it
+takes effect; if that receipt cannot be written, it returns
+`receipt_failed` and changes nothing. A driver `estop` does not rewrite
+`<receipts>.estop`, which RCP 2 creates at startup. The daemon parses each
+outcome frame exactly as published, so a repeated key makes it `unknown`.
 
 `hold` stays lease-free in `cerulion-rcpd` because it only stops motion: the
 daemon does not check control leases or fencing tokens on `hold`, while still
