@@ -765,7 +765,11 @@ its outcome and writes its receipts, cancelled or not.
 Under RCP 2 `hold`, `estop` and `estop_clear` carry a stop generation. With a driver, call
 `estop` if its stop is open while the daemon's is closed, such as at startup.
 `estop_clear` needs a driver observation received less than one second ago;
-otherwise it returns `source_stale` and publishes nothing. It uses the
+otherwise it returns `source_stale` and publishes nothing. The daemon measures
+an observation's age from when it last polled that topic before receiving it,
+so a frame that sat in the queue during a stall counts as old and retained
+history published before the daemon subscribed does not count as fresh; drivers
+must keep publishing observations while latched. It uses the
 observed stop generation and opens the daemon's latch only after the driver
 acknowledges that generation and the terminal receipt is durable. A newer
 stop wins, even one that engages while the clear waits to be published: that
@@ -776,8 +780,11 @@ of network scope.
 
 The `cerulion_rcp` codec refuses any malformed command frame, a malformed
 `estop` included, and does not enforce a driver's fault response. A driver
-must therefore latch its stop and halt on any command frame it cannot read;
+must therefore advance its stop generation, latch its stop, halt, and fence
+clears in the same batch on any command frame it cannot read, so a clear
+already in flight for an earlier generation cannot release the fault latch.
 `examples/rcp_so101/nodes/so101_driver` advances its stop generation, freezes
-to its last measured pose, preempts any active move with reason
-`command_unreadable`, and rejects the command with `command_unreadable` when
-an unambiguous `call_id` can still be read from a JSON object.
+to its last measured pose, fences clears in the same batch (`estop_overtaken`),
+preempts any active move with reason `command_unreadable`, and rejects the
+command with `command_unreadable` when an unambiguous `call_id` can still be
+read from a JSON object.

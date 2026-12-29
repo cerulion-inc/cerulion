@@ -1574,13 +1574,6 @@ mod tests {
                 thread: Some(thread),
             }
         }
-
-        fn release(mut self) {
-            drop(self.release.take());
-            if let Some(thread) = self.thread.take() {
-                thread.join().expect("helper exited");
-            }
-        }
     }
 
     impl Drop for HoldMutex {
@@ -1645,7 +1638,7 @@ mod tests {
                 "{tool}: intent receipt must not exist while the log mutex is held"
             );
 
-            held.release();
+            drop(held);
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
                     let entries = cerud::receipt::read_all(&log_path).unwrap_or_default();

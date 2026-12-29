@@ -683,7 +683,20 @@ impl Ports {
         let mut state_ports = Vec::new();
         for entry in state {
             let previous_drain = Instant::now();
-            let subscriber = manager.create_subscriber(&entry.topic)?;
+            // A driver observation's age is bounded by `previous_drain`;
+            // requesting zero late-joiner history keeps retained frames
+            // published before this subscriber existed from arriving and
+            // looking fresh.
+            let subscriber = if entry.name == DRIVER_OBSERVATION {
+                manager.create_subscriber_with_history_request(
+                    &entry.topic,
+                    manager.default_topic_config(),
+                    manager.subscriber_buffer_size(),
+                    0,
+                )?
+            } else {
+                manager.create_subscriber(&entry.topic)?
+            };
             state_ports.push(StatePort {
                 name: entry.name.clone(),
                 topic: entry.topic.clone(),
@@ -1167,14 +1180,13 @@ mod tests {
             proxy.set_data(text).expect("set");
             drop(proxy);
         };
-        let arrived = || {
-            newest
-                .lock()
-                .unwrap()
+        let sample = || {
+            let guard = newest.lock().unwrap();
+            let frame = guard
                 .get(super::DRIVER_OBSERVATION)
                 .and_then(|entry| entry.as_ref())
-                .expect("observation frame")
-                .arrived
+                .expect("observation frame");
+            (frame.text.clone(), frame.arrived)
         };
 
         ports.refresh_state();
@@ -1182,18 +1194,96 @@ mod tests {
         std::thread::sleep(DRIVER_FRESHNESS + Duration::from_millis(50));
         ports.refresh_state();
         let stops = Arc::new(Stops::default());
+        let (text, arrived) = sample();
+        assert_eq!(text, r#"{"seq":1}"#);
         assert_eq!(
-            arm_gate(&clear(arrived(), &stops), false, Instant::now()),
+            arm_gate(&clear(arrived, &stops), false, Instant::now()),
             ArmGate::Stale,
             "a frame buffered across a stall longer than DRIVER_FRESHNESS must be stale"
         );
 
         send(&mut publisher, r#"{"seq":2}"#);
         ports.refresh_state();
+        let (text, arrived) = sample();
+        assert_eq!(text, r#"{"seq":2}"#);
         assert_eq!(
-            arm_gate(&clear(arrived(), &stops), false, Instant::now()),
+            arm_gate(&clear(arrived, &stops), false, Instant::now()),
             ArmGate::Publish,
             "a later frame drained after a prompt gap must be fresh"
+        );
+    }
+
+    #[test]
+    fn retained_driver_observation_published_before_open_does_not_count_as_fresh() {
+        // docs/rcp.md, Arm driver tools: a retained observation published
+        // before the journal subscribed has an unknown age and must not count
+        // as fresh for `estop_clear`.
+        let tag = format!("rcpd_journal_retained_history_{}", std::process::id());
+        let mgr = TransportManager::init_for_test(
+            TransportConfig {
+                node_name: tag.clone(),
+                ..Default::default()
+            },
+            cerulion_core::testing::iceoryx_test_config(),
+        )
+        .expect("transport");
+        let obs_topic = format!("/{tag}/observations");
+        let mut publisher = mgr
+            .create_publisher(
+                &obs_topic,
+                cerulion_core::wire::MaxSliceLen::const_new(1024),
+                1,
+            )
+            .expect("history publisher");
+        let send = |publisher: &mut cerulion_core::CerulionPublisher, text: &str| {
+            let mut proxy = publisher.loan_proxy::<RosString>().expect("loan");
+            proxy.set_data(text).expect("set");
+            drop(proxy);
+        };
+        send(&mut publisher, r#"{"seq":1}"#);
+
+        let config = JournalConfig {
+            calls_topic: format!("/{tag}/calls"),
+            results_topic: format!("/{tag}/results"),
+        };
+        let state = vec![crate::manifest::StateResource {
+            name: super::DRIVER_OBSERVATION.into(),
+            topic: obs_topic,
+        }];
+        let newest: super::NewestState = Arc::new(std::sync::Mutex::new(
+            std::collections::BTreeMap::from([(super::DRIVER_OBSERVATION.into(), None)]),
+        ));
+        let latch = Arc::new(AtomicBool::new(false));
+        let mut ports =
+            super::Ports::open(&mgr, &config, &state, latch, newest.clone()).expect("ports");
+        // Drive late-joiner retained history delivery as the graph runtime does.
+        publisher.check_subscriber_events();
+        ports.refresh_state();
+        let stops = Arc::new(Stops::default());
+        let retained_is_fresh = newest
+            .lock()
+            .unwrap()
+            .get(super::DRIVER_OBSERVATION)
+            .and_then(|entry| entry.as_ref())
+            .is_some_and(|frame| {
+                arm_gate(&clear(frame.arrived, &stops), false, Instant::now()) == ArmGate::Publish
+            });
+        assert!(
+            !retained_is_fresh,
+            "retained history published before open must not count as fresh"
+        );
+
+        send(&mut publisher, r#"{"seq":2}"#);
+        ports.refresh_state();
+        let guard = newest.lock().unwrap();
+        let frame = guard
+            .get(super::DRIVER_OBSERVATION)
+            .and_then(|entry| entry.as_ref())
+            .expect("post-open observation");
+        assert_eq!(frame.text, r#"{"seq":2}"#);
+        assert_eq!(
+            arm_gate(&clear(frame.arrived, &stops), false, Instant::now()),
+            ArmGate::Publish
         );
     }
 }
