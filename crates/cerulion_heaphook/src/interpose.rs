@@ -182,13 +182,21 @@ fn move_bytes(src: *mut c_void, new_size: usize, copy_len: usize) -> *mut c_void
 // ── window bump helper ──────────────────────────────────────────────────────
 
 /// Try the armed window first; on overflow or no window, run `fallback`.
+#[inline(always)]
 fn window_alloc(
+    tls: Option<crate::tls_ie::TlsBlock>,
     size: usize,
     align: usize,
     zero: bool,
     fallback: impl FnOnce() -> *mut c_void,
 ) -> *mut c_void {
-    let bumped = state::with_window_mut(
+    let Some(blk) = tls else {
+        return fallback();
+    };
+    if !blk.window_active() {
+        return fallback();
+    }
+    let bumped = blk.with_window_mut(
         |w| {
             // TEST SEAM (compiled out of shipping builds): the deterministic
             // model of a signal-handler fork poisoning this thread while THIS
@@ -201,18 +209,10 @@ fn window_alloc(
     );
     match bumped {
         Some(BumpOutcome::InSlot(addr)) => {
-            // CRITICAL re-check: `with_window_mut`'s entry gate runs
-            // BEFORE the closure, so a bump IN FLIGHT when a signal-handler
-            // fork poisoned this thread resumes in the CHILD and lands here
-            // with an in-slot result. Re-check AFTER the closure and BEFORE any
-            // use of the address — exposing it (or running the `zero` memset
-            // below) would hand the child a pointer into parent-owned
-            // MAP_SHARED slot memory. A poisoned thread's bump result is
-            // DISCARDED (the leftover window is inert garbage; its advanced
-            // cursor/ledger are never consulted again) and the allocation
-            // routes to the real allocator — calloc zeroing is preserved by
-            // the fallback itself.
-            if state::window_poisoned() {
+            // CRITICAL re-check: the entry gate ran BEFORE the closure, so a
+            // bump IN FLIGHT when a signal-handler fork poisoned this thread
+            // resumes in the CHILD and lands here with an in-slot result.
+            if blk.window_poisoned() {
                 return fallback();
             }
             let p = addr as *mut c_void;
@@ -265,8 +265,12 @@ fn release_segment(ptr: *mut c_void, cookie: usize) -> bool {
 /// Standard C `malloc` contract.
 #[no_mangle]
 pub unsafe extern "C" fn malloc(size: usize) -> *mut c_void {
-    state::with_guard(
-        || window_alloc(size, MAX_ALIGN, false, || real_malloc_or_bootstrap(size)),
+    state::with_guard_tls(
+        |tls| {
+            window_alloc(tls, size, MAX_ALIGN, false, || {
+                real_malloc_or_bootstrap(size)
+            })
+        },
         || real_malloc_or_bootstrap(size),
     )
 }
@@ -275,13 +279,13 @@ pub unsafe extern "C" fn malloc(size: usize) -> *mut c_void {
 /// Standard C `calloc` contract.
 #[no_mangle]
 pub unsafe extern "C" fn calloc(nmemb: usize, size: usize) -> *mut c_void {
-    state::with_guard(
-        || match nmemb.checked_mul(size) {
+    state::with_guard_tls(
+        |tls| match nmemb.checked_mul(size) {
             None => {
                 set_enomem();
                 core::ptr::null_mut()
             }
-            Some(total) => window_alloc(total, MAX_ALIGN, true, || {
+            Some(total) => window_alloc(tls, total, MAX_ALIGN, true, || {
                 real_calloc_or_bootstrap(nmemb, size)
             }),
         },
@@ -317,8 +321,8 @@ pub unsafe extern "C" fn realloc(ptr: *mut c_void, size: usize) -> *mut c_void {
         unsafe { free(ptr) };
         return core::ptr::null_mut();
     }
-    let plan = state::with_guard(
-        || plan_realloc(ptr, size),
+    let plan = state::with_guard_tls(
+        |tls| plan_realloc(tls, ptr, size),
         || ReallocPlan {
             dst: real_realloc_or_bootstrap(ptr, size),
             release: None,
@@ -343,7 +347,11 @@ pub unsafe extern "C" fn realloc(ptr: *mut c_void, size: usize) -> *mut c_void {
 /// bytes are copied UNDER the registry lock (so a concurrent unregister/release
 /// cannot free the SHM mid-copy), and a segment's sample is released ONLY if the
 /// move succeeded (a failed realloc leaves the old block valid AND registered).
-fn plan_realloc(ptr: *mut c_void, size: usize) -> ReallocPlan {
+fn plan_realloc(
+    tls: Option<crate::tls_ie::TlsBlock>,
+    ptr: *mut c_void,
+    size: usize,
+) -> ReallocPlan {
     let addr = ptr as usize;
     if state::bootstrap_contains(addr) {
         return ReallocPlan {
@@ -352,7 +360,7 @@ fn plan_realloc(ptr: *mut c_void, size: usize) -> ReallocPlan {
         };
     }
     // Window (thread-local): move the ledgered bytes off-slot, escape latched.
-    if let Some(old) = state::window_realloc_escape(addr) {
+    if let Some(old) = state::window_realloc_escape_tls(tls, addr) {
         return ReallocPlan {
             dst: move_bytes(ptr, size, old),
             release: None,
@@ -402,8 +410,8 @@ pub unsafe extern "C" fn free(ptr: *mut c_void) {
         return;
     }
     // Classify + remove under the guard; release OUTSIDE it (M2 fix).
-    let release = state::with_guard(
-        || plan_free(ptr),
+    let release = state::with_guard_tls(
+        |tls| plan_free(tls, ptr),
         || {
             real_free_or_noop(ptr);
             None
@@ -424,12 +432,16 @@ pub unsafe extern "C" fn free(ptr: *mut c_void) {
 
 /// The guarded `free` planning; returns the release ticket iff a release
 /// callback must fire outside the guard.
-fn plan_free(ptr: *mut c_void) -> Option<state::ReleaseTicket> {
+#[inline(always)]
+fn plan_free(
+    tls: Option<crate::tls_ie::TlsBlock>,
+    ptr: *mut c_void,
+) -> Option<state::ReleaseTicket> {
     let addr = ptr as usize;
     if state::bootstrap_contains(addr) {
         return None; // bootstrap arena: no-op.
     }
-    match state::classify_and_remove_for_free(addr) {
+    match state::classify_and_remove_for_free_tls(tls, addr) {
         // A live armed-window slot on this thread: no-op (bump arena).
         FreeClass::WindowNoop => None,
         // A LIVE disarmed / other-thread quarantine extent: no-op (never
@@ -472,9 +484,9 @@ pub unsafe extern "C" fn posix_memalign(
     if !align.is_power_of_two() || !align.is_multiple_of(core::mem::size_of::<*mut c_void>()) {
         return libc::EINVAL;
     }
-    state::with_guard(
-        || {
-            let p = window_alloc(size, align, false, || {
+    state::with_guard_tls(
+        |tls| {
+            let p = window_alloc(tls, size, align, false, || {
                 real_aligned_or_bootstrap(align, size)
             });
             if p.is_null() {
@@ -507,9 +519,9 @@ pub unsafe extern "C" fn posix_memalign(
 /// Standard C11 `aligned_alloc` contract.
 #[no_mangle]
 pub unsafe extern "C" fn aligned_alloc(align: usize, size: usize) -> *mut c_void {
-    state::with_guard(
-        || {
-            window_alloc(size, align, false, || {
+    state::with_guard_tls(
+        |tls| {
+            window_alloc(tls, size, align, false, || {
                 real_aligned_or_bootstrap(align, size)
             })
         },
@@ -521,9 +533,9 @@ pub unsafe extern "C" fn aligned_alloc(align: usize, size: usize) -> *mut c_void
 /// Standard (obsolete) glibc `memalign` contract.
 #[no_mangle]
 pub unsafe extern "C" fn memalign(align: usize, size: usize) -> *mut c_void {
-    state::with_guard(
-        || {
-            window_alloc(size, align, false, || {
+    state::with_guard_tls(
+        |tls| {
+            window_alloc(tls, size, align, false, || {
                 real_aligned_or_bootstrap(align, size)
             })
         },
@@ -538,10 +550,13 @@ pub unsafe extern "C" fn malloc_usable_size(ptr: *mut c_void) -> usize {
     if ptr.is_null() {
         return 0;
     }
-    state::with_guard(|| window_usable_size(ptr), || real_usable_or_zero(ptr))
+    state::with_guard_tls(
+        |tls| window_usable_size(tls, ptr),
+        || real_usable_or_zero(ptr),
+    )
 }
 
-fn window_usable_size(ptr: *mut c_void) -> usize {
+fn window_usable_size(tls: Option<crate::tls_ie::TlsBlock>, ptr: *mut c_void) -> usize {
     let addr = ptr as usize;
     if state::bootstrap_contains(addr) {
         // EXACT bootstrap allocation size, from its header.
@@ -550,7 +565,7 @@ fn window_usable_size(ptr: *mut c_void) -> usize {
     }
     // EXACT allocation size — never larger, or the caller could overwrite the
     // slot past its allocation (a quarantine extent reports 0, same reason).
-    match state::classify_usable(addr) {
+    match state::classify_usable_tls(tls, addr) {
         UsableOutcome::Exact(n) => n,
         UsableOutcome::RealHeap => real_usable_or_zero(ptr),
     }

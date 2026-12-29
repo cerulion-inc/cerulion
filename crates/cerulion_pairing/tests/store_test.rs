@@ -664,15 +664,34 @@ fn code_pairing_cannot_readmit_an_owner_revoked_account() {
     s.owner_revoke(&acct(OWNER), &acct(GUEST)).unwrap();
     assert!(s.account_access(&acct(GUEST), T_NOW).is_none());
 
-    // Re-code-pair the SAME account id — must STAY denied (sticky revocation).
-    code_pair(&mut s, acct(GUEST), "phone-again", T_NOW);
+    // Re-code-pairing the SAME account id is refused before writing any row.
+    let rows_before = s.access_rows().to_vec();
+    let err = s
+        .establish_code_pairing(
+            &code_confirm(acct(GUEST)),
+            acct(GUEST),
+            "phone-again".into(),
+            Scope::CODE_PAIR_DEFAULT,
+            T_NOW,
+        )
+        .unwrap_err();
+    assert!(matches!(err, PairingError::RevokedByOwner), "got {err:?}");
+    assert_eq!(s.access_rows(), rows_before.as_slice());
     assert!(
         s.account_access(&acct(GUEST), T_NOW).is_none(),
         "a code pairing must not readmit an owner-revoked account"
     );
-    // Only an explicit owner_readmit restores access.
+    // Only an explicit owner_readmit restores access and allows pairing again.
     s.owner_readmit(&acct(OWNER), &acct(GUEST)).unwrap();
     assert!(s.account_access(&acct(GUEST), T_NOW).is_some());
+    code_pair(&mut s, acct(GUEST), "phone-again", T_NOW);
+    assert_eq!(
+        s.account_access(&acct(GUEST), T_NOW)
+            .unwrap()
+            .name
+            .as_deref(),
+        Some("phone-again")
+    );
 }
 
 #[test]
@@ -684,28 +703,300 @@ fn code_pairing_from_a_new_device_cannot_readmit_an_owner_revoked_account() {
     s.owner_revoke(&acct(OWNER), &acct(GUEST)).unwrap();
     assert!(s.account_access(&acct(GUEST), T_NOW).is_none());
 
-    // A second device of the same account completes a code pairing.
+    // A second device of the same account is refused before writing any row.
     let other_device = code_confirm_from_device(acct(GUEST), pk(&sk(ROBOT_TRANSPORT_SEED)), 62);
-    s.establish_code_pairing(
-        &other_device,
-        acct(GUEST),
-        "laptop".into(),
-        Scope::CODE_PAIR_DEFAULT,
-        T_NOW,
-    )
-    .unwrap();
+    let rows_before = s.access_rows().to_vec();
+    let err = s
+        .establish_code_pairing(
+            &other_device,
+            acct(GUEST),
+            "laptop".into(),
+            Scope::CODE_PAIR_DEFAULT,
+            T_NOW,
+        )
+        .unwrap_err();
+    assert!(matches!(err, PairingError::RevokedByOwner), "got {err:?}");
+    assert_eq!(s.access_rows(), rows_before.as_slice());
     assert!(
         s.account_access(&acct(GUEST), T_NOW).is_none(),
         "a new device's code pairing must not readmit an owner-revoked account"
     );
     let laptop = pk(&sk(62));
     assert!(s.is_allowed(&acct(GUEST), &laptop, T_NOW).is_none());
+
+    // After owner_readmit, laptop still has no row until it completes a pairing.
     s.owner_readmit(&acct(OWNER), &acct(GUEST)).unwrap();
-    assert!(s.account_access(&acct(GUEST), T_NOW).is_some());
+    assert!(s.is_allowed(&acct(GUEST), &laptop, T_NOW).is_none());
+    s.establish_code_pairing(
+        &other_device,
+        acct(GUEST),
+        "laptop".into(),
+        Scope::CODE_PAIR_DEFAULT,
+        T_NOW + 1,
+    )
+    .unwrap();
+    assert!(s.account_access(&acct(GUEST), T_NOW + 1).is_some());
     assert_eq!(
-        s.is_allowed(&acct(GUEST), &laptop, T_NOW).unwrap().device,
+        s.is_allowed(&acct(GUEST), &laptop, T_NOW + 1)
+            .unwrap()
+            .device,
         Some(laptop)
     );
+}
+
+#[test]
+fn owner_revoke_of_account_with_no_row_persists_and_blocks_later_pairings() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("trust.store");
+    let mut s = store().with_path(&path);
+    s.claim(acct(OWNER), CHASSIS, PrincipalKind::Human, T_NOW)
+        .unwrap();
+
+    let never_paired = acct(0x71);
+    let never_paired_2 = acct(0x72);
+    let dev1 = pk(&sk(71));
+    let dev2 = pk(&sk(72));
+
+    // Pre-mint a VerifiedPairing before the owner revokes the no-row account.
+    let pre_revoke = s
+        .verify_new_pairing(&presentation_for(71, never_paired), &dev1, T_NOW)
+        .unwrap();
+
+    // Revoking an account with no row records the revocation without creating
+    // a synthetic access row, and calling it twice is idempotent.
+    s.owner_revoke(&acct(OWNER), &never_paired).unwrap();
+    s.owner_revoke(&acct(OWNER), &never_paired).unwrap();
+    s.owner_revoke(&acct(OWNER), &never_paired_2).unwrap();
+    assert_eq!(s.access_rows().len(), 1, "no synthetic row is written");
+
+    // Persistence round-trip keeps the no-row owner revocation intact.
+    s.save(MAC_KEY).unwrap();
+    let mut s = TrustStore::load(&path, MAC_KEY).unwrap();
+
+    // Fresh strong-chain verify and code pairing both refuse with RevokedByOwner.
+    assert!(matches!(
+        s.verify_new_pairing(&presentation_for(71, never_paired), &dev1, T_NOW),
+        Err(PairingError::RevokedByOwner)
+    ));
+    let code_witness = code_confirm_from_device(never_paired, pk(&sk(ROBOT_TRANSPORT_SEED)), 71);
+    assert!(matches!(
+        s.establish_code_pairing(
+            &code_witness,
+            never_paired,
+            "first".into(),
+            Scope::CODE_PAIR_DEFAULT,
+            T_NOW,
+        ),
+        Err(PairingError::RevokedByOwner)
+    ));
+    assert_eq!(s.access_rows().len(), 1, "refused pairings write no row");
+
+    // A pairing verified before owner_revoke writes its first row revoked.
+    s.establish_pairing(&pre_revoke, PairingSource::StrongChain, None, T_NOW, None)
+        .unwrap();
+    assert_eq!(s.access_rows().len(), 2);
+    assert!(s.access_rows()[1].revoked);
+    assert!(s.is_allowed(&never_paired, &dev1, T_NOW).is_none());
+    assert!(s.account_access(&never_paired, T_NOW).is_none());
+
+    // Readmitting a no-row account grants no access on its own, then allows
+    // its first pairing to succeed and become active.
+    s.owner_readmit(&acct(OWNER), &never_paired_2).unwrap();
+    assert!(s.account_access(&never_paired_2, T_NOW).is_none());
+    assert!(s.is_allowed(&never_paired_2, &dev2, T_NOW).is_none());
+    s.verify_and_establish(&presentation_for(72, never_paired_2), &dev2, T_NOW, None)
+        .unwrap();
+    assert!(s.is_allowed(&never_paired_2, &dev2, T_NOW).is_some());
+
+    // Factory reset clears owner-revoked accounts for the next owner.
+    s.factory_reset(CHASSIS).unwrap();
+    s.claim(acct(OWNER), CHASSIS, PrincipalKind::Human, T_NOW + 1)
+        .unwrap();
+    s.verify_and_establish(&presentation_for(71, never_paired), &dev1, T_NOW + 1, None)
+        .unwrap();
+    assert!(s.is_allowed(&never_paired, &dev1, T_NOW + 1).is_some());
+}
+
+#[test]
+fn new_row_is_written_revoked_only_for_the_owner_revoked_account() {
+    let mut s = store();
+    s.claim(acct(OWNER), CHASSIS, PrincipalKind::Human, T_NOW)
+        .unwrap();
+
+    let owner_revoked = acct(0x61);
+    let epoch_revoked = acct(0x62);
+    let other_guest = acct(0x63);
+
+    // Pair owner_revoked on device 20, mint a witness for device 21, then owner-revoke.
+    s.verify_and_establish(
+        &presentation_for(20, owner_revoked),
+        &pk(&sk(20)),
+        T_NOW,
+        None,
+    )
+    .unwrap();
+    let owner_revoked_new = s
+        .verify_new_pairing(&presentation_for(21, owner_revoked), &pk(&sk(21)), T_NOW)
+        .unwrap();
+    s.owner_revoke(&acct(OWNER), &owner_revoked).unwrap();
+
+    // Mint a witness for epoch_revoked on device 22, then revoke it by signed epoch only.
+    let epoch_revoked_new = s
+        .verify_new_pairing(&presentation_for(22, epoch_revoked), &pk(&sk(22)), T_NOW)
+        .unwrap();
+    let e1 = make_epoch(rob(ROBOT), 1, vec![epoch_revoked], pk(&sk(10)), ISSUED).sign(&sk(10));
+    s.apply_epoch(&e1, &good_intermediate(), T_NOW).unwrap();
+
+    // 1. Owner-revoked account: new row is written revoked.
+    s.establish_pairing(
+        &owner_revoked_new,
+        PairingSource::StrongChain,
+        None,
+        T_NOW,
+        None,
+    )
+    .unwrap();
+    let revoked_row = s
+        .access_rows()
+        .iter()
+        .find(|r| r.account == owner_revoked && r.device == Some(pk(&sk(21))))
+        .unwrap();
+    assert!(revoked_row.revoked);
+    assert!(s.is_allowed(&owner_revoked, &pk(&sk(21)), T_NOW).is_none());
+
+    // 2. Epoch-only revoked account: new rows (strong + code) are written active
+    //    (revoked == false); denied only by the epoch and admitted as soon as a
+    //    newer epoch drops it, without owner_readmit.
+    s.establish_pairing(
+        &epoch_revoked_new,
+        PairingSource::StrongChain,
+        None,
+        T_NOW,
+        None,
+    )
+    .unwrap();
+    let epoch_code_witness =
+        code_confirm_from_device(epoch_revoked, pk(&sk(ROBOT_TRANSPORT_SEED)), 25);
+    s.establish_code_pairing(
+        &epoch_code_witness,
+        epoch_revoked,
+        "epoch-phone".into(),
+        Scope::CODE_PAIR_DEFAULT,
+        T_NOW,
+    )
+    .unwrap();
+    for dev in [pk(&sk(22)), pk(&sk(25))] {
+        let row = s
+            .access_rows()
+            .iter()
+            .find(|r| r.account == epoch_revoked && r.device == Some(dev))
+            .unwrap();
+        assert!(
+            !row.revoked,
+            "epoch-only revocation must not set row.revoked"
+        );
+        assert!(s.is_allowed(&epoch_revoked, &dev, T_NOW).is_none());
+    }
+    let e2 = make_epoch(rob(ROBOT), 2, vec![], pk(&sk(10)), ISSUED).sign(&sk(10));
+    s.apply_epoch(&e2, &good_intermediate(), T_NOW).unwrap();
+    for dev in [pk(&sk(22)), pk(&sk(25))] {
+        assert!(
+            s.is_allowed(&epoch_revoked, &dev, T_NOW).is_some(),
+            "dropping epoch revocation admits active row without owner_readmit"
+        );
+    }
+
+    // 3. Another unrevoked account gets active new rows.
+    s.verify_and_establish(
+        &presentation_for(23, other_guest),
+        &pk(&sk(23)),
+        T_NOW,
+        None,
+    )
+    .unwrap();
+    let other_row = s
+        .access_rows()
+        .iter()
+        .find(|r| r.account == other_guest && r.device == Some(pk(&sk(23))))
+        .unwrap();
+    assert!(!other_row.revoked);
+    assert!(s.is_allowed(&other_guest, &pk(&sk(23)), T_NOW).is_some());
+
+    // 4. The owner gets active new rows.
+    s.verify_and_establish(
+        &presentation_for(24, acct(OWNER)),
+        &pk(&sk(24)),
+        T_NOW,
+        None,
+    )
+    .unwrap();
+    let owner_dev_row = s
+        .access_rows()
+        .iter()
+        .find(|r| r.account == acct(OWNER) && r.device == Some(pk(&sk(24))))
+        .unwrap();
+    assert!(!owner_dev_row.revoked);
+    assert!(s.is_allowed(&acct(OWNER), &pk(&sk(24)), T_NOW).is_some());
+}
+
+#[test]
+fn establish_pairing_update_branch_keeps_a_revoked_row_revoked() {
+    let mut s = store();
+    s.claim(acct(OWNER), CHASSIS, PrincipalKind::Human, T_NOW)
+        .unwrap();
+
+    let phone = pk(&sk(20));
+    let pres = presentation_for(20, acct(GUEST));
+    let initial = s.verify_new_pairing(&pres, &phone, T_NOW).unwrap();
+    s.establish_pairing(
+        &initial,
+        PairingSource::StrongChain,
+        Some("phone-v1".into()),
+        T_NOW,
+        Some(T_NOW + 100),
+    )
+    .unwrap();
+
+    // Mint a second verified pairing for the SAME (GUEST, phone) before revoking.
+    let renewal = s.verify_new_pairing(&pres, &phone, T_NOW + 1).unwrap();
+    s.owner_revoke(&acct(OWNER), &acct(GUEST)).unwrap();
+    assert!(s.is_allowed(&acct(GUEST), &phone, T_NOW + 1).is_none());
+
+    let count_before = s.access_rows().len();
+    // Hits the establish_pairing update branch for the existing revoked row.
+    s.establish_pairing(
+        &renewal,
+        PairingSource::StrongChain,
+        Some("phone-v2".into()),
+        T_NOW + 10,
+        Some(T_NOW + 200),
+    )
+    .unwrap();
+    assert_eq!(
+        s.access_rows().len(),
+        count_before,
+        "update branch must overwrite the existing row in place"
+    );
+    let updated = s
+        .access_rows()
+        .iter()
+        .find(|r| r.account == acct(GUEST) && r.device == Some(phone))
+        .unwrap();
+    assert_eq!(updated.name.as_deref(), Some("phone-v2"));
+    assert_eq!(updated.added_at_ns, T_NOW + 10);
+    assert_eq!(updated.expires_at_ns, Some(T_NOW + 200));
+    assert!(
+        updated.revoked,
+        "establish_pairing update branch must keep a revoked row revoked"
+    );
+    assert!(s.is_allowed(&acct(GUEST), &phone, T_NOW + 10).is_none());
+    assert!(s.account_access(&acct(GUEST), T_NOW + 10).is_none());
+
+    // Explicit owner_readmit restores access with the updated row fields.
+    s.owner_readmit(&acct(OWNER), &acct(GUEST)).unwrap();
+    let active = s.is_allowed(&acct(GUEST), &phone, T_NOW + 10).unwrap();
+    assert_eq!(active.name.as_deref(), Some("phone-v2"));
+    assert_eq!(active.expires_at_ns, Some(T_NOW + 200));
 }
 
 #[test]
@@ -1754,4 +2045,333 @@ fn a_valid_owner_grant_for_a_second_account_cannot_take_over_a_claimed_robot() {
         )
         .expect("B's grant is itself valid — it claims a fresh unclaimed robot");
     assert_eq!(fresh.owner(), Some(acct(SECOND_OWNER)));
+}
+
+#[test]
+fn epoch_v3_advances_prune_floor_and_rejects_regression_and_pre_prune_credentials() {
+    let mut s = store();
+    s.claim(acct(OWNER), CHASSIS, PrincipalKind::Human, T_NOW)
+        .unwrap();
+    let inter = good_intermediate();
+    let inter_sk = sk(10);
+
+    // Apply v3 epoch with min_robot_epoch = 1, pruned_before_ns = ISSUED, device_pruned_before_ns = ISSUED.
+    let e1 = make_epoch_v3(
+        rob(ROBOT),
+        2,
+        1,
+        ISSUED,
+        ISSUED,
+        vec![acct(0x99)],
+        vec![],
+        pk(&inter_sk),
+        T_NOW,
+    )
+    .sign(&inter_sk);
+    s.apply_epoch(&e1, &inter, T_NOW).unwrap();
+    assert_eq!(s.current_epoch(), 2);
+    assert_eq!(s.min_robot_epoch(), 1);
+    assert_eq!(s.pruned_before_ns(), ISSUED);
+    assert_eq!(s.device_pruned_before_ns(), ISSUED);
+
+    // Regressing min_robot_epoch, pruned_before_ns, or device_pruned_before_ns on a higher epoch fails loudly.
+    let regressed_floor = make_epoch_v3(
+        rob(ROBOT),
+        3,
+        0,
+        ISSUED,
+        ISSUED,
+        vec![],
+        vec![],
+        pk(&inter_sk),
+        T_NOW + 1,
+    )
+    .sign(&inter_sk);
+    assert!(matches!(
+        s.apply_epoch(&regressed_floor, &inter, T_NOW + 1),
+        Err(PairingError::EpochFloorRegressed {
+            held_min_robot_epoch: 1,
+            offered_min_robot_epoch: 0,
+            ..
+        })
+    ));
+
+    let regressed_watermark = make_epoch_v3(
+        rob(ROBOT),
+        3,
+        1,
+        ISSUED - 1,
+        ISSUED,
+        vec![],
+        vec![],
+        pk(&inter_sk),
+        T_NOW + 1,
+    )
+    .sign(&inter_sk);
+    assert!(matches!(
+        s.apply_epoch(&regressed_watermark, &inter, T_NOW + 1),
+        Err(PairingError::EpochFloorRegressed {
+            held_pruned_before_ns: ISSUED,
+            ..
+        })
+    ));
+
+    let regressed_device_watermark = make_epoch_v3(
+        rob(ROBOT),
+        3,
+        1,
+        ISSUED,
+        ISSUED - 1,
+        vec![],
+        vec![],
+        pk(&inter_sk),
+        T_NOW + 1,
+    )
+    .sign(&inter_sk);
+    assert!(matches!(
+        s.apply_epoch(&regressed_device_watermark, &inter, T_NOW + 1),
+        Err(PairingError::EpochFloorRegressed {
+            held_device_pruned_before_ns: ISSUED,
+            ..
+        })
+    ));
+
+    // A pre-prune credential (issued_at_ns <= pruned_before_ns) fails cleanly with PrePruneCredential.
+    let guest = acct(GUEST);
+    let dev = pk(&sk(20));
+    let old_pres = presentation_for(20, guest);
+    assert!(matches!(
+        s.verify_new_pairing(&old_pres, &dev, T_NOW + 2),
+        Err(PairingError::PrePruneCredential {
+            kind: cerulion_pairing::CertKind::Device,
+            issued_at_ns: ISSUED,
+            pruned_before_ns: ISSUED,
+        })
+    ));
+
+    // A fresh device cert + pre-prune grant fails with PrePruneCredential for Grant.
+    let fresh_cert = make_device_cert(
+        dev,
+        guest,
+        pk(&inter_sk),
+        op_scope(),
+        wide_validity(),
+        ISSUED + 1,
+    )
+    .sign(&inter_sk);
+    let old_grant = make_grant(
+        guest,
+        rob(ROBOT),
+        op_scope(),
+        0,
+        acct(0x90),
+        pk(&inter_sk),
+        wide_validity(),
+        ISSUED,
+    )
+    .sign(&inter_sk);
+    let mixed_pres = PairingPresentation {
+        intermediate: inter.clone(),
+        device_cert: fresh_cert.clone(),
+        grant: old_grant,
+        delegation: None,
+    };
+    assert!(matches!(
+        s.verify_new_pairing(&mixed_pres, &dev, T_NOW + 2),
+        Err(PairingError::PrePruneCredential {
+            kind: cerulion_pairing::CertKind::Grant,
+            issued_at_ns: ISSUED,
+            pruned_before_ns: ISSUED,
+        })
+    ));
+
+    // Both device cert and grant issued strictly after pruned_before_ns succeed.
+    let fresh_grant = make_grant(
+        guest,
+        rob(ROBOT),
+        op_scope(),
+        0,
+        acct(0x90),
+        pk(&inter_sk),
+        Validity {
+            not_before_ns: ISSUED + 1,
+            not_after_ns: T_NOW + DEFAULT_SHARE_GRANT_TTL_NS,
+        },
+        ISSUED + 1,
+    )
+    .sign(&inter_sk);
+    let fresh_pres = PairingPresentation {
+        intermediate: inter.clone(),
+        device_cert: fresh_cert,
+        grant: fresh_grant,
+        delegation: None,
+    };
+    s.verify_and_establish(&fresh_pres, &dev, T_NOW + 2, None)
+        .unwrap();
+    // Non-owner StrongChain row inherits the 24h grant expiry and lapses offline.
+    assert!(s
+        .is_allowed(&guest, &dev, T_NOW + DEFAULT_SHARE_GRANT_TTL_NS - 1)
+        .is_some());
+    assert!(s
+        .is_allowed(&guest, &dev, T_NOW + DEFAULT_SHARE_GRANT_TTL_NS)
+        .is_none());
+
+    // Factory reset clears min_robot_epoch, pruned_before_ns, and device_pruned_before_ns
+    // while preserving high_water_ns.
+    let hw = s.high_water_ns();
+    s.factory_reset(CHASSIS).unwrap();
+    assert_eq!(s.min_robot_epoch(), 0);
+    assert_eq!(s.pruned_before_ns(), 0);
+    assert_eq!(s.device_pruned_before_ns(), 0);
+    assert_eq!(s.high_water_ns(), hw);
+}
+
+#[test]
+fn account_prune_evicts_old_guest_row_without_blocking_unrevoked_owner_device_cert() {
+    let mut s = store();
+    let owner = acct(OWNER);
+    let guest = acct(GUEST);
+    let inter = good_intermediate();
+    let inter_sk = sk(10);
+
+    s.claim(owner, CHASSIS, PrincipalKind::Human, T_NOW)
+        .unwrap();
+
+    // Pair guest with a grant issued at ISSUED.
+    let guest_dev = pk(&sk(20));
+    let guest_pres = presentation_for(20, guest);
+    s.verify_and_establish(&guest_pres, &guest_dev, T_NOW, Some("guest".into()))
+        .unwrap();
+    assert!(s.is_allowed(&guest, &guest_dev, T_NOW).is_some());
+
+    // An unrelated guest account revocation is pruned after 24h+5m: only
+    // `pruned_before_ns` advances; `device_pruned_before_ns` stays 0.
+    let prune_epoch = make_epoch_v3(
+        rob(ROBOT),
+        2,
+        1,
+        T_NOW,
+        0,
+        vec![],
+        vec![],
+        pk(&inter_sk),
+        T_NOW + 100,
+    )
+    .sign(&inter_sk);
+    s.apply_epoch(&prune_epoch, &inter, T_NOW + 100).unwrap();
+
+    // The guest's saved StrongChain row (grant issued at ISSUED <= T_NOW) is evicted
+    // on apply_epoch, and re-presenting the old grant is refused with PrePruneCredential.
+    assert!(s.is_allowed(&guest, &guest_dev, T_NOW + 100).is_none());
+    assert!(matches!(
+        s.verify_new_pairing(&guest_pres, &guest_dev, T_NOW + 101),
+        Err(PairingError::PrePruneCredential {
+            kind: cerulion_pairing::CertKind::Grant,
+            issued_at_ns: ISSUED,
+            pruned_before_ns: T_NOW,
+        })
+    ));
+
+    // Meanwhile, an unrevoked owner desk whose 7-day device cert was issued BEFORE
+    // `pruned_before_ns` (at ISSUED) can still bind via verify_owner_certificate
+    // because device certs are checked against `device_pruned_before_ns` (still 0).
+    let owner_desk = pk(&sk(25));
+    let owner_cert = make_device_cert(
+        owner_desk,
+        owner,
+        pk(&inter_sk),
+        Scope::OWNER_FULL,
+        wide_validity(),
+        ISSUED,
+    )
+    .sign(&inter_sk);
+    let owner_cert_pres =
+        cerulion_pairing::verify::OwnerCertificatePresentationWire::new(inter.clone(), owner_cert);
+    assert_eq!(
+        s.verify_owner_certificate(&owner_cert_pres, &owner_desk, T_NOW + 102)
+            .unwrap(),
+        owner
+    );
+    assert!(s.is_allowed(&owner, &owner_desk, T_NOW + 102).is_some());
+}
+
+#[test]
+fn device_prune_evicts_saved_owner_device_row_and_blocks_old_cert_even_if_revoke_epoch_missed() {
+    let mut s = store();
+    let owner = acct(OWNER);
+    let inter = good_intermediate();
+    let inter_sk = sk(10);
+
+    // Owner claims with desk 1 (account-wide row at T_NOW) and binds desk 2
+    // via verify_owner_certificate (saved row with no expiry, cert issued at ISSUED).
+    s.claim(owner, CHASSIS, PrincipalKind::Human, T_NOW)
+        .unwrap();
+    let stolen_desk = pk(&sk(30));
+    let stolen_cert = make_device_cert(
+        stolen_desk,
+        owner,
+        pk(&inter_sk),
+        Scope::OWNER_FULL,
+        wide_validity(),
+        ISSUED,
+    )
+    .sign(&inter_sk);
+    let stolen_pres =
+        cerulion_pairing::verify::OwnerCertificatePresentationWire::new(inter.clone(), stolen_cert);
+    s.verify_owner_certificate(&stolen_pres, &stolen_desk, T_NOW + 1)
+        .unwrap();
+    assert!(s.is_allowed(&owner, &stolen_desk, T_NOW + 1).is_some());
+
+    // Stolen desk is revoked at T_NOW + 10 and pruned after 7d + 5m. The robot
+    // missed the earlier revocation epoch and receives the pruned epoch directly
+    // (revoked_devices = [], device_pruned_before_ns = T_NOW + 10).
+    let pruned_at = T_NOW + 10;
+    let t_later = T_NOW + 1_000;
+    let pruned_epoch = make_epoch_v3(
+        rob(ROBOT),
+        3,
+        1,
+        0,
+        pruned_at,
+        vec![],
+        vec![],
+        pk(&inter_sk),
+        t_later,
+    )
+    .sign(&inter_sk);
+    s.apply_epoch(&pruned_epoch, &inter, t_later).unwrap();
+
+    // Both the saved device row AND fallback to the pre-prune account-wide owner
+    // row are denied for the stolen desk.
+    assert!(s.is_allowed(&owner, &stolen_desk, t_later).is_none());
+    // Re-presenting the old owner device cert fails with PrePruneCredential.
+    assert!(matches!(
+        s.verify_owner_certificate(&stolen_pres, &stolen_desk, t_later + 1),
+        Err(PairingError::PrePruneCredential {
+            kind: cerulion_pairing::CertKind::Device,
+            issued_at_ns: ISSUED,
+            pruned_before_ns,
+        }) if pruned_before_ns == pruned_at
+    ));
+
+    // A healthy unrevoked owner desk with a renewed device cert issued AFTER
+    // `device_pruned_before_ns` still binds and is admitted.
+    let healthy_desk = pk(&sk(31));
+    let fresh_cert = make_device_cert(
+        healthy_desk,
+        owner,
+        pk(&inter_sk),
+        Scope::OWNER_FULL,
+        wide_validity(),
+        pruned_at + 1,
+    )
+    .sign(&inter_sk);
+    let fresh_pres =
+        cerulion_pairing::verify::OwnerCertificatePresentationWire::new(inter.clone(), fresh_cert);
+    assert_eq!(
+        s.verify_owner_certificate(&fresh_pres, &healthy_desk, t_later + 2)
+            .unwrap(),
+        owner
+    );
+    assert!(s.is_allowed(&owner, &healthy_desk, t_later + 2).is_some());
 }

@@ -15,7 +15,7 @@ mod errors;
 
 pub(crate) use errors::{
     BagError, BorrowLimitExceeded, CerulionError, DecodeError, EncodeError, ReleasedFrame,
-    SchemaError, SchemaMismatch, TransportError as PyTransportError,
+    SchemaError, SchemaMismatch, TfMathError, TransportError as PyTransportError,
 };
 
 mod align;
@@ -24,6 +24,7 @@ mod frame;
 mod publisher;
 mod session;
 mod subscriber;
+mod tf;
 mod typed;
 
 use cerulion_core::WireHeader;
@@ -44,6 +45,7 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("DecodeError", m.py().get_type::<DecodeError>())?;
     m.add("SchemaError", m.py().get_type::<SchemaError>())?;
     m.add("BagError", m.py().get_type::<BagError>())?;
+    m.add("TfMathError", m.py().get_type::<TfMathError>())?;
     m.add("WIRE_HEADER_SIZE", WireHeader::SIZE)?;
     m.add(
         "WIRE_HEADER_VERSION",
@@ -58,6 +60,11 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<typed::PySchemaSet>()?;
     m.add_class::<bag::PyBag>()?;
     m.add_class::<bag::BagRecordIter>()?;
+    m.add_class::<bag::PyBagWriter>()?;
+    m.add_class::<tf::PyUnitQuaternion>()?;
+    m.add_class::<tf::PyTransform>()?;
     m.add_function(wrap_pyfunction!(bag::open_bag, m)?)?;
+    m.add_function(wrap_pyfunction!(bag::create_bag, m)?)?;
+    m.add_function(wrap_pyfunction!(subscriber::wait_any, m)?)?;
     Ok(())
 }

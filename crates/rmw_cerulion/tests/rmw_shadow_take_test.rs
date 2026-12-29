@@ -279,6 +279,19 @@ fn default_qos() -> ffi::rmw_qos_profile_t {
     }
 }
 
+/// Keep an inert heap hook installed for the lifetime of this test process so
+/// forged loaned takes run on the zero-copy forged path (the no-hook copy
+/// fallback is pinned separately in `rmw_loaned_take_safety_test.rs`).
+fn ensure_shadow_test_env_and_hook() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        std::env::set_var("ROS_DISABLE_LOANED_MESSAGES", "0");
+        std::mem::forget(rmw_cerulion::heaphook::TestHookGuard::install(
+            rmw_cerulion::heaphook::HookApi::inert(),
+        ));
+    });
+}
+
 /// Node + subscription + publisher on one topic.
 unsafe fn setup_pair(
     ts: *const ffi::rosidl_message_type_support_t,
@@ -289,6 +302,7 @@ unsafe fn setup_pair(
     *mut ffi::rmw_publisher_t,
     *mut ffi::rmw_subscription_t,
 ) {
+    ensure_shadow_test_env_and_hook();
     let node = setup_node(&format!("{tag}_node_{suffix}"));
     let topic = CString::new(format!("/rmw_shadow/{tag}/{suffix}")).expect("topic");
     let qos = default_qos();
@@ -981,9 +995,12 @@ fn cpp_image_loaned_take_aims_data_into_the_held_sample_and_recycles_the_shadow(
             (*subscription).can_loan_messages,
             "Image-shaped type must be take-loanable"
         );
-        assert!(
-            !(*publisher).can_loan_messages,
-            "the publish-side loan stays fixed-only (a borrow must hand out a whole SHM struct)"
+        // With the heap hook active, an unbounded Image-shaped publisher also
+        // enables windowed-borrow loaning.
+        assert_eq!(
+            (*publisher).can_loan_messages,
+            rmw_cerulion::heaphook::active_hook().is_some(),
+            "publish-side loan for Image-shaped type follows heap-hook availability"
         );
         assert_eq!(
             shadows_built_and_free(subscription),

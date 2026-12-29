@@ -25,6 +25,8 @@
 //!   sessions;
 //! - a viewer gateway pulls a robot topic, and a robot gateway that dials an
 //!   operator pulls the operator's topic, through the full demand path;
+//! - full-duplex traffic on both links delivers puts and queries without
+//!   spurious transport drops;
 //! - a `tcp/`, `udp/...?rel=1` or `#`-config locator fails the open naming
 //!   the locator, and team credentials together with certificate files fail
 //!   the open;
@@ -278,11 +280,28 @@ impl Landing {
 /// closed early; [`Landing::delivered`] holds that order on every run. Panics
 /// when `from` does not see the queryable, or the query does not arrive,
 /// within 10 s.
-fn puts_then_query(from: &dyn Sender, to: &zenoh::Session) -> Landing {
+fn puts_then_query(from: &dyn Sender, to: &zenoh::Session, link: &str, stage: &str) -> Landing {
+    struct QueryFinalizeGuard {
+        sent_at: Instant,
+        finalized_in: std::sync::Arc<std::sync::Mutex<Option<Duration>>>,
+    }
+    impl Drop for QueryFinalizeGuard {
+        fn drop(&mut self) {
+            if let Ok(mut slot) = self.finalized_in.lock() {
+                *slot = Some(self.sent_at.elapsed());
+            }
+        }
+    }
+
     let n = NEXT_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let topic = format!("/team/sentinel_{n}");
     let key = NetworkManager::data_key(&topic);
     let query_key = format!("{SENTINEL_PREFIX}/{n}");
+    let session = from.zenoh_session();
+    let peers_at_entry = (
+        session.info().peers_zid().wait().count(),
+        to.info().peers_zid().wait().count(),
+    );
     let (tx, rx) = mpsc::channel();
     let frames = tx.clone();
     let _sub = to
@@ -299,7 +318,6 @@ fn puts_then_query(from: &dyn Sender, to: &zenoh::Session) -> Landing {
         })
         .wait()
         .unwrap();
-    let session = from.zenoh_session();
     let publisher = session.declare_publisher(key).wait().unwrap();
     let querier = session.declare_querier(query_key).wait().unwrap();
     let seen = querier.matching_listener().wait().unwrap();
@@ -311,14 +329,43 @@ fn puts_then_query(from: &dyn Sender, to: &zenoh::Session) -> Landing {
         {
             Some(status) if status.matching() => break,
             Some(_) => {}
-            None => panic!("the sender sees the receiver's queryable within 10 s"),
+            None => panic!(
+                "{link} ({stage}): the sender sees the receiver's queryable within 10 s \
+                 (peers_at_entry={peers_at_entry:?}, peers_at_timeout=({}, {}))",
+                session.info().peers_zid().wait().count(),
+                to.info().peers_zid().wait().count(),
+            ),
         }
     }
     let routed = publisher.matching_status().wait().unwrap().matching();
+    let peers_at_send = (
+        session.info().peers_zid().wait().count(),
+        to.info().peers_zid().wait().count(),
+    );
     for seq in 0..FRAMES {
         from.put_frame(&topic, frame(seq));
     }
-    querier.get().callback(|_| {}).wait().unwrap();
+    let ok_replies = std::sync::Arc::new(AtomicU64::new(0));
+    let err_replies = std::sync::Arc::new(AtomicU64::new(0));
+    let finalized_in = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let ok_cb = ok_replies.clone();
+    let err_cb = err_replies.clone();
+    let guard = QueryFinalizeGuard {
+        sent_at: Instant::now(),
+        finalized_in: finalized_in.clone(),
+    };
+    querier
+        .get()
+        .callback(move |r| {
+            let _keep_guard = &guard;
+            if r.result().is_ok() {
+                ok_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                err_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        })
+        .wait()
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut arrived = Vec::new();
     loop {
@@ -332,7 +379,19 @@ fn puts_then_query(from: &dyn Sender, to: &zenoh::Session) -> Landing {
                 arrived.push(Arrival::Query);
                 return Landing { routed, arrived };
             }
-            Err(_) => panic!("the query reaches the receiver within 10 s, after {arrived:?}"),
+            Err(_) => {
+                let finalized = finalized_in.lock().ok().and_then(|s| *s);
+                panic!(
+                    "{link} ({stage}): the query reaches the receiver within 10 s, after {arrived:?} \
+                     (routed={routed}, peers_at_entry={peers_at_entry:?}, \
+                     peers_at_send={peers_at_send:?}, peers_at_timeout=({}, {}), \
+                     query_finalized_in={finalized:?}, reply_counts=({} ok, {} err))",
+                    session.info().peers_zid().wait().count(),
+                    to.info().peers_zid().wait().count(),
+                    ok_replies.load(std::sync::atomic::Ordering::Relaxed),
+                    err_replies.load(std::sync::atomic::Ordering::Relaxed),
+                );
+            }
         }
     }
 }
@@ -371,7 +430,7 @@ fn only_a_writer_role_delivers_to_a_robot() {
             "{link}: viewer links"
         );
         assert_eq!(
-            puts_then_query(&viewer, robot.session().unwrap()),
+            puts_then_query(&viewer, robot.session().unwrap(), link, "viewer -> robot"),
             Landing::never_routed(),
             "{link}: the robot declares no subscriber to a viewer, and a viewer's frames never \
              reach it"
@@ -386,7 +445,12 @@ fn only_a_writer_role_delivers_to_a_robot() {
             "{link}: operator links"
         );
         assert_eq!(
-            puts_then_query(&operator, robot.session().unwrap()),
+            puts_then_query(
+                &operator,
+                robot.session().unwrap(),
+                link,
+                "operator -> robot"
+            ),
             Landing::delivered(),
             "{link}: an operator's frames reach the robot, in order, ahead of its query"
         );
@@ -495,13 +559,13 @@ fn a_robot_drops_a_viewer_put_on_ingress() {
         let (robot, locator) = robot_declaring_to_all(link, acme.machine(TeamRole::Robot, 1));
         let operator = raw_dialer(acme.machine(TeamRole::Operator, 3), &locator);
         assert_eq!(
-            puts_then_query(&operator, &robot),
+            puts_then_query(&operator, &robot, link, "raw operator -> robot"),
             Landing::delivered(),
             "{link}: an operator's raw puts arrive, in order, ahead of its query"
         );
         let viewer = raw_dialer(acme.machine(TeamRole::Viewer, 2), &locator);
         assert_eq!(
-            puts_then_query(&viewer, &robot),
+            puts_then_query(&viewer, &robot, link, "raw viewer -> robot"),
             Landing::dropped_on_ingress(),
             "{link}: the robot's ingress rules drop a viewer's puts it routed to"
         );
@@ -918,7 +982,7 @@ fn a_next_ca_cannot_claim_a_current_generation_name() {
             "{link}: the cross session completes the handshake with a next-CA chain"
         );
         assert_eq!(
-            puts_then_query(&attacker, &cross),
+            puts_then_query(&attacker, &cross, link, "forged dialer -> cross"),
             Landing::dropped_on_ingress(),
             "{link}: and drops every put from a current-generation name"
         );
@@ -932,7 +996,7 @@ fn a_next_ca_cannot_claim_a_current_generation_name() {
             .expect("cross session opens");
         let attacker = forged_dialer(g2.machine(TeamRole::Viewer, 7), &forged, &wrong_locator);
         assert_eq!(
-            puts_then_query(&attacker, &wrong),
+            puts_then_query(&attacker, &wrong, link, "forged dialer -> g2-policy cross"),
             Landing::delivered(),
             "{link}: control, a cross session naming g2 takes the forged robot's puts"
         );
@@ -946,7 +1010,7 @@ fn a_next_ca_cannot_claim_a_current_generation_name() {
             .unwrap();
         let g3_raw = zenoh::open(g3_config).wait().unwrap();
         assert_eq!(
-            puts_then_query(&g3_raw, &cross),
+            puts_then_query(&g3_raw, &cross, link, "g3 robot -> cross"),
             Landing::delivered(),
             "{link}: control, a g3 robot's puts reach the g2 cross session"
         );
@@ -998,7 +1062,12 @@ fn a_next_ca_cannot_claim_a_current_generation_name() {
         );
         assert!(peer, "{link}: the cross dialer completes the handshake");
         assert_eq!(
-            puts_then_query(&forged_listener, &cross_dialer),
+            puts_then_query(
+                &forged_listener,
+                &cross_dialer,
+                link,
+                "forged listener -> cross dialer"
+            ),
             Landing::dropped_on_ingress(),
             "{link}: and drops every put from the forged listener"
         );
@@ -1010,7 +1079,12 @@ fn a_next_ca_cannot_claim_a_current_generation_name() {
         .wait()
         .expect("cross dialer opens");
         assert_eq!(
-            puts_then_query(&forged_listener, &wrong_dialer),
+            puts_then_query(
+                &forged_listener,
+                &wrong_dialer,
+                link,
+                "forged listener -> g2-policy cross dialer"
+            ),
             Landing::delivered(),
             "{link}: control, a cross dialer naming g2 takes the forged listener's puts"
         );
@@ -1286,5 +1360,273 @@ fn a_robot_gateway_dials_an_operator_and_pulls_its_topic() {
             true,
         );
         assert_eq!(got, GATEWAY_PLAN.to_vec(), "{link}: every frame arrives");
+    }
+}
+
+/// Full-duplex puts running concurrently in both directions keep the transport
+/// link up and deliver interleaved `puts_then_query` calls on both QUIC and TLS.
+///
+/// Guards against concurrent RX/TX access to a single `rustls::Connection`
+/// (`zenoh-link-tls` 1.10.2 `LinkUnicastTls` data race, fixed in upstream
+/// `eclipse-zenoh/zenoh#2910`), which under full-duplex TLS traffic either
+/// aborts the process (SIGBUS/SIGSEGV) or drops and reconnects the link
+/// mid-query.
+#[test]
+fn full_duplex_traffic_keeps_the_link_up_and_delivers_queries() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use zenoh::sample::SampleKind;
+
+    struct StopOnDrop(Arc<AtomicBool>);
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    // Declared before `pair(...)` so on panic unwind, `StopOnDrop` flips
+    // `stop = true` first, then `operator` and `robot` close (unblocking any
+    // wedged blocking put), and finally this guard joins both writer threads
+    // cleanly without detaching or double-panicking.
+    struct WriterThreads {
+        handles: Vec<std::thread::JoinHandle<Result<(), String>>>,
+    }
+    impl WriterThreads {
+        fn new() -> Self {
+            Self {
+                handles: Vec::with_capacity(2),
+            }
+        }
+        fn push(&mut self, handle: std::thread::JoinHandle<Result<(), String>>) {
+            self.handles.push(handle);
+        }
+        fn join_all(&mut self, link: &str) {
+            for handle in self.handles.drain(..) {
+                let res = handle.join().expect("full-duplex writer thread panicked");
+                assert!(
+                    res.is_ok(),
+                    "{link}: full-duplex writer failed: {}",
+                    res.unwrap_err()
+                );
+            }
+        }
+    }
+    impl Drop for WriterThreads {
+        fn drop(&mut self) {
+            for handle in self.handles.drain(..) {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    let acme = TestTeam::new("acme", 1);
+    for link in LINKS {
+        let mut writers = WriterThreads::new();
+        let (robot, operator) = pair(
+            link,
+            acme.machine(TeamRole::Robot, 1),
+            acme.machine(TeamRole::Operator, 2),
+        );
+        assert!(
+            linked(&operator, Duration::from_secs(10)),
+            "{link}: operator links"
+        );
+        assert!(
+            linked(&robot, Duration::from_secs(10)),
+            "{link}: robot links"
+        );
+
+        let robot_session = robot.session().unwrap();
+        let operator_session = operator.session().unwrap();
+
+        let robot_drops = Arc::new(AtomicUsize::new(0));
+        let operator_drops = Arc::new(AtomicUsize::new(0));
+        let rd = Arc::clone(&robot_drops);
+        let _robot_ev = robot_session
+            .info()
+            .transport_events_listener()
+            .history(false)
+            .callback(move |ev| {
+                if ev.kind() == SampleKind::Delete {
+                    rd.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+            .wait()
+            .unwrap();
+        let od = Arc::clone(&operator_drops);
+        let _operator_ev = operator_session
+            .info()
+            .transport_events_listener()
+            .history(false)
+            .callback(move |ev| {
+                if ev.kind() == SampleKind::Delete {
+                    od.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+            .wait()
+            .unwrap();
+
+        let key_op_to_robot = NetworkManager::data_key("/team/bidi_op_to_robot");
+        let key_robot_to_op = NetworkManager::data_key("/team/bidi_robot_to_op");
+        let recv_on_robot = Arc::new(AtomicUsize::new(0));
+        let recv_on_op = Arc::new(AtomicUsize::new(0));
+        let rr = Arc::clone(&recv_on_robot);
+        let _sub_robot = robot_session
+            .declare_subscriber(key_op_to_robot.clone())
+            .callback(move |_| {
+                rr.fetch_add(1, Ordering::Relaxed);
+            })
+            .wait()
+            .unwrap();
+        let ro = Arc::clone(&recv_on_op);
+        let _sub_op = operator_session
+            .declare_subscriber(key_robot_to_op.clone())
+            .callback(move |_| {
+                ro.fetch_add(1, Ordering::Relaxed);
+            })
+            .wait()
+            .unwrap();
+
+        let pub_op = operator_session
+            .declare_publisher(key_op_to_robot)
+            .congestion_control(CongestionControl::Block)
+            .wait()
+            .unwrap();
+        let pub_robot = robot_session
+            .declare_publisher(key_robot_to_op)
+            .congestion_control(CongestionControl::Block)
+            .wait()
+            .unwrap();
+
+        // Wait until both publishers see their remote subscriber so puts
+        // actually traverse the network link in both directions.
+        let match_deadline = Instant::now() + Duration::from_secs(10);
+        while !(pub_op.matching_status().wait().unwrap().matching()
+            && pub_robot.matching_status().wait().unwrap().matching())
+        {
+            assert!(
+                Instant::now() < match_deadline,
+                "{link}: full-duplex publishers did not match within 10 s"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer_failed = Arc::new(AtomicBool::new(false));
+        let sent_op_count = Arc::new(AtomicUsize::new(0));
+        let sent_robot_count = Arc::new(AtomicUsize::new(0));
+        let traffic_deadline = Instant::now() + Duration::from_secs(30);
+        let payload = vec![0x5Au8; 4096];
+
+        let stop_op = Arc::clone(&stop);
+        let failed_op = Arc::clone(&writer_failed);
+        let count_op = Arc::clone(&sent_op_count);
+        let payload_op = payload.clone();
+        writers.push(std::thread::spawn(move || {
+            while !stop_op.load(Ordering::Relaxed) && Instant::now() < traffic_deadline {
+                if let Err(err) = pub_op.put(payload_op.as_slice()).wait() {
+                    if stop_op.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    failed_op.store(true, Ordering::Relaxed);
+                    return Err(format!("operator put: {err}"));
+                }
+                count_op.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        }));
+
+        let stop_robot = Arc::clone(&stop);
+        let failed_robot = Arc::clone(&writer_failed);
+        let count_robot = Arc::clone(&sent_robot_count);
+        let payload_robot = payload;
+        writers.push(std::thread::spawn(move || {
+            while !stop_robot.load(Ordering::Relaxed) && Instant::now() < traffic_deadline {
+                if let Err(err) = pub_robot.put(payload_robot.as_slice()).wait() {
+                    if stop_robot.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    failed_robot.store(true, Ordering::Relaxed);
+                    return Err(format!("robot put: {err}"));
+                }
+                count_robot.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        }));
+        let _stop_guard = StopOnDrop(Arc::clone(&stop));
+
+        // Confirm full-duplex frames are actively crossing the wire in both
+        // directions before starting the interleaved query rounds.
+        let warmup_deadline = Instant::now() + Duration::from_secs(5);
+        while (recv_on_robot.load(Ordering::Relaxed) == 0
+            || recv_on_op.load(Ordering::Relaxed) == 0)
+            && !writer_failed.load(Ordering::Relaxed)
+            && Instant::now() < warmup_deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !writer_failed.load(Ordering::Relaxed),
+            "{link}: a full-duplex writer failed during warmup"
+        );
+        assert!(
+            recv_on_robot.load(Ordering::Relaxed) > 0 && recv_on_op.load(Ordering::Relaxed) > 0,
+            "{link}: full-duplex traffic did not arrive in both directions within 5 s \
+             (recv_on_robot={}, recv_on_op={})",
+            recv_on_robot.load(Ordering::Relaxed),
+            recv_on_op.load(Ordering::Relaxed),
+        );
+
+        let sent_op_before = sent_op_count.load(Ordering::Relaxed);
+        let sent_robot_before = sent_robot_count.load(Ordering::Relaxed);
+
+        for round in 0..5 {
+            let landing = puts_then_query(
+                &operator,
+                robot_session,
+                link,
+                &format!("bidi round {round}"),
+            );
+            assert_eq!(
+                landing,
+                Landing::delivered(),
+                "{link}: round {round} delivered every put ahead of the query"
+            );
+        }
+
+        let min_puts_deadline = Instant::now() + Duration::from_secs(5);
+        while (sent_op_count.load(Ordering::Relaxed) < 100
+            || sent_robot_count.load(Ordering::Relaxed) < 100
+            || sent_op_count.load(Ordering::Relaxed) <= sent_op_before
+            || sent_robot_count.load(Ordering::Relaxed) <= sent_robot_before)
+            && !writer_failed.load(Ordering::Relaxed)
+            && Instant::now() < min_puts_deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        stop.store(true, Ordering::Relaxed);
+        writers.join_all(link);
+        assert!(
+            sent_op_count.load(Ordering::Relaxed) >= 100
+                && sent_robot_count.load(Ordering::Relaxed) >= 100
+                && sent_op_count.load(Ordering::Relaxed) > sent_op_before
+                && sent_robot_count.load(Ordering::Relaxed) > sent_robot_before,
+            "{link}: both directions kept pumping full-duplex puts across the query rounds \
+             (op={}->{}, robot={}->{})",
+            sent_op_before,
+            sent_op_count.load(Ordering::Relaxed),
+            sent_robot_before,
+            sent_robot_count.load(Ordering::Relaxed),
+        );
+        assert_eq!(
+            robot_drops.load(Ordering::Relaxed),
+            0,
+            "{link}: robot saw spurious transport drops during full-duplex traffic"
+        );
+        assert_eq!(
+            operator_drops.load(Ordering::Relaxed),
+            0,
+            "{link}: operator saw spurious transport drops during full-duplex traffic"
+        );
     }
 }

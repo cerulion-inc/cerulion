@@ -18,6 +18,7 @@ resolver = "2"
 
 [workspace.dependencies]
 # Path deps go up THREE levels: benches/latency/workspace -> repo root.
+cerulion_codegen = { path = "../../../crates/cerulion_codegen" }
 cerulion_core = { path = "../../../crates/cerulion_core" }
 native_ros2_messages = { path = "../../../crates/native_ros2_messages" }
 # The generated fixed-POD message crate (METHODOLOGY §18). A real crate, so the

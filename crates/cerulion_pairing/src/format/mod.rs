@@ -18,7 +18,8 @@ mod types;
 pub use types::{
     AccessGrant, AccessListEpoch, Delegation, DeviceCert, Grant, IntermediateCert, PrincipalKind,
     Role, RootSet, RootSignature, Scope, SignedAccessGrant, SignedDeviceCert, SignedEpoch,
-    SignedGrant, SignedIntermediateCert, Validity,
+    SignedGrant, SignedIntermediateCert, Validity, DEFAULT_SHARE_GRANT_TTL_NS,
+    EPOCH_FORMAT_VERSION_V2, EPOCH_FORMAT_VERSION_V3,
 };
 
 use serde::{Deserialize, Serialize};

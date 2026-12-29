@@ -3,11 +3,10 @@
 //!
 //! # Why this exists
 //!
-//! bagd's taps have NO back-fill: pre-attach retention is exactly each topic's
-//! SHM queue depth (the queue depth IS the loss boundary), which
-//! is 0.25–1 s on kHz topics and tens of milliseconds elsewhere. A black box
-//! needs 30 s. So the recorder keeps its own copy of the recent past, and a
-//! trigger finalizes it into a bag.
+//! Continuous taps exclude earlier publications. Window-only taps may receive
+//! retained frames, but a publisher's history cannot guarantee the requested
+//! window. The recorder keeps its own copy of the recent past and a trigger
+//! finalizes it into a bag.
 //!
 //! This copy lives in the recorder's
 //! memory, not a second SHM ring. The deciding argument was that a frame enters

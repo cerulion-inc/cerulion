@@ -18,14 +18,20 @@ pub(crate) fn command(raw: Result<&str, impl Display>) -> (Input, Option<String>
         Err(err) => return (Input::CommandUnreadable(None), Some(err.to_string())),
     };
     // The RCP JSON codec owns the strings and maps so commands can outlive the input loan.
+    const LIMIT: u64 = 1 << 53;
     match CommandFrame::parse(raw) {
-        Ok(frame) => (Input::Command(frame), None),
+        Ok(frame) if frame.call_id < LIMIT => (Input::Command(frame), None),
+        Ok(_) => (
+            Input::CommandUnreadable(None),
+            Some("call_id must be below 2^53".into()),
+        ),
         Err(err) => {
             // A reply needs an unambiguous ID from a JSON object.
             let id = serde_json::from_str::<CallId>(raw)
                 .ok()
                 .filter(|_| raw.trim_start().starts_with('{'))
-                .map(|id| id.call_id);
+                .map(|id| id.call_id)
+                .filter(|id| *id < LIMIT);
             (Input::CommandUnreadable(id), Some(err.to_string()))
         }
     }

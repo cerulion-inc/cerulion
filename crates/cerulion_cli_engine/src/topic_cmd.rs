@@ -100,15 +100,22 @@ pub fn gather_mirror_provenance() -> BTreeMap<String, String> {
 }
 
 /// Listing identities combine optional attribution with required mirror markers.
-/// A marked mirror with no readable attribution remains REMOTE, with an explicit
-/// unknown-origin label. Marker read errors never downgrade it to a local row.
+/// A marked daemon mirror with no readable attribution remains REMOTE, with an
+/// explicit unknown-origin label. Active graph run-gateway ingress topics carry
+/// both `MirrorOrigin` (for export/source-lease isolation) and `RunIngressOrigin`
+/// (so local CLI listing keeps them under LOCAL). Marker read errors never
+/// downgrade a topic to a local row.
 pub fn gather_mirror_identities() -> CliResult<BTreeMap<String, String>> {
     let mut mirrors = gather_mirror_provenance();
     let transport = cerulion_core::TransportManager::get_or_init()?;
     for topic in transport.network_mirror_topics(cerulion_core::transport::TeardownWait::Bounded)? {
-        mirrors
-            .entry(topic)
-            .or_insert_with(|| "origin unavailable".to_string());
+        if mirrors.contains_key(&topic) {
+            continue;
+        }
+        if transport.is_run_ingress(&topic, cerulion_core::transport::TeardownWait::Bounded)? {
+            continue;
+        }
+        mirrors.insert(topic, "origin unavailable".to_string());
     }
     Ok(mirrors)
 }
@@ -355,23 +362,201 @@ struct ScopedSubscriber {
     _guard: ObservationGuard,
 }
 
+/// Minimum interval between periodic marker re-checks for a run-ingress
+/// observer when the publisher identity has not changed. Per-sample checks
+/// still re-verify immediately whenever a frame arrives from a different
+/// publisher ID (such as a replacement daemon mirror), so zero replacement
+/// frames can slip through while high-rate `topic hz`/`topic bw` loops avoid
+/// opening the marker service on every sample.
+const RUN_INGRESS_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
 enum ObservationGuard {
     None,
     LocalLease {
         _lease: Box<cerulion_core::transport::mirror_origin::LocalObservationLease>,
+    },
+    RunIngress {
+        transport: Arc<cerulion_core::TransportManager>,
+        topic: String,
+        last_check: std::cell::Cell<std::time::Instant>,
+        verified_origin: std::cell::Cell<Option<u128>>,
+        /// Set at attach when the run publisher could not be identified (no
+        /// publisher, or more than one). Frames are then refused.
+        refuse_frames: std::cell::Cell<bool>,
     },
     RemoteDemand {
         _demand: Box<DemandGuard>,
     },
 }
 
+impl ObservationGuard {
+    fn run_ingress(
+        transport: Arc<cerulion_core::TransportManager>,
+        topic: impl Into<String>,
+    ) -> Self {
+        Self::RunIngress {
+            transport,
+            topic: topic.into(),
+            last_check: std::cell::Cell::new(std::time::Instant::now()),
+            verified_origin: std::cell::Cell::new(None),
+            refuse_frames: std::cell::Cell::new(false),
+        }
+    }
+}
+
 impl ScopedSubscriber {
-    fn check_remote(&self) -> CliResult<()> {
+    fn check_run_ingress_now(&self) -> CliResult<()> {
+        if let ObservationGuard::RunIngress {
+            transport,
+            topic,
+            last_check,
+            ..
+        } = &self._guard
+        {
+            if !transport.is_run_ingress(topic, cerulion_core::transport::TeardownWait::Bounded)? {
+                return Err(CliError::Validation(format!(
+                    "run-gateway ingress topic '{topic}' stopped; local observation ended before source change"
+                )));
+            }
+            last_check.set(std::time::Instant::now());
+        }
+        Ok(())
+    }
+
+    /// Pin the run publisher present at attach, before any frame arrives.
+    ///
+    /// The first frame alone cannot identify the run publisher: if the run
+    /// publisher exits before the observer reads a frame, a daemon mirror can
+    /// publish while the run-ingress marker is still present and would
+    /// otherwise become the pinned origin. Exactly one attached publisher at
+    /// attach is the run publisher. With none, it has already exited, and with
+    /// more than one the source is ambiguous, so frames are refused.
+    pub(super) fn pin_run_ingress_publisher(&self) -> Result<(), cerulion_core::TransportError> {
+        if let ObservationGuard::RunIngress {
+            transport,
+            topic,
+            verified_origin,
+            refuse_frames,
+            ..
+        } = &self._guard
+        {
+            let ids = transport.topic_publisher_ids(topic)?;
+            match ids.as_slice() {
+                [id] if *id != 0 => verified_origin.set(Some(*id)),
+                _ => refuse_frames.set(true),
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_run_ingress_sample(&self, origin: u128) -> CliResult<()> {
+        if let ObservationGuard::RunIngress {
+            topic,
+            verified_origin,
+            refuse_frames,
+            ..
+        } = &self._guard
+        {
+            if refuse_frames.get() {
+                return Err(CliError::Validation(format!(
+                    "run-gateway ingress topic '{topic}' stopped; local observation ended before source change"
+                )));
+            }
+            let verified = verified_origin.get();
+            if origin != 0 && verified == Some(origin) {
+                return Ok(());
+            }
+            // A frame from a different publisher is a replacement even while
+            // the run-ingress marker is still present: teardown drops the run
+            // publisher before its marker, so a daemon mirror can publish in
+            // that window.
+            if origin != 0 && verified.is_some_and(|prev| prev != origin) {
+                return Err(CliError::Validation(format!(
+                    "run-gateway ingress topic '{}' changed publisher; local observation ended before source change",
+                    topic
+                )));
+            }
+            self.check_run_ingress_now()?;
+            if origin != 0 {
+                verified_origin.set(Some(origin));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_run_ingress_periodic(&self) -> CliResult<()> {
+        if let ObservationGuard::RunIngress { last_check, .. } = &self._guard {
+            if last_check.get().elapsed() < RUN_INGRESS_CHECK_INTERVAL {
+                return Ok(());
+            }
+            self.check_run_ingress_now()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_remote(&self) -> CliResult<()> {
         #[cfg(unix)]
         if let ObservationGuard::RemoteDemand { _demand } = &self._guard {
             _demand.check_remote()?;
         }
+        self.check_run_ingress_periodic()?;
         Ok(())
+    }
+}
+
+#[cfg(any(test, feature = "test-seams"))]
+static ECHO_BEFORE_WAIT_HOOK_ARMED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "test-seams"))]
+static ECHO_BEFORE_WAIT_HOOK: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(any(test, feature = "test-seams"))]
+fn lock_echo_before_wait_hook(
+) -> std::sync::MutexGuard<'static, Option<Arc<dyn Fn() + Send + Sync>>> {
+    ECHO_BEFORE_WAIT_HOOK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(any(test, feature = "test-seams"))]
+fn run_echo_before_wait_hook() {
+    if !ECHO_BEFORE_WAIT_HOOK_ARMED.load(Ordering::Relaxed) {
+        return;
+    }
+    // Clone the callback and drop the mutex before calling it. The takeover
+    // hook blocks inside the callback, and a panic while it is parked must
+    // not leave this mutex held for the guard's Drop.
+    let hook = lock_echo_before_wait_hook().as_ref().map(Arc::clone);
+    if let Some(f) = hook {
+        f();
+    }
+}
+
+/// Arm the `topic echo` pre-`wait_for_message` seam. The returned guard disarms
+/// on drop, so an arm that panics cannot leave it set for the rest of the
+/// binary. Integration tests enable this through the crate's `test-seams`
+/// feature (see `Cargo.toml`).
+#[cfg(any(test, feature = "test-seams"))]
+#[doc(hidden)]
+pub fn arm_echo_before_wait_hook_for_test(
+    f: Box<dyn Fn() + Send + Sync>,
+) -> EchoBeforeWaitHookGuard {
+    *lock_echo_before_wait_hook() = Some(Arc::from(f));
+    ECHO_BEFORE_WAIT_HOOK_ARMED.store(true, Ordering::Relaxed);
+    EchoBeforeWaitHookGuard(())
+}
+
+/// RAII disarm for [`arm_echo_before_wait_hook_for_test`].
+#[cfg(any(test, feature = "test-seams"))]
+#[doc(hidden)]
+#[must_use = "the seam is armed only while the guard is held"]
+pub struct EchoBeforeWaitHookGuard(());
+
+#[cfg(any(test, feature = "test-seams"))]
+impl Drop for EchoBeforeWaitHookGuard {
+    fn drop(&mut self) {
+        ECHO_BEFORE_WAIT_HOOK_ARMED.store(false, Ordering::Relaxed);
+        *lock_echo_before_wait_hook() = None;
     }
 }
 
@@ -466,6 +651,16 @@ fn ensure_topic_available_with_selection(
     let mirror_robot = gather_mirror_provenance().get(topic).cloned();
     let mut marked_mirror =
         transport.is_network_mirror(topic, cerulion_core::transport::TeardownWait::Bounded)?;
+    // An active graph run-gateway ingress topic carries the required
+    // `MirrorOrigin` marker (refusing export planes and local-producer leases)
+    // plus the companion `RunIngressOrigin` marker. Automatic scope still
+    // checks remote catalogs via `topic_candidates(..., local = true, ...)`
+    // below so a duplicate remote source returns `CliError::AmbiguousTopic`
+    // instead of silently picking the run-gateway stream; `--local` skips
+    // remote queries and attaches directly.
+    let run_ingress = marked_mirror
+        && mirror_robot.is_none()
+        && transport.is_run_ingress(topic, cerulion_core::transport::TeardownWait::Bounded)?;
     #[cfg(unix)]
     let remote_directory = if !killed {
         Some(crate::account_robot_access::automatic::discover()?)
@@ -507,7 +702,10 @@ fn ensure_topic_available_with_selection(
         let selector = selected_robot.map(|robot| robot.route.as_str()).or(robot);
         let selection = crate::account_robot_access::automatic::topic_candidates(
             topic,
-            listed_local && mirror_robot.is_none() && !marked_mirror && selected_robot.is_none(),
+            listed_local
+                && mirror_robot.is_none()
+                && (!marked_mirror || run_ingress)
+                && selected_robot.is_none(),
             &source_catalogs,
             selector,
         )?;
@@ -550,6 +748,45 @@ fn ensure_topic_available_with_selection(
             },
         ));
     }
+    if robot.is_none() && listed_local && run_ingress {
+        // Attach a read-only subscriber directly to the active run-owned
+        // ingress stream without granting a `LocalObservationLease` and without
+        // asking `netd` to open a second writer on the single-writer channel.
+        // Track the run-ingress marker so the observer stops if the run gateway
+        // exits instead of silently reading frames from a replacement daemon
+        // mirror on the freed publisher slot.
+        let guard = ObservationGuard::run_ingress(Arc::clone(&transport), topic);
+        match transport.create_subscriber_open_only(topic) {
+            Ok(subscriber) => {
+                let subscriber = ScopedSubscriber {
+                    subscriber,
+                    _guard: guard,
+                };
+                let still_mirror = transport
+                    .is_network_mirror(topic, cerulion_core::transport::TeardownWait::Bounded)?;
+                let still_run_ingress = still_mirror
+                    && transport
+                        .is_run_ingress(topic, cerulion_core::transport::TeardownWait::Bounded)?;
+                if still_run_ingress {
+                    subscriber.pin_run_ingress_publisher()?;
+                    return Ok((transport, subscriber, TopicSource::Local));
+                }
+                marked_mirror = still_mirror;
+            }
+            Err(e) => {
+                if !transport.data_service_missing(topic) {
+                    return Err(e.into());
+                }
+                tracing::debug!(
+                    topic = %topic,
+                    error = %e,
+                    "run-owned ingress topic's data service disappeared during open; falling through"
+                );
+                marked_mirror = transport
+                    .is_network_mirror(topic, cerulion_core::transport::TeardownWait::Bounded)?;
+            }
+        }
+    }
     if robot.is_none()
         && matches!(
             classify_observed_topic(listed_local, mirror_robot.is_some() || marked_mirror),
@@ -559,47 +796,67 @@ fn ensure_topic_available_with_selection(
         // Only explicit local scope (including the environment kill-switch)
         // claims a local source for the full observation. Automatic retains its
         // existing local-direct behavior. Acquire before opening the subscriber.
-        let guard = if killed {
-            let lease = transport.acquire_local_topic_lease(topic).map_err(|e| {
-                CliError::Validation(local_lease_refusal_message(&e, scope, &env_kill))
-            })?;
-            ObservationGuard::LocalLease {
-                _lease: Box::new(lease),
-            }
-        } else {
-            ObservationGuard::None
-        };
-        match transport.create_subscriber_open_only(topic) {
-            Ok(subscriber) => {
-                // Bundle immediately: any later failure drops the subscriber
-                // before the local lease. Retain the identity recheck as well.
-                let subscriber = ScopedSubscriber {
-                    subscriber,
-                    _guard: guard,
-                };
-                marked_mirror = transport
-                    .is_network_mirror(topic, cerulion_core::transport::TeardownWait::Bounded)?;
-                if !marked_mirror {
-                    return Ok((transport, subscriber, TopicSource::Local));
+        //
+        // A local-scope lease on a channel with no publisher pins nothing
+        // local: the channel can be left listed by another subscriber after a
+        // run gateway stopped, and the lease would refuse that gateway's
+        // restart from the moment it is taken. Check for a publisher before
+        // taking the lease or opening a subscriber, and treat a publisherless
+        // channel as not local.
+        let publisherless_before_lease = killed && transport.topic_publisher_ids(topic)?.is_empty();
+        if !publisherless_before_lease {
+            let guard = if killed {
+                let lease = transport.acquire_local_topic_lease(topic).map_err(|e| {
+                    CliError::Validation(local_lease_refusal_message(&e, scope, &env_kill))
+                })?;
+                ObservationGuard::LocalLease {
+                    _lease: Box::new(lease),
                 }
-            }
-            // DISCRIMINATE the failure. A LISTED topic whose data service
-            // is GONE (`data_service_missing` ⇒ the open failed `DoesNotExist`) is
-            // a STALE re-injection mirror — do NOT surface its "verify your graph
-            // YAML" local error for what is really a remote topic; fall through to
-            // the netd demand rung. ANY OTHER failure (slot/listener exhaustion,
-            // type-skew) is on a topic that DOES exist and carries an actionable
-            // remedy — surface it DIRECTLY, never masked by the remote not-found.
-            Err(e) => {
-                if !transport.data_service_missing(topic) {
-                    return Err(e.into());
+            } else {
+                ObservationGuard::None
+            };
+            match transport.create_subscriber_open_only(topic) {
+                Ok(subscriber) => {
+                    // Bundle immediately: any later failure drops the subscriber
+                    // before the local lease. Retain the identity recheck as well.
+                    let subscriber = ScopedSubscriber {
+                        subscriber,
+                        _guard: guard,
+                    };
+                    marked_mirror = transport.is_network_mirror(
+                        topic,
+                        cerulion_core::transport::TeardownWait::Bounded,
+                    )?;
+                    if !marked_mirror {
+                        // Recheck under the lease: a publisher present before the
+                        // lease can exit while the subscriber opens. Release the
+                        // subscriber and then the lease and treat the topic as not
+                        // local.
+                        let publisherless_lease =
+                            killed && transport.topic_publisher_ids(topic)?.is_empty();
+                        if !publisherless_lease {
+                            return Ok((transport, subscriber, TopicSource::Local));
+                        }
+                    }
                 }
-                tracing::debug!(
-                    topic = %topic,
-                    error = %e,
-                    "listed local topic's data service is gone (stale re-injection mirror) — falling through to the netd demand rung"
-                );
-                // fall through to the remote rung below.
+                // DISCRIMINATE the failure. A LISTED topic whose data service
+                // is GONE (`data_service_missing` ⇒ the open failed `DoesNotExist`) is
+                // a STALE re-injection mirror, so do NOT surface its "verify your graph
+                // YAML" local error for what is really a remote topic; fall through to
+                // the netd demand rung. ANY OTHER failure (slot/listener exhaustion,
+                // type-skew) is on a topic that DOES exist and carries an actionable
+                // remedy, so surface it DIRECTLY, never masked by the remote not-found.
+                Err(e) => {
+                    if !transport.data_service_missing(topic) {
+                        return Err(e.into());
+                    }
+                    tracing::debug!(
+                        topic = %topic,
+                        error = %e,
+                        "listed local topic's data service is gone (stale re-injection mirror), falling through to the netd demand rung"
+                    );
+                    // fall through to the remote rung below.
+                }
             }
         }
     }
@@ -4959,7 +5216,20 @@ fn echo_observed(
         // `decide_observer_pacing`).
         let wait_started = std::time::Instant::now();
         subscriber.check_remote()?;
+        let mut source_err: Option<CliError> = None;
+        // Test seam: pause exactly before the next `wait_for_message` so a
+        // takeover test can replace the publisher while the observer is known
+        // to be at that boundary (never a fixed sleep).
+        #[cfg(any(test, feature = "test-seams"))]
+        run_echo_before_wait_hook();
         let received = subscriber.wait_for_message(OBSERVER_HEARTBEAT, |msg| {
+            if source_err.is_some() {
+                return;
+            }
+            if let Err(err) = subscriber.check_run_ingress_sample(msg.origin()) {
+                source_err = Some(err);
+                return;
+            }
             let header = msg.header();
             let payload = msg.payload();
             if let Some(last) = last_seq {
@@ -5014,6 +5284,9 @@ fn echo_observed(
             );
             writeln!(writer, "---").ok();
         });
+        if let Some(err) = source_err {
+            return Err(err);
+        }
 
         match received {
             // `Ok(0)` = the wait returned with nothing displayed — either the
@@ -5168,9 +5441,21 @@ pub fn topic_hz_with_selection(
         let wait_started = std::time::Instant::now();
         let before = timestamps.len();
         subscriber.check_remote()?;
-        if let Err(e) = subscriber.wait_for_message(wait, |msg| {
+        let mut source_err: Option<CliError> = None;
+        let wait_result = subscriber.wait_for_message(wait, |msg| {
+            if source_err.is_some() {
+                return;
+            }
+            if let Err(err) = subscriber.check_run_ingress_sample(msg.origin()) {
+                source_err = Some(err);
+                return;
+            }
             timestamps.push(msg.header().timestamp_ns);
-        }) {
+        });
+        if let Some(err) = source_err {
+            return Err(err);
+        }
+        if let Err(e) = wait_result {
             // Same SIGINT-during-blocking-wait class as `topic_echo`
             // — a Ctrl-C arriving while blocked here interrupts the wait,
             // surfacing as an `Err` indistinguishable in type from a genuine
@@ -5342,11 +5627,22 @@ pub fn topic_info_with_selection(
         TopicSource::Local => Duration::from_secs(1),
     };
     let mut captured: Option<(u64, u32, u64)> = None;
+    let mut source_err: Option<CliError> = None;
     subscriber.check_remote()?;
     let _ = subscriber.wait_for_message(wait, |msg| {
+        if source_err.is_some() {
+            return;
+        }
+        if let Err(err) = subscriber.check_run_ingress_sample(msg.origin()) {
+            source_err = Some(err);
+            return;
+        }
         let header = msg.header();
         captured = Some((header.schema_hash, header.sequence, header.timestamp_ns));
     });
+    if let Some(err) = source_err {
+        return Err(err);
+    }
 
     subscriber.check_remote()?;
     let Some((schema_hash, sequence, timestamp_ns)) = captured else {

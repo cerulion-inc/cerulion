@@ -257,6 +257,9 @@ pub unsafe extern "C" fn rmw_init(
                 // re-zeroed a live struct by hand) is refused per rmw.h with
                 // the struct untouched.
                 if !crate::adopt_take::context_started(context) {
+                    if crate::replay::is_replay() {
+                        crate::replay::refuse_at_start("rmw context is already live");
+                    }
                     return RMW_RET_INVALID_ARGUMENT;
                 }
                 let ctx = &mut *context;
@@ -333,6 +336,9 @@ pub unsafe extern "C" fn rmw_init(
                 RMW_RET_OK
             }
             Err(e) => {
+                if crate::replay::is_replay() {
+                    crate::replay::refuse_at_start(&e);
+                }
                 tracing::error!(error = %e, "rmw_init failed");
                 RMW_RET_ERROR
             }
@@ -372,7 +378,7 @@ pub unsafe extern "C" fn rmw_shutdown(context: *mut ffi::rmw_context_t) -> rmw_r
         // count would let that repeat drive the count to zero under a live
         // context).
         if !crate::adopt_take::context_ended(context) {
-            tracing::debug!("rmw_shutdown on an already-shut-down context — the rmw.h no-op");
+            tracing::debug!("rmw_shutdown on an already-shut-down context (rmw.h no-op)");
             return RMW_RET_OK;
         }
         // Delivery log: flush what is recorded. Replay: write the verdict so far.

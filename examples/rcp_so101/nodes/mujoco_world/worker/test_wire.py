@@ -63,6 +63,19 @@ class Setpoints(unittest.TestCase):
         self.assertEqual(r.feed(SETPOINTS[3:11]), [])
         self.assertEqual(r.feed(SETPOINTS[11:] + b"\x02\x00\x00\x00S\x00"), [[(0, 0.5), (2, -1.0)], []])
 
+    def test_a_non_finite_position_is_a_protocol_error(self):
+        # IEEE 754 f64 NaN, +inf and -inf, little-endian, beside a finite 0.5.
+        for bad in (bytes([0, 0, 0, 0, 0, 0, 0xF8, 0x7F]),
+                    bytes([0, 0, 0, 0, 0, 0, 0xF0, 0x7F]),
+                    bytes([0, 0, 0, 0, 0, 0, 0xF0, 0xFF])):
+            data = b"\x14\x00\x00\x00S\x02\x00" + bad + b"\x01" + F_0_5
+            with self.assertRaises(wire.ProtocolError, msg=bad):
+                wire.SetpointReader(3).feed(data)
+        # A finite entry before the bad one is still refused with the whole frame.
+        data = b"\x14\x00\x00\x00S\x02\x00" + F_0_5 + b"\x01" + bytes([0, 0, 0, 0, 0, 0, 0xF8, 0x7F])
+        with self.assertRaises(wire.ProtocolError):
+            wire.SetpointReader(3).feed(data)
+
     def test_a_broken_frame_is_refused(self):
         cases = [
             (3, b"\x02\x00\x00\x00X\x00"),  # unknown kind

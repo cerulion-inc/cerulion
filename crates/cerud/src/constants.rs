@@ -24,8 +24,9 @@ pub const CERULION_OPS_PORT_ENV: &str = "CERULION_OPS_PORT";
 /// `<STATE_ROOT>/current` symlink (see [`crate::deploy`]).
 pub const DEFAULT_STATE_ROOT: &str = "/var/lib/cerulion";
 
-/// The control-lease **deadman window**: if the lease holder does not renew
-/// within this window, the deadman fires and the robot enters the safe frame.
+/// The control-lease **deadman window**: the default TTL of a lease. If the
+/// lease holder does not renew within its TTL, the lease lapses. A lapse frees
+/// the lease and sends no stop to the robot.
 ///
 /// **ROBOT_CONFIRM** — 500 ms is a PLACEHOLDER. The final window is confirmed
 /// on-robot at integration time (it depends on the actuator control-loop rate
@@ -33,8 +34,8 @@ pub const DEFAULT_STATE_ROOT: &str = "/var/lib/cerulion";
 /// not bake it into any actuation contract without the on-robot confirmation.
 pub const LEASE_DEADMAN_WINDOW_MS_ROBOT_CONFIRM: u64 = 500;
 
-/// Human-readable description of the safe frame the deadman/e-stop drives the
-/// robot into.
+/// Human-readable description of the safe frame reported with a deadman or
+/// e-stop result. Nothing sends it to the robot.
 ///
 /// **ROBOT_CONFIRM** — the actual safe-frame CONTENTS (which actuators to
 /// zero, which brakes to engage, the ramp profile) are a PLACEHOLDER confirmed

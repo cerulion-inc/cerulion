@@ -110,223 +110,6 @@ fn spawn_bagd(
     std::thread::spawn(move || run_bagd(mgr, cfg, shutdown))
 }
 
-/// [`spawn_bagd`], with the test's `tracing` span CARRIED onto the recorder
-/// thread.
-///
-/// `tracing-test` scopes its capture to a span entered on the TEST thread, and a
-/// thread spawned inside the test does not inherit it — so by default a recorder
-/// on its own thread emits lines `logs_contain` can never see. Carrying
-/// `Span::current()` across and entering it in the worker is what lets an arm
-/// keep BOTH halves it needs: the recorder on its own thread (so the test body
-/// stays free to drive the stimulus and then OBSERVE), and its lines inside the
-/// capture. Only the arms that RENDEZVOUS on a recorder line use it — everything
-/// else keeps the plain spawn, so no arm acquires a log dependency it does not
-/// need.
-fn spawn_bagd_traced(
-    mgr: Arc<TransportManager>,
-    cfg: BagdConfig,
-    shutdown: Arc<AtomicBool>,
-) -> JoinHandle<Result<BagdSummary, BagdError>> {
-    let span = tracing::Span::current();
-    std::thread::spawn(move || {
-        let _entered = span.enter();
-        run_bagd(mgr, cfg, shutdown)
-    })
-}
-
-/// The fragment that identifies bagd's CHANNEL-SET-CLOSED line.
-///
-/// `ensure_writer` emits it (`CHANNEL_SET_CLOSED_DISCOVERY_ON_MSG`, at `info!`)
-/// in the same breath as it stamps `BagdSummary::channel_set_closed_after` —
-/// one statement before `spawn_writer_thread`, which is what makes
-/// `Recorder::bag_exists` true. `apply_discovery` runs at the TOP of a drive
-/// pass and `ensure_writer` further down the SAME pass, so the next discovery
-/// decision after this line is taken a full pass later, with the writer handle
-/// already set. Once it is out, EVERY subsequent decision sees
-/// `bag_created == true` — which is exactly the precondition the arms below
-/// need.
-const CHANNEL_SET_CLOSED_MARKER: &str = "bagd CHANNEL SET CLOSED";
-
-/// The fragment that identifies bagd's POST-CREATION verdict line.
-///
-/// `apply_discovery` emits it at WARN, exactly once per topic, at the instant it
-/// mints [`UntappedReason::AppearedAfterBagCreation`] — and the ledger insert the
-/// coverage manifest is built from is the very next statement on the same
-/// thread, inside the same uninterruptible call. So the line appearing IS the
-/// state the manifest assertions depend on.
-const POST_CREATION_VERDICT_MARKER: &str = "appeared after the bag was created";
-
-/// How often [`await_post_creation_verdict`] asks.
-///
-/// Coarser than [`TAP_ATTACH_POLL`] on purpose: the capture probe COPIES the
-/// whole process-global buffer on every call, and that buffer accumulates for the
-/// lifetime of the test binary, so a 5 ms poll would spend the wait cloning it
-/// and holding the writer's mutex against the very recorder it is waiting for.
-const VERDICT_POLL: Duration = Duration::from_millis(25);
-
-/// PURE: does the capture hold a SINGLE line that is bagd's post-creation
-/// verdict FOR `topic`?
-///
-/// # Why one line, and not two `logs_contain` calls
-///
-/// The first cut of this rendezvous asked `logs_contain(MARKER) &&
-/// logs_contain(topic)`, which searches the cumulative capture INDEPENDENTLY:
-/// it is satisfied when the marker was logged for SOME topic and the name under
-/// test appears in ANY unrelated line — and unrelated lines naming it are
-/// guaranteed, since `cerulion_core`'s publisher logs `topic=` on create and on
-/// drop. So the wait could return before the recorder had minted a verdict for
-/// THIS producer, which is the exact state the arms then assert: the rendezvous
-/// would have been sound only by the accident of each arm having one
-/// post-creation producer, and would have silently stopped discriminating the
-/// moment an arm grew a second. A rendezvous that can be satisfied by the wrong
-/// observation is not a rendezvous.
-///
-/// The verdict is ONE event, so the predicate is one line. The level token is
-/// matched as well as the text, per the repo's per-line predicate discipline: a
-/// reporter demoted to `info!` would keep every word and lose the point.
-fn verdict_line_present(lines: &[&str], topic: &str) -> bool {
-    lines.iter().any(|line| {
-        line.split_whitespace().any(|t| t == "WARN")
-            && line.contains(POST_CREATION_VERDICT_MARKER)
-            && line.contains(topic)
-    })
-}
-
-/// Block until bagd has CLOSED its channel set — the precondition every
-/// "appeared after bag creation" arm depends on.
-///
-/// # Why this is a condition and not a sleep
-///
-/// These arms create a producer that must land AFTER the bag exists, and they
-/// used to establish that with a fixed sleep. That is elapsed time standing in
-/// for a state, and the state is load-dependent: creation waits for the LATER of
-/// the settle hold releasing (`DISCOVERY_SETTLE_MIN` = 500 ms with nothing new
-/// discovered, capped at 2 s) and every declared tap learning its schema.
-/// MEASURED on an idle desk, the disclosure arm closed its channel set at
-/// 506-522 ms and created its late producer at 607-610 ms - a margin under
-/// 100 ms.
-///
-/// When the margin is lost the producer appears while the set is still OPEN, so
-/// discovery TAPS it - correct bagd behaviour, and the exact inverse of the
-/// arm's oracle. It is also self-reinforcing: a tap that is ADDED restarts the
-/// quiet window, which re-extends the hold, so the arm cannot recover by
-/// waiting. That is what fired on main CI (run 31659934041) after the first
-/// fix landed — reported by the verdict rendezvous as a 20 s timeout
-/// with the topic TAPPED.
-///
-/// A single `logs_contain` is sound here, unlike the per-topic verdict (see
-/// [`verdict_line_present`]): this is ONE global event per recording, with
-/// nothing to correlate against a second fact. The capture is already scoped to
-/// this test's span, and each arm runs one recorder.
-fn await_channel_set_closed(logs_contain: fn(&str) -> bool) {
-    let start = Instant::now();
-    while !logs_contain(CHANNEL_SET_CLOSED_MARKER) {
-        assert!(
-            start.elapsed() < TAP_ATTACH_DEADLINE,
-            "bagd never closed its channel set after {:?}: no `{CHANNEL_SET_CLOSED_MARKER}` line. \
-             Creation waits for the LATER of the settle hold releasing and every declared tap \
-             learning its schema, so either a declared tap never received a frame or the hold \
-             never released — and every assertion below about a producer 'appearing after bag \
-             creation' would otherwise be tested against a channel set that was still OPEN",
-            start.elapsed()
-        );
-        std::thread::sleep(VERDICT_POLL);
-    }
-}
-
-/// Build the single-event rendezvous predicate for `$topic`.
-///
-/// A macro rather than a function because it has to reach the `logs_assert` that
-/// `#[traced_test]` INJECTS into each test body — it is the only public route to
-/// the capture as LINES (`logs_contain` collapses it to one substring test), and
-/// a free function has no path to it. The closure hands those lines to
-/// [`verdict_line_present`] and REPORTS the answer instead of asserting it,
-/// which is what makes one per-line predicate usable as a wait condition.
-macro_rules! verdict_probe {
-    ($topic:expr) => {{
-        let probe = $topic.to_string();
-        move || {
-            let seen = std::cell::Cell::new(false);
-            logs_assert(|lines: &[&str]| {
-                seen.set(verdict_line_present(lines, &probe));
-                Ok(())
-            });
-            seen.get()
-        }
-    }};
-}
-
-/// Block until bagd has MINTED the `appeared_after_bag_creation` verdict for
-/// `topic`: the `await_discovered_tap` rendezvous, applied to an OBSERVATION rather
-/// than to a tap attach.
-///
-/// # Why this is a condition and not a sleep
-///
-/// A producer created after the bag exists can never be TAPPED (MCAP channels
-/// are frozen at creation), so `await_discovered_tap`'s port-count rendezvous has
-/// nothing to watch: the recorder's whole reaction is a ledger entry. Sleeping a
-/// fixed multiple of [`DISCOVERY_RESCAN_INTERVAL`] and then finalizing is
-/// therefore a bet that a loaded runner completes one scanner cadence AND one
-/// drive-loop apply inside the window — and it is a bet that loses in the
-/// direction that reads as a product bug: the manifest comes back with the topic
-/// simply absent, which is indistinguishable from the recorder having decided
-/// not to report it. It fired three times in one day on main CI,
-/// `left: None / right: Some(AppearedAfterBagCreation)`.
-///
-/// So the rendezvous is the STATE the assertion depends on. The scan runs on the
-/// discovery worker thread and is applied by the drive loop, neither of which
-/// exposes a counter to a test; the WARN is emitted at the one call site that
-/// mints the verdict, so it is the observable. The ceiling is a LIVENESS
-/// backstop stated in seconds, never the property under test.
-///
-/// `minted` is the SINGLE-EVENT predicate — build it with [`verdict_probe`],
-/// which requires the marker and the topic on ONE line. See
-/// [`verdict_line_present`] for why a two-substring search over the whole
-/// capture is not good enough to wait on.
-fn await_post_creation_verdict(
-    mgr: &TransportManager,
-    topic: &str,
-    mut minted: impl FnMut() -> bool,
-) {
-    let start = Instant::now();
-    loop {
-        if minted() {
-            return;
-        }
-        if start.elapsed() >= TAP_ATTACH_DEADLINE {
-            // Two very different failures reach this line, and a timeout that
-            // did not say which would turn an inverted oracle into "flaky".
-            let diagnosis = if mgr.topic_subscriber_count(topic) == 0 {
-                "its data service has NO subscriber port, so the recorder did not tap it either — \
-                 discovery never observed it at all, which is a starved recorder or a broken \
-                 harness"
-            } else {
-                // Sound as far as it goes: `plan_discovery` opens a tap ONLY on
-                // the `!bag_created` branch, so a subscriber port really does
-                // prove the set was open when discovery saw this topic. The
-                // mistaken reading here was "real
-                // regression rather than a timing miss", which sent a reader
-                // hunting a bagd bug for what was, on main CI run 31659934041,
-                // this arm's own precondition losing a ~90 ms race against a
-                // load-stretched settle window. With `await_channel_set_closed`
-                // now gating the producer's creation that benign reading is
-                // excluded, so this state is genuinely suspicious — but the
-                // wording states the FACT and leaves the verdict open.
-                "its data service HAS a subscriber port, so the recorder TAPPED it, which it does \
-                 only while the channel set is still OPEN. Since this arm waits for the \
-                 channel-set-closed breadcrumb before creating the producer, the set was reopened \
-                 or the producer was created too early — check the ordering before blaming bagd"
-            };
-            panic!(
-                "bagd never minted the post-creation verdict for '{topic}' after {:?} (the \
-                 enumeration fallback cadence is {DISCOVERY_RESCAN_INTERVAL:?}): {diagnosis}",
-                start.elapsed()
-            );
-        }
-        std::thread::sleep(VERDICT_POLL);
-    }
-}
-
 /// Fast cadences, status OFF, discovery ON (the `graph run --record` default).
 fn discovery_cfg(
     out: std::path::PathBuf,
@@ -805,91 +588,6 @@ fn a_producer_appearing_after_arm_is_picked_up_by_discovery_and_marked_late() {
 // ===========================================================================
 // DISCLOSURE — say what you are not tapping
 // ===========================================================================
-
-/// THE silent-lie regression pin.
-///
-/// A live producer that the recording does NOT contain must be named, with its
-/// reason, in the bag's own manifest — and the run must not be able to present
-/// itself as clean. The assertion is on the MANIFEST (a durable artifact a
-/// reader can check months later), not on a log line that scrolls away.
-///
-/// `frames_lost` is asserted to be 0 IN THE SAME BODY on purpose: that is
-/// precisely the reading the original field report got, and it was truthful. It counts
-/// loss within the tapped set and says nothing about a producer outside it. The
-/// two assertions together are the whole bug.
-///
-/// HARNESS NOTE: the recorder runs on a SPAN-CARRYING thread
-/// ([`spawn_bagd_traced`]) so this body can rendezvous on the verdict it is
-/// about to assert. See [`await_post_creation_verdict`] for why the sleep this
-/// replaced could not be made reliable by lengthening it.
-#[test]
-#[serial_test::serial]
-#[tracing_test::traced_test]
-fn a_live_producer_the_bag_does_not_contain_is_named_with_its_reason() {
-    let mgr = make_manager(16);
-    let declared = unique_topic("silent_declared");
-    let unrecorded = unique_topic("silent_unrecorded");
-    let out = unique_out("silent");
-    let ready = unique_out("silent_ready");
-
-    let mut declared_pub = producer(&mgr, &declared);
-
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let cfg = discovery_cfg(
-        out.clone(),
-        vec![TapSpec::attach(&declared)],
-        ready.clone(),
-        Duration::from_millis(200),
-    );
-    let handle = spawn_bagd_traced(mgr.clone(), cfg, shutdown.clone());
-    assert!(wait_for_file(&ready, Duration::from_secs(10)), "bagd ready");
-
-    // Publish so the single declared tap learns its schema, then WAIT for the
-    // channel set to actually close. The 500 ms sleep this replaces was not
-    // "the bag is created immediately": creation waits for the LATER of the
-    // settle hold releasing and schema learning, which measured 506-522 ms
-    // against a producer created at 607-610 ms — a ~90 ms margin that a loaded
-    // runner erases (main CI run 31659934041).
-    publish_oracle(&mut declared_pub, "d", 2);
-    await_channel_set_closed(logs_contain);
-
-    // Only NOW does the second producer appear. Its channel can never exist in
-    // this bag (MCAP channels are registered at creation and are immutable), so
-    // the recorder's only correct move is to name it.
-    let mut late_pub = producer(&mgr, &unrecorded);
-    publish_oracle(&mut late_pub, "z", 3);
-    // Rendezvous on the recorder having OBSERVED it, rather than
-    // sleeping a few enumeration cadences and finalizing into whatever happened to
-    // have run. Under CI load the scan lost that race and the manifest came back
-    // with no entry at all — which reads as the recorder deciding not to report,
-    // the exact defect this arm exists to catch.
-    await_post_creation_verdict(&mgr, &unrecorded, verdict_probe!(&unrecorded));
-    let summary = finish(handle, &shutdown);
-
-    assert!(
-        !user_channels(&out).contains(&unrecorded),
-        "precondition: this producer is genuinely absent from the bag"
-    );
-    assert_eq!(
-        summary.frames_lost, 0,
-        "precondition: the TAPPED set lost nothing — exactly the reading that made \
-         the original bug invisible"
-    );
-
-    let coverage = read_coverage(&out);
-    assert_eq!(
-        coverage.untapped.get(&unrecorded),
-        Some(&UntappedReason::AppearedAfterBagCreation),
-        "a live producer absent from the bag MUST be named with its reason"
-    );
-    assert_eq!(
-        coverage.gap_count(),
-        1,
-        "the run must count as coverage-incomplete, so its terminal line cannot \
-         read clean"
-    );
-    assert_eq!(summary.record_coverage, coverage);
-}
 
 /// The recorder's OWN status channel is live, and is excluded BY RULE — so it is
 /// reported as excluded rather than as a coverage gap.
@@ -1598,16 +1296,6 @@ fn a_discovered_producer_whose_subscriber_slots_are_full_is_named_with_its_error
 /// sees the log, and the original field report's second defect was precisely a
 /// clean-looking terminal summary printed beside unrecorded live producers.
 ///
-/// HARNESS NOTE: `run_bagd` runs on the TEST thread here, with the stimulus on a
-/// helper thread — the inverse of every other arm in this file. `tracing-test`
-/// scopes its capture to the test's own SPAN, and a thread spawned inside the
-/// test does not inherit it, so a recorder on a plainly spawned thread emits
-/// lines this assertion can never see. (Measured: with the usual harness the
-/// capture held zero lines containing "coverage" while the manifest showed the
-/// gap.) A later flake fix added [`spawn_bagd_traced`], which CARRIES the span
-/// across and so lifts that restriction; this arm keeps the inverted harness
-/// because it works and re-shaping a passing test is churn the flake fix does
-/// not need. Both shapes put the recorder's lines in the capture.
 #[test]
 #[serial_test::serial]
 #[tracing_test::traced_test]
@@ -1627,37 +1315,17 @@ fn an_incomplete_recording_says_so_on_its_terminal_line() {
         ready.clone(),
         Duration::from_millis(200),
     );
-    // No hold: force the channel set closed early so the late producer lands in
-    // the untapped ledger.
     cfg.discovery_settle = Duration::ZERO;
-
-    let stim_mgr = mgr.clone();
-    let stim_ready = ready.clone();
-    let stim_topic = unrecorded.clone();
-    let stim_shutdown = shutdown.clone();
+    let _hostile = publisher_with_subscriber_slots(&mgr, &unrecorded, 1, 4096);
+    let _holder = mgr.create_data_only_subscriber(&unrecorded).unwrap();
+    let stop = shutdown.clone();
     let stimulus = std::thread::spawn(move || {
-        assert!(
-            wait_for_file(&stim_ready, Duration::from_secs(10)),
-            "bagd ready"
-        );
+        await_bagd_ready(&ready, "declared producer");
         publish_oracle(&mut declared_pub, "d", 2);
-        // Same precondition as the disclosure arm. `discovery_settle` is ZERO here,
-        // so only schema learning gates creation — but that is still a state, not
-        // a duration, and a loaded runner can take longer over it than any sleep
-        // this arm would pick.
-        await_channel_set_closed(logs_contain);
-        let mut late_pub = producer(&stim_mgr, &stim_topic);
-        publish_oracle(&mut late_pub, "z", 2);
-        // The same rendezvous the disclosure arm uses. The `gap_count`
-        // precondition below needs the recorder to have OBSERVED this producer,
-        // and a fixed sleep bets on a loaded runner completing one scanner
-        // cadence plus one drive-loop apply inside it.
-        await_post_creation_verdict(&stim_mgr, &stim_topic, verdict_probe!(&stim_topic));
-        stim_shutdown.store(true, Ordering::Relaxed);
+        stop.store(true, Ordering::Relaxed);
     });
-
-    let summary = run_bagd(mgr.clone(), cfg, shutdown.clone()).expect("clean finalize");
-    stimulus.join().expect("stimulus thread");
+    let summary = run_bagd(mgr, cfg, shutdown).expect("clean finalize");
+    stimulus.join().unwrap();
 
     assert_eq!(summary.record_coverage.gap_count(), 1, "precondition");
 
@@ -1672,7 +1340,7 @@ fn an_incomplete_recording_says_so_on_its_terminal_line() {
                 l.split_whitespace().any(|t| t == "WARN")
                     && l.contains("coverage INCOMPLETE")
                     && l.contains(&topic)
-                    && l.contains("appeared_after_bag_creation")
+                    && l.contains("attach_failed")
             })
             .collect();
         if named.len() == 1 {
@@ -2066,28 +1734,12 @@ fn a_discovery_off_run_does_not_promise_a_coverage_report_it_will_never_write() 
     });
 }
 
-/// EARLY RELEASE. A settled live set releases bag creation on the QUIET rule,
-/// far below the cap.
-///
-/// The oracle is the CHANNEL SET being closed, observed through a second
-/// producer created well after the floor and reported
-/// `AppearedAfterBagCreation`. The previous version of this arm asserted only
-/// that the run finished in under 15 s against a 30 s cap — which the SHUTDOWN
-/// path satisfies on its own (`discovery_hold = !shutting && ..`), so it passed
-/// with the quiet rule deleted and proved a different guarantee than its name.
-///
-/// HARNESS NOTE: the oracle is a post-creation verdict, so this arm
-/// carries the same rendezvous — and the same span-carrying recorder thread — as
-/// the disclosure arm. A deleted quiet rule still fails it loudly: the late
-/// producer would be TAPPED, which [`await_post_creation_verdict`] reports by
-/// name rather than as a timeout.
+/// The file must open before shutdown and before the settle cap can release it.
 #[test]
 #[serial_test::serial]
-#[tracing_test::traced_test]
 fn a_settled_live_set_releases_the_bag_on_the_quiet_rule_not_the_cap() {
     let mgr = make_manager(16);
     let declared = unique_topic("settle_declared");
-    let late = unique_topic("settle_late");
     let out = unique_out("settle");
     let ready = unique_out("settle_ready");
 
@@ -2108,35 +1760,13 @@ fn a_settled_live_set_releases_the_bag_on_the_quiet_rule_not_the_cap() {
         ready.clone(),
         Duration::from_millis(500),
     );
-    // A cap so large that ONLY the quiet rule can close the channel set inside
-    // this test's lifetime. If the quiet rule is removed, the hold runs to this
-    // cap, the late producer below is still discoverable, and it is TAPPED
-    // rather than reported — which inverts the oracle.
-    cfg.discovery_settle = Duration::from_secs(30);
-    let handle = spawn_bagd_traced(mgr.clone(), cfg, shutdown.clone());
-    assert!(wait_for_file(&ready, Duration::from_secs(10)), "bagd ready");
-
+    cfg.discovery_settle = Duration::from_secs(60);
+    let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
+    await_bagd_ready(&ready, "settled source");
     publish_oracle(&mut declared_pub, "d", 2);
-    // Wait for the channel set to CLOSE, rather than sleeping past the floor and
-    // hoping the quiet rule fired inside the margin. This also sharpens the
-    // oracle: with the quiet rule deleted the set closes only at the 30 s cap
-    // above, which is beyond this rendezvous' ceiling, so that variant fails here
-    // — naming the unreleased hold — instead of further down.
-    await_channel_set_closed(logs_contain);
-
-    let mut late_pub = producer(&mgr, &late);
-    publish_oracle(&mut late_pub, "l", 2);
-    await_post_creation_verdict(&mgr, &late, verdict_probe!(&late));
+    await_bag_created(&out);
     let summary = finish(handle, &shutdown);
 
-    let coverage = read_coverage(&out);
-    assert_eq!(
-        coverage.untapped.get(&late),
-        Some(&UntappedReason::AppearedAfterBagCreation),
-        "the quiet rule must have closed the channel set long before the 30 s cap — a producer \
-         arriving after the floor is REPORTED, not tapped"
-    );
-    assert!(!user_channels(&out).contains(&late));
     // The declared recording is intact.
     let expected: Vec<Vec<u8>> = (0..2)
         .map(|i| build_frame(HASH, i, 1_000 + i as u64, &oracle_body("d", i)))
@@ -2412,5 +2042,343 @@ fn a_live_runs_registry_is_neither_recorded_nor_reported_as_a_gap() {
         coverage.gap_count(),
         0,
         "and it must certainly not count as a coverage gap"
+    );
+}
+
+/// A tap only covers frames sent after it connects. Read in physical order so
+/// a channel in the summary cannot rescue an out-of-order data section.
+#[test]
+#[serial_test::serial]
+fn an_open_bag_records_a_new_topic_from_attachment_without_backfill() {
+    use mcap::records::Record;
+
+    let mgr = make_manager(16);
+    let declared = unique_topic("initial");
+    let out = unique_out("open");
+    let ready = unique_out("open_ready");
+    let mut initial = producer(&mgr, &declared);
+    let mut cfg = discovery_cfg(
+        out.clone(),
+        vec![TapSpec::attach(&declared)],
+        ready.clone(),
+        Duration::from_secs(10),
+    );
+    cfg.discovery_excludes = vec!["/excluded/".into()];
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
+    await_bagd_ready(&ready, "initial source");
+    publish_oracle(&mut initial, "initial", 1);
+    await_bag_created(&out);
+
+    // If discovery wins the race, that send is not a pre-attach control.
+    let early = build_frame(HASH, 99, 900, b"before attachment");
+    let (late, mut publisher) = (0..4)
+        .find_map(|_| {
+            let topic = unique_topic("late");
+            let mut p = producer(&mgr, &topic);
+            (p.publish_raw(&early).unwrap() == 0).then_some((topic, p))
+        })
+        .expect("need a send with no receiver");
+    let attached = await_condition(TAP_ATTACH_DEADLINE, || {
+        mgr.topic_subscriber_count(&late) == 1
+    });
+    if !attached {
+        let summary = finish(handle, &shutdown);
+        panic!(
+            "late source never attached: {:?}",
+            summary.record_coverage.untapped.get(&late)
+        );
+    }
+
+    // A later tap speaks first. Its batch must not lock the silent tap to hash 0.
+    let excluded = unique_topic("excluded");
+    let _excluded = producer(&mgr, &excluded);
+    let other = unique_topic("other");
+    let mut other_pub = producer(&mgr, &other);
+    await_discovered_tap(&mgr, &other);
+    let other_frame = build_frame(HASH + 1, 0, 950, b"other");
+    assert_eq!(other_pub.publish_raw(&other_frame).unwrap(), 1);
+    assert!(
+        await_condition(TAP_ATTACH_DEADLINE, || {
+            std::fs::read(&out)
+                .unwrap()
+                .windows(other.len())
+                .any(|w| w == other.as_bytes())
+        }),
+        "other channel registered while the first tap is silent"
+    );
+    publish_oracle(&mut publisher, "late", 3);
+    let summary = finish(handle, &shutdown);
+    assert_eq!(summary.bag_paths.as_slice(), std::slice::from_ref(&out));
+
+    let bytes = std::fs::read(&out).unwrap();
+    let mut channels = std::collections::BTreeMap::new();
+    let mut hashes = std::collections::BTreeMap::new();
+    let mut frames = Vec::new();
+    let mut coverage: Option<RecordCoverage> = None;
+    for record in mcap::read::ChunkFlattener::new(&bytes).unwrap() {
+        match record.unwrap() {
+            Record::Schema { header, data } => {
+                hashes.insert(
+                    header.id,
+                    cerulion_bag::SchemaDescriptor::decode(&data)
+                        .unwrap()
+                        .schema_hash,
+                );
+            }
+            Record::Channel(c) => {
+                assert_ne!(c.topic, excluded);
+                if c.topic == late {
+                    assert_eq!(hashes[&c.schema_id], HASH);
+                }
+                channels.insert(c.id, c.topic);
+            }
+            Record::Message { header, data } => {
+                let topic = channels
+                    .get(&header.channel_id)
+                    .expect("channel before message");
+                if topic == &late {
+                    frames.push((header.sequence, data.into_owned()));
+                }
+            }
+            Record::Attachment { header, data, .. }
+                if header.name == RECORD_COVERAGE_ATTACHMENT =>
+            {
+                coverage = Some(serde_json::from_slice(&data).unwrap());
+            }
+            Record::DataEnd(_) => break,
+            _ => {}
+        }
+    }
+    let expected: Vec<_> = (0..3)
+        .map(|i| {
+            (
+                i,
+                build_frame(HASH, i, 1_000 + u64::from(i), &oracle_body("late", i)),
+            )
+        })
+        .collect();
+    assert_eq!(frames, expected);
+    assert_eq!(frames_for(&out, &other), [other_frame]);
+    assert_eq!(
+        frames_for(&out, &declared),
+        [build_frame(HASH, 0, 1_000, b"initial-0")]
+    );
+    let coverage = coverage.expect("coverage attachment");
+    let entry = &coverage.tapped[&late];
+    assert_eq!(entry.source, TapSource::Discovered);
+    assert!(entry.attached_late);
+    assert_eq!(entry.frames_recorded, 3);
+    assert_eq!(
+        entry.schema_source,
+        Some(cerulion_bagd::SchemaSource::Unresolved)
+    );
+    assert!(!coverage.untapped.contains_key(&late));
+    assert!(matches!(
+        coverage.untapped.get(&excluded),
+        Some(UntappedReason::ExcludedByRequest { .. })
+    ));
+    assert_eq!(
+        read_health(&out).topics[&late].loss_counting_basis,
+        Some(LossCountingBasis::PrefixInvisible)
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn an_open_bag_excludes_a_new_network_mirror_without_registry_attribution() {
+    use cerulion_core::transport::{network::ReinjectOutcome, TeardownWait};
+    use cerulion_core::wire::MaxSliceLen;
+
+    let mgr = make_manager(16);
+    let initial = unique_topic("initial");
+    let mirrored = unique_topic("remote");
+    let local = unique_topic("local");
+    let out = unique_out("late_mirror");
+    let ready = unique_out("mirror_ready");
+    let mut first = producer(&mgr, &initial);
+    let cfg = discovery_cfg(
+        out.clone(),
+        vec![TapSpec::attach(&initial)],
+        ready.clone(),
+        Duration::from_secs(10),
+    );
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
+    await_bagd_ready(&ready, "initial source");
+    publish_oracle(&mut first, "initial", 1);
+    await_bag_created(&out);
+
+    let injector = mgr
+        .create_remote_ingress_injector(&mirrored, HASH, MaxSliceLen::const_new(256))
+        .unwrap();
+    assert!(mgr
+        .is_network_mirror(&mirrored, TeardownWait::Never)
+        .unwrap());
+    let mut publisher = producer(&mgr, &local);
+    await_discovered_tap(&mgr, &local);
+    let outcome = injector.reinject_raw(&build_frame(HASH, 0, 1_000, b"remote"));
+    publish_oracle(&mut publisher, "local", 1);
+    finish(handle, &shutdown);
+
+    let coverage = read_coverage(&out);
+    assert_eq!(coverage.mirrors_established, Some(true));
+    assert_eq!(
+        frames_for(&out, &local),
+        [build_frame(HASH, 0, 1_000, b"local-0")]
+    );
+    assert_eq!(outcome, ReinjectOutcome::Injected { recipients: 0 });
+    assert!(!user_channels(&out).contains(&mirrored));
+    assert!(matches!(
+        coverage.untapped.get(&mirrored),
+        Some(UntappedReason::RemoteMirror { .. })
+    ));
+}
+
+#[test]
+#[serial_test::serial]
+fn a_discovered_local_tap_refuses_remote_takeover_until_it_closes() {
+    use cerulion_core::wire::MaxSliceLen;
+
+    let mgr = make_manager(16);
+    let initial = unique_topic("initial");
+    let late = unique_topic("takeover");
+    let out = unique_out("takeover");
+    let ready = unique_out("takeover_ready");
+    let mut first = producer(&mgr, &initial);
+    let cfg = discovery_cfg(
+        out.clone(),
+        vec![TapSpec::attach(&initial)],
+        ready.clone(),
+        Duration::from_secs(10),
+    );
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
+    await_bagd_ready(&ready, "initial source");
+    publish_oracle(&mut first, "initial", 1);
+    await_bag_created(&out);
+
+    let mut local = producer(&mgr, &late);
+    await_discovered_tap(&mgr, &late);
+    let before = build_frame(HASH, 0, 1_000, b"local");
+    assert_eq!(local.publish_raw(&before).unwrap(), 1);
+    assert!(await_condition(TAP_ATTACH_DEADLINE, || {
+        std::fs::read(&out)
+            .unwrap()
+            .windows(late.len())
+            .any(|w| w == late.as_bytes())
+    }));
+    drop(local);
+    assert_eq!(mgr.topic_subscriber_count(&late), 1);
+    let remote = || mgr.create_remote_ingress_injector(&late, HASH, MaxSliceLen::const_new(256));
+    let refusal = match remote() {
+        Ok(injector) => {
+            let sent = injector.reinject_raw(&build_frame(HASH, 1, 1_001, b"remote"));
+            finish(handle, &shutdown);
+            let frames = frames_for(&out, &late);
+            panic!(
+                "remote takeover: {sent:?}, recorded {} frames",
+                frames.len()
+            );
+        }
+        Err(error) => error,
+    };
+    assert!(matches!(
+        refusal,
+        cerulion_core::TransportError::MirrorIdentity { .. }
+    ));
+
+    let mut replacement = producer(&mgr, &late);
+    let after = build_frame(HASH, 1, 1_001, b"local replacement");
+    assert_eq!(replacement.publish_raw(&after).unwrap(), 1);
+    finish(handle, &shutdown);
+    drop(replacement);
+    assert_eq!(frames_for(&out, &late), [before, after]);
+    assert_eq!(read_coverage(&out).tapped[&late].frames_recorded, 2);
+    let _released = remote().expect("closing the recorder releases the local source");
+}
+
+#[test]
+#[serial_test::serial]
+fn a_late_channels_catalog_crosses_the_rotation_cap_and_survives_rotation() {
+    let mgr = make_manager(16);
+    let initial = unique_topic("rotate_initial");
+    let late = unique_topic("rotate_late");
+    let silent = unique_topic("rotate_silent");
+    let out = unique_out("rotate_late");
+    let ready = unique_out("rotate_ready");
+    let mut first = producer(&mgr, &initial);
+    let mut cfg = discovery_cfg(
+        out.clone(),
+        vec![TapSpec::attach(&initial)],
+        ready.clone(),
+        Duration::from_secs(10),
+    );
+    const CAP: u64 = 32 * 1024;
+    cfg.size_cap_bytes = Some(CAP);
+    let text = format!("uint32 value\n# {}\n", "sensor ".repeat(5000));
+    let hash = cerulion_core::codegen::parse_rosmsg(&text, "Reading", Some("sensor_test"))
+        .unwrap()
+        .schema_hash();
+    let name = "sensor_test/Reading";
+    cfg.schema_catalog = Some(cerulion_bag::BagSchemaCatalog::new(
+        vec![cerulion_core::SchemaDoc {
+            qualified: name.into(),
+            encoding: cerulion_core::SchemaEncoding::Msg,
+            text: text.clone(),
+            deps: Vec::new(),
+        }],
+        vec![cerulion_core::SchemaHashName {
+            schema_hash: hash,
+            qualified: name.into(),
+        }],
+    ));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
+    await_bagd_ready(&ready, "rotation");
+    publish_oracle(&mut first, "initial", 1);
+    await_bag_created(&out);
+
+    let _silent = producer(&mgr, &silent);
+    let mut p = producer(&mgr, &late);
+    await_discovered_tap(&mgr, &silent);
+    await_discovered_tap(&mgr, &late);
+    assert!(!out.with_extension("1.mcap").exists());
+    let zero = build_frame(hash, 0, 1_000, &42u32.to_le_bytes());
+    let one = build_frame(hash, 1, 1_001, &43u32.to_le_bytes());
+    assert_eq!(p.publish_raw(&zero).unwrap(), 1);
+    await_bag_created(&out.with_extension("1.mcap"));
+    assert_eq!(p.publish_raw(&one).unwrap(), 1);
+    await_bag_created(&out.with_extension("2.mcap"));
+    let summary = finish(handle, &shutdown);
+
+    for (path, expected) in [(&summary.bag_paths[0], zero), (&summary.bag_paths[1], one)] {
+        assert_eq!(frames_for(path, &late), [expected]);
+        let catalog = BagReader::open(path).unwrap().schema_catalog().unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        let mut catalogs = mcap::read::ChunkFlattener::new(&bytes)
+            .unwrap()
+            .filter_map(|r| match r.unwrap() {
+                mcap::records::Record::Attachment { header, data, .. }
+                    if header.name == cerulion_bag::SCHEMA_DOCS_ATTACHMENT =>
+                {
+                    Some(data.len())
+                }
+                _ => None,
+            });
+        let payload = catalogs.next().unwrap();
+        assert!(catalogs.next().is_none());
+        assert!(bytes.len() >= CAP as usize && bytes.len() - payload < CAP as usize);
+        assert_eq!(catalog.name_for_hash(hash), Some(name));
+        assert_eq!(catalog.docs[0].text, text);
+    }
+    let last = summary.bag_paths.last().unwrap();
+    assert!(user_channels(last).contains(&silent));
+    let coverage = read_coverage(last);
+    assert_eq!(coverage.tapped[&silent].frames_recorded, 0);
+    assert_eq!(coverage.tapped[&late].frames_recorded, 2);
+    assert_eq!(
+        coverage.tapped[&late].schema_source,
+        Some(cerulion_bagd::SchemaSource::LocalCorpus)
     );
 }

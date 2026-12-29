@@ -1,0 +1,34 @@
+[package]
+name = "cerulion_codegen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+description = "Schema parser, wire layout resolver, and Rust message code generator for Cerulion build scripts"
+readme = "README.md"
+keywords = ["robotics", "ros2", "codegen", "messages", "cerulion"]
+categories = ["development-tools::build-utils", "science::robotics"]
+# What a crates.io download carries: this crate's own sources, its README,
+# the text of the AGPL-3.0-only license it is published under, and this
+# manifest.
+include = ["src/", "Cargo.toml", "README.md", "LICENSE"]
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+# Dependency policy (enforced by `cerulion_hygiene/tests/dependency_rules_test.rs`):
+# serde + serde_json + serde_yaml + thiserror + tracing ONLY. NO cerulion_core,
+# NO iceoryx2, NO zenoh, NO tokio, NO iroh, NO proc-macro crates outside serde
+# and thiserror. Build scripts depend on this crate so they never compile the
+# Cerulion runtime stack on the host.
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+thiserror = "2"
+tracing = { version = "0.1.44", features = ["release_max_level_info"] }
