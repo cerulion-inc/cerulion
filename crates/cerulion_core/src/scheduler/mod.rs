@@ -3925,7 +3925,9 @@ impl Scheduler {
     }
 
     /// Re-anchor every `Period` node's `next_fire_ns` to `anchor + interval`
-    /// (reading `self.clock.now_ns()` when `anchor_ns` is `None`).
+    /// (reading `self.clock.now_ns()` when `anchor_ns` is `None`, and clamping
+    /// any supplied anchor to `<= now_ns` so a raw wall timestamp can never push
+    /// a deadline ahead of a paused run clock).
     ///
     /// Called at the end of `GraphRuntime::build_with_scheduler` (after every
     /// node's transport resources, liveliness watches, and doorbells are wired)
@@ -3933,7 +3935,8 @@ impl Scheduler {
     /// never replays as a step-1 catch-up burst. Under `VirtualClock`
     /// (`now_ns() == 0` at build) this is a no-op (`0 + interval`).
     pub(crate) fn rebaseline_period_deadlines(&mut self, anchor_ns: Option<u64>) {
-        let anchor = anchor_ns.unwrap_or_else(|| self.clock.now_ns());
+        let now_ns = self.clock.now_ns();
+        let anchor = anchor_ns.map_or(now_ns, |a| a.min(now_ns));
         for node in self.nodes.values_mut() {
             if let TriggerPolicy::Period { interval, .. } = &node.policy {
                 node.next_fire_ns = Some(anchor.saturating_add(interval.as_nanos() as u64));

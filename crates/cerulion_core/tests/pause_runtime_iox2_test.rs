@@ -735,3 +735,66 @@ fn a_pause_that_ended_early_does_not_excuse_a_peer_that_is_late_afterwards() {
         Some(Duration::from_millis(300)),
     );
 }
+
+/// A free-run `PausableClock` worker paused across its shared start epoch must
+/// anchor its first `Period` deadline on the frozen run clock, not on the raw
+/// boot-monotonic shared epoch (which fell during the pause and would delay the
+/// first tick after resume by the pre-epoch pause span).
+#[test]
+fn shared_start_during_startup_pause_anchors_period_on_run_clock() {
+    let page = page("shared_start_pause");
+    let clock: Arc<dyn Clock> = Arc::new(PausableClock::new(Arc::clone(&page)));
+    let fires = Arc::new(AtomicU64::new(0));
+    let mgr = manager("pause_rt_shared_start", Arc::clone(&clock));
+    let (config, factories) = ticker_graph("prtssp", Arc::clone(&fires));
+    let mut rt = GraphRuntime::build_live_free_run(
+        config,
+        factories,
+        &mgr,
+        Arc::clone(&clock),
+        None,
+        cerulion_core::MonitorWaitPolicy::off(),
+        CrossProcessWiring::requirements_only(None),
+    )
+    .expect("build the live ticker");
+    rt.attach_pause(Arc::clone(&page));
+
+    // Pause BEFORE the shared start epoch (200ms ahead in raw wall time), so
+    // the run clock stays frozen at `frozen_at` while raw wall time crosses the
+    // epoch and `run_live` takes `SharedStart::OnTime`.
+    page.pause();
+    let frozen_at = clock.now_ns();
+    let shared_epoch_ns = real_ns().saturating_add(200_000_000);
+    rt.start_live_at_shared_epoch(shared_epoch_ns)
+        .expect("arm shared start");
+
+    let run = LiveRun::new(&rt);
+    std::thread::scope(|s| {
+        let helper = s.spawn(|| {
+            let started = Instant::now();
+            while !run.holds() && started.elapsed() < Duration::from_secs(30) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                run.holds(),
+                "run_live must cross the shared start and enter the pause hold"
+            );
+            run.stop();
+        });
+        rt.run_live(&run.running).expect("run_live");
+        helper.join().expect("helper");
+    });
+
+    assert_eq!(fires.load(Ordering::Relaxed), 0, "no tick ran while paused");
+    assert_eq!(clock.now_ns(), frozen_at, "run clock stayed frozen");
+    // Ticker has period_ms = 4. Seeding from raw `shared_epoch_ns` would put
+    // the first deadline ~204ms ahead of the frozen run clock; seeding from the
+    // run clock places it at exactly 4ms.
+    assert_eq!(
+        rt.live_timeout_for_test(),
+        Duration::from_millis(4),
+        "first Period deadline after startup pause across shared epoch must \
+         sit one period (4ms) past the frozen run clock, not past raw wall epoch"
+    );
+    rt.shutdown();
+}

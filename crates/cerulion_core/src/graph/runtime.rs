@@ -16702,9 +16702,18 @@ impl GraphRuntime {
             && self.scheduler.steps_begun() == 0
             && !self.scheduler.period_schedule_restored()
         {
+            // A shared start epoch is raw `real_ns()`. Once the run's pause
+            // page has seen any pause transition, `PausableClock` is offset
+            // from raw `real_ns()` (or frozen across the epoch), so seed from
+            // the scheduler clock's own current reading instead of raw wall
+            // time.
+            #[cfg(unix)]
+            let pause_touched = self.pause.as_ref().is_some_and(|p| p.epoch() > 0);
+            #[cfg(not(unix))]
+            let pause_touched = false;
             let anchor = match start {
-                SharedStart::OnTime(epoch_ns) => Some(epoch_ns),
-                SharedStart::Stopped(_) | SharedStart::Missed { .. } | SharedStart::Unarmed => None,
+                SharedStart::OnTime(epoch_ns) if !pause_touched => Some(epoch_ns),
+                _ => None,
             };
             self.scheduler.rebaseline_period_deadlines(anchor);
         }
