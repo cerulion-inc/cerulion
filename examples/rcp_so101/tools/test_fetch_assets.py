@@ -334,6 +334,97 @@ class Fetch(unittest.TestCase):
                 self.assertEqual(after, before)
                 self.assertFalse((self.root.parent / "outside").exists())
 
+    def test_an_installed_urdf_naming_a_mesh_dropped_from_the_lock_changes_nothing(self):
+        files = self.prepare_meshes()
+        files["LICENSE"] = LICENSE_SHA
+        self.assertEqual(self.run_with(files), 0)
+        (self.root / "assets/so_arm100/LICENSE").write_bytes(b"stale\n")
+        for keep_installed in (True, False):
+            with self.subTest(keep_installed=keep_installed):
+                if not keep_installed:
+                    # Only the cached asset URDF remains; it is also known before downloading.
+                    (self.root / "body/robot.urdf").unlink(missing_ok=True)
+                before = self.snapshot()
+                with mock.patch.object(fetch_assets.urllib.request, "urlopen",
+                                       wraps=fetch_assets.urllib.request.urlopen) as urlopen:
+                    self.assertEqual(self.run_with({URDF_PATH: MESH_URDF_SHA, "LICENSE": LICENSE_SHA}), 1)
+                after = self.snapshot()
+                before.pop("assets.lock", None)
+                after.pop("assets.lock", None)
+                self.assertEqual(after, before)
+                urlopen.assert_not_called()
+
+    def test_prefix_collisions_in_the_lock_are_refused_before_changing_anything(self):
+        files = self.prepare_meshes()
+        files["LICENSE"] = LICENSE_SHA
+        self.assertEqual(self.run_with(files), 0)
+        (self.root / "assets/so_arm100/LICENSE").write_bytes(b"stale\n")
+        before = self.snapshot()
+        before.pop("assets.lock")
+        for pair in (("new/a", "new/a/child"), ("new/a/child", "new/a")):
+            with self.subTest(pair=pair):
+                bad = {**files, **{path: LICENSE_SHA for path in pair}}
+                with mock.patch.object(fetch_assets.urllib.request, "urlopen",
+                                       wraps=fetch_assets.urllib.request.urlopen) as urlopen:
+                    self.assertEqual(self.run_with(bad), 1)
+                after = self.snapshot()
+                after.pop("assets.lock")
+                self.assertEqual(after, before)
+                urlopen.assert_not_called()
+                self.assertFalse((self.root / "assets/so_arm100/new").exists())
+
+    def test_a_symlinked_body_mesh_withdraws_the_urdf_and_stale_assets_without_following_it(self):
+        files = self.prepare_meshes()
+        files["LICENSE"] = LICENSE_SHA
+        body = self.root / "body"
+        stale = self.root / "assets/so_arm100/LICENSE"
+        for kind in ("mesh", "parent", "dangling", "body"):
+            with self.subTest(kind=kind):
+                shutil.rmtree(body, ignore_errors=True)
+                if body.is_symlink():
+                    body.unlink()
+                self.assertEqual(self.run_with(files), 0)
+                stale.write_bytes(b"stale\n")
+                outside = self.root.parent / f"outside-{kind}"
+                outside.mkdir()
+                if kind == "mesh":
+                    victim = outside / "base.stl"
+                    victim.write_bytes(MESH)
+                    link = body / "assets/base.stl"
+                    link.unlink()
+                    link.symlink_to(victim)
+                elif kind == "dangling":
+                    link = body / "assets/base.stl"
+                    link.unlink()
+                    link.symlink_to(outside / "missing.stl")
+                elif kind == "parent":
+                    link = body / "assets"
+                    link.rename(outside / "assets")
+                    link.symlink_to(outside / "assets", target_is_directory=True)
+                else:
+                    link = body
+                    body.rename(outside / "body")
+                    body.symlink_to(outside / "body", target_is_directory=True)
+
+                def outside_files():
+                    return {str(p.relative_to(outside)): p.read_bytes()
+                            for p in outside.rglob("*") if p.is_file()}
+
+                untouched = outside_files()
+                with mock.patch.object(fetch_assets.urllib.request, "urlopen") as urlopen:
+                    self.assertEqual(self.run_with(files), 1)
+                    urlopen.assert_not_called()
+                self.assertTrue(link.is_symlink())
+                self.assertEqual(outside_files(), untouched)
+                if kind == "body":
+                    self.assertEqual((outside / "body/robot.urdf").read_bytes(), MESH_URDF)
+                    self.assertEqual(stale.read_bytes(), b"stale\n")
+                else:
+                    self.assertFalse((body / "robot.urdf").exists())
+                    self.assertFalse(stale.exists())
+                self.assertEqual(self.leftovers(), [])
+        body.unlink()
+
     def test_a_failed_rerun_does_not_leave_the_old_urdf_beside_a_missing_or_different_mesh(self):
         files = self.prepare_meshes()
         body_urdf = self.root / "body/robot.urdf"

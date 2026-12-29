@@ -8,12 +8,14 @@ digest is kept. The robot URDF is then copied to `body/robot.urdf`, with each
 mesh it names at the same path relative to it (`body/assets/`), so a URDF loader
 finds them.
 
-A run locks the workspace, validates the whole lock, downloads and verifies what
-is missing, parses the URDF, stages every file, and only then publishes, with
-`body/robot.urdf` last. Removal follows one rule: an invalid lock changes nothing;
-once the lock is valid, and before any download, the run removes every pinned
-asset that does not match it, and removes `body/robot.urdf` if that file or any
-mesh it names does not match it. Those are the only installed files it removes.
+A run locks the workspace, validates everything it can know before downloading,
+downloads and verifies what is missing, parses the URDF, stages every file, and
+only then publishes, with `body/robot.urdf` last. If the lock, or a URDF already
+on disk that matches it, is invalid, the run changes nothing. With a valid lock
+and URDF, before any download, the run removes every pinned asset that does not
+match the lock, and removes `body/robot.urdf` if that file or any mesh it names
+does not match it or cannot be used safely. Those are the only installed files
+it removes. Refused body mesh destinations then stop the run before downloading.
 Runs on the same workspace are serialized.
 """
 
@@ -48,6 +50,15 @@ def under_assets(dest, path):
     if rel == Path("assets"):
         raise FetchError("assets.lock names assets/ itself instead of a file")
     return rel
+
+
+def check_collisions(paths):
+    """Refuse two files where one would also have to be the other's folder."""
+    paths = set(paths)
+    for path in sorted(paths):
+        for parent in path.parents:
+            if parent in paths:
+                raise FetchError(f"{parent} is named as a file and as a parent folder of {path}")
 
 
 def check_path(root, rel):
@@ -90,6 +101,7 @@ def read_lock(root):
             plan[rel] = (source["url"].replace("{path}", path), digest)
     if URDF_FROM not in plan:
         raise FetchError(f"assets.lock does not pin {URDF_FROM}")
+    check_collisions(plan)
     check_path(root, URDF_TO)
     return plan
 
@@ -97,30 +109,41 @@ def read_lock(root):
 def body_copies(urdf, plan):
     """{asset file: body/ path}: the URDF and each mesh it names."""
     copies = {URDF_FROM: URDF_TO}
+    targets = {URDF_TO: URDF_FROM}
     for mesh in ET.parse(io.BytesIO(urdf)).getroot().iter("mesh"):
         name = PurePosixPath(mesh.get("filename", ""))
         src = Path(URDF_FROM.parent, *name.parts)
         if src not in plan:
             raise FetchError(f"{URDF_FROM} names a mesh that assets.lock does not pin: {name}")
         dst = Path(URDF_TO.parent, *name.parts)
-        if dst == URDF_TO:
-            raise FetchError(f"{URDF_FROM} names a mesh that collides with {URDF_TO}")
+        if targets.setdefault(dst, src) != src:
+            raise FetchError(f"{URDF_FROM} names more than one file for {dst}")
         copies[src] = dst
+    check_collisions(targets)
     return copies
 
 
-def body_is_installed(root, plan):
-    if not matches(root / URDF_TO, plan[URDF_FROM][1]):
-        return False
-    try:
-        copies = body_copies((root / URDF_TO).read_bytes(), plan)
-    except (FetchError, ET.ParseError):
-        return False
-    ok = True
+def preflight_body(root, plan, keep):
+    """Validate any local URDF that matches the lock. Return whether the body is
+    complete and any refused body destination, whose error waits until the
+    installed files that no longer match have been removed."""
+    installed = matches(root / URDF_TO, plan[URDF_FROM][1])
+    local = URDF_TO if installed else URDF_FROM if URDF_FROM in keep else None
+    if local is None:
+        return False, None
+    copies = body_copies((root / local).read_bytes(), plan)
+    ok = installed
+    refused = None
     for src, dst in copies.items():
-        check_path(root, dst)
+        try:
+            check_path(root, dst)
+        except FetchError as e:
+            ok = False
+            if refused is None:
+                refused = e
+            continue
         ok = matches(root / dst, plan[src][1]) and ok
-    return ok
+    return ok, refused
 
 
 def fetch(root):
@@ -137,14 +160,17 @@ def fetch(root):
 def fetch_locked(root):
     plan = read_lock(root)
     keep = {rel for rel, (_, digest) in plan.items() if matches(root / rel, digest)}
-    body_ok = body_is_installed(root, plan)
+    body_ok, refused = preflight_body(root, plan, keep)
 
-    # The only removals: installed files that do not match this valid lock.
+    # The only removals: installed files that do not match this valid lock or
+    # whose body mesh destination is unsafe. read_lock checked URDF_TO itself.
     if not body_ok:
         (root / URDF_TO).unlink(missing_ok=True)
     for rel in plan:
         if rel not in keep:
             (root / rel).unlink(missing_ok=True)
+    if refused is not None:
+        raise refused
 
     assets = root / "assets"
     created_assets = not assets.exists()
@@ -158,7 +184,7 @@ def fetch_locked(root):
                 path.write_bytes(data)
                 staged[dst] = path
 
-            # obtain, verify and stage every missing asset.
+            # Obtain, verify and stage every missing asset.
             for rel, (url, digest) in plan.items():
                 if rel in keep:
                     print(f"ok      {rel}")
@@ -174,14 +200,14 @@ def fetch_locked(root):
             def content(rel):
                 return staged.get(rel, root / rel).read_bytes()
 
-            # parse the URDF and stage the complete body.
+            # Parse the URDF and stage the complete body.
             copies = body_copies(content(URDF_FROM), plan)
             for src, dst in copies.items():
                 check_path(root, dst)
                 if not body_ok and not matches(root / dst, plan[src][1]):
                     put(dst, content(src))
 
-            # publish assets and meshes, then the URDF last.
+            # Publish assets and meshes, then the URDF last.
             order = [dst for dst in staged if dst != URDF_TO]
             if URDF_TO in staged:
                 order.append(URDF_TO)
