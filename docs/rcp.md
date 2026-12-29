@@ -542,8 +542,13 @@ and `--rcp-drain-ms` (`cerulion-remoted --help` gives each default).
 The ops e-stop that `cerulion-remoted` holds is one latch for the ops act
 verbs, the ops verb `restart` and the rcp plane. An `estop` call from a desk engages it before the
 call reaches rcpd, then rcpd engages its own latch as for any `estop`; if the
-desk's stream cannot forward that `estop` to rcpd, `cerulion-remoted` starts
-the retrying ops delivery to rcpd under the same engager generation. The
+desk's stream cannot confirm that rcpd received the `estop`, `cerulion-remoted` starts
+the retrying ops delivery to rcpd under the same engager generation and with the
+first engager's `reason` (sanitized and bounded to 200 characters, or the default
+ops reason when absent or not a string). That fallback delivers the `estop` at
+least once: when `cerulion-remoted` cannot confirm that rcpd received it, it sends
+the `estop` again with the same generation, so the graph may see the same stop
+twice, and a newer `clear-estop` still fences that repeat. The
 ops plane's `engage-estop` engages the same latch, then sends an `estop` to
 rcpd until rcpd answers, so rcpd engages its own latch too. While the ops latch is engaged:
 

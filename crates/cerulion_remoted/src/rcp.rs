@@ -119,10 +119,13 @@
 //! bound, a full forward queue, a connect or send error, a response-head
 //! timeout, any non-2xx HTTP status (or 202 without a result), a response body
 //! that fails, outgrows the relay bound, ends without a confirming `estop`
-//! result, returns a non-superseded error, or exceeds
-//! `head_timeout.min(OPS_ESTOP_ANSWER)`, or an aborted stream, dropped relay
-//! task, or stopped outbound writer before confirmation. A library host has no
-//! rcp link and refuses `engage-estop`.
+//! result, returns a non-superseded error, or exceeds `OPS_ESTOP_ANSWER`, or
+//! an aborted stream, dropped relay task, or stopped outbound writer before
+//! confirmation. Fallback deliveries carry the desk's sanitized `reason`
+//! (bounded to 200 characters, falling back to [`OPS_ESTOP_REASON`]), and
+//! `RcpdEstop::shut_down` hands off any still-unconfirmed rcp `estop` at
+//! shutdown start so it is delivered within the drain bound. A library host
+//! has no rcp link and refuses `engage-estop`.
 //!
 //! A request sent with rcpd's session id that rcpd answers with HTTP `404`
 //! (rcpd restarted and no longer knows the session) is answered with
@@ -161,11 +164,12 @@
 //! with [`UPSTREAM_CODE`]. The link must be a loopback address: [`prepare`]
 //! refuses any other.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use cerulion_core::transport::failure_regime_latch::{FailureRegimeLatch, RegimeDecision};
@@ -978,6 +982,8 @@ pub struct RcpPlane {
     connect_holds: Mutex<Vec<(Value, Arc<ConnectHold>)>>,
     #[cfg(any(test, feature = "test-seam"))]
     loss_seen: Notify,
+    #[cfg(test)]
+    estop_body_timeout: Duration,
 }
 
 /// TEST SEAM: a hold on the forward of one request, between its open
@@ -1031,7 +1037,17 @@ impl RcpPlane {
             connect_holds: Mutex::new(Vec::new()),
             #[cfg(any(test, feature = "test-seam"))]
             loss_seen: Notify::new(),
+            #[cfg(test)]
+            estop_body_timeout: OPS_ESTOP_ANSWER,
         }
+    }
+
+    /// TEST SEAM: override the response-body wait bound for an in-flight rcp
+    /// `estop` (defaults to [`OPS_ESTOP_ANSWER`]).
+    #[cfg(test)]
+    pub(crate) fn with_estop_body_timeout_for_test(mut self, timeout: Duration) -> Self {
+        self.estop_body_timeout = timeout;
+        self
     }
 
     /// Attach the daemon's retrying ops e-stop delivery so authorized
@@ -1044,8 +1060,13 @@ impl RcpPlane {
 
     /// Start the retrying ops delivery to rcpd for an authorized rcp-plane
     /// `estop` whose stream will not forward it, under the same engager
-    /// generation `seq`.
-    fn deliver_estop_fallback(&self, device_key: &[u8; 32], seq: u64) -> FallbackStatus {
+    /// generation `seq` and sanitized `reason`.
+    fn deliver_estop_fallback(
+        &self,
+        device_key: &[u8; 32],
+        seq: u64,
+        reason: Cow<'static, str>,
+    ) -> FallbackStatus {
         let Some(rcpd_estop) = &self.rcpd_estop else {
             return FallbackStatus::Unavailable;
         };
@@ -1057,7 +1078,7 @@ impl RcpPlane {
             return FallbackStatus::Superseded;
         }
         let _guard = rcpd_estop.in_flight_guard();
-        rcpd_estop.send_for_generation_status(device_key, seq)
+        rcpd_estop.send_for_generation_status_with_reason(device_key, seq, reason)
     }
 
     /// The rcpd link.
@@ -1519,45 +1540,162 @@ enum FallbackStatus {
     Unavailable,
 }
 
-/// Ensures an authorized rcp-plane `estop` that engaged the ops latch starts
-/// the retrying ops delivery at most once if its stream, response head, or
-/// response body fails, times out, disconnects, or is aborted before `rcpd`
-/// confirms the latch (or reports `estop_superseded`).
-struct EstopFallbackGuard {
+/// Extract, sanitize, and bound the desk's `estop` reason from a canonical
+/// JSON-RPC `tools/call` message. Falls back to [`OPS_ESTOP_REASON`] when the
+/// reason is absent, empty, or not a string.
+fn extract_estop_reason(canonical: &[u8]) -> Cow<'static, str> {
+    let Ok(value) = serde_json::from_slice::<Value>(canonical) else {
+        return Cow::Borrowed(OPS_ESTOP_REASON);
+    };
+    let Some(raw) = value
+        .pointer("/params/arguments/reason")
+        .and_then(Value::as_str)
+    else {
+        return Cow::Borrowed(OPS_ESTOP_REASON);
+    };
+    if raw.trim().is_empty() {
+        return Cow::Borrowed(OPS_ESTOP_REASON);
+    }
+    let bounded: String = raw.chars().take(ESTOP_REASON_MAX_CHARS).collect();
+    let sanitized = cerulion_wireclient::epoch::sanitize_peer_text(&bounded);
+    if sanitized.trim().is_empty() {
+        Cow::Borrowed(OPS_ESTOP_REASON)
+    } else {
+        Cow::Owned(sanitized)
+    }
+}
+
+/// Shared single-shot state for an admitted rcp-plane `estop` so both the
+/// stream/relay guard and [`RcpdEstop::shut_down`] can hand off its fallback
+/// delivery at most once while holding [`InFlightGuard`] from admission until
+/// confirmation or fallback handoff settles.
+struct EstopFallbackSlot {
+    id: u64,
     plane: Arc<RcpPlane>,
     device_key: [u8; 32],
     seq: u64,
-    armed: bool,
+    reason: Cow<'static, str>,
+    armed: Mutex<Option<InFlightGuard>>,
+}
+
+impl EstopFallbackSlot {
+    fn is_armed(&self) -> bool {
+        self.armed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    fn unregister(&self) {
+        if let Some(rcpd_estop) = &self.plane.rcpd_estop {
+            rcpd_estop
+                .pending_rcp_estops
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .slots
+                .remove(&self.id);
+        }
+    }
+
+    fn disarm(&self) {
+        let in_flight = self
+            .armed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if in_flight.is_some() {
+            self.unregister();
+        }
+        drop(in_flight);
+    }
+
+    /// Start the fallback delivery at most once. Returns `None` if the slot
+    /// was already disarmed or triggered. Keeps `in_flight` alive across
+    /// `deliver_estop_fallback` so `RcpdEstop::shut_down` never observes an
+    /// idle gap between releasing the admission guard and starting the
+    /// retrying delivery.
+    fn trigger_once(&self) -> Option<FallbackStatus> {
+        let in_flight = self
+            .armed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()?;
+        self.unregister();
+        let status =
+            self.plane
+                .deliver_estop_fallback(&self.device_key, self.seq, self.reason.clone());
+        drop(in_flight);
+        Some(status)
+    }
+}
+
+/// Ensures an authorized rcp-plane `estop` that engaged the ops latch starts
+/// the retrying ops delivery at most once if its stream, response head, or
+/// response body fails, times out, disconnects, or is aborted before `rcpd`
+/// confirms the latch (or reports `estop_superseded`), and accounts for the
+/// in-flight `estop` in [`RcpdEstop::shut_down`] from admission until settled.
+struct EstopFallbackGuard {
+    slot: Arc<EstopFallbackSlot>,
 }
 
 impl EstopFallbackGuard {
-    fn new(plane: Arc<RcpPlane>, device_key: [u8; 32], seq: u64) -> Self {
-        Self {
+    /// Returns `None` on a standalone plane with no [`RcpdEstop`] attached so
+    /// standalone streams keep their original relay behavior unchanged.
+    fn new(
+        plane: Arc<RcpPlane>,
+        device_key: [u8; 32],
+        seq: u64,
+        reason: Cow<'static, str>,
+    ) -> Option<Self> {
+        let rcpd_estop = plane.rcpd_estop.as_ref()?.clone();
+        let in_flight = rcpd_estop.in_flight_guard();
+        let mut pending = rcpd_estop
+            .pending_rcp_estops
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        pending.next_id += 1;
+        let id = pending.next_id;
+        let slot = Arc::new(EstopFallbackSlot {
+            id,
             plane,
             device_key,
             seq,
-            armed: true,
+            reason,
+            armed: Mutex::new(Some(in_flight)),
+        });
+        if pending.draining {
+            drop(pending);
+            let _ = slot.trigger_once();
+        } else {
+            pending.slots.insert(id, Arc::downgrade(&slot));
+            drop(pending);
+        }
+        Some(Self { slot })
+    }
+
+    fn body_timeout(&self) -> Duration {
+        #[cfg(test)]
+        {
+            self.slot.plane.estop_body_timeout
+        }
+        #[cfg(not(test))]
+        {
+            OPS_ESTOP_ANSWER
         }
     }
 
     fn is_armed(&self) -> bool {
-        self.armed
+        self.slot.is_armed()
     }
 
     fn disarm(&mut self) {
-        self.armed = false;
+        self.slot.disarm();
     }
 
     /// Start the fallback delivery at most once. Returns `None` if the guard
     /// was already disarmed or triggered.
     fn trigger_once(&mut self) -> Option<FallbackStatus> {
-        if !std::mem::replace(&mut self.armed, false) {
-            return None;
-        }
-        Some(
-            self.plane
-                .deliver_estop_fallback(&self.device_key, self.seq),
-        )
+        self.slot.trigger_once()
     }
 
     fn trigger(&mut self) -> FallbackStatus {
@@ -1567,7 +1705,7 @@ impl EstopFallbackGuard {
 
 impl Drop for EstopFallbackGuard {
     fn drop(&mut self) {
-        let _ = self.trigger_once();
+        let _ = self.slot.trigger_once();
     }
 }
 
@@ -1772,7 +1910,8 @@ async fn serve_session(
             let estop = message.class == RcpClass::Estop;
             let (code, text) = if estop {
                 let (_, seq) = engage_estop_for_rcp(&plane.lease, &caller);
-                let status = plane.deliver_estop_fallback(&device_key, seq);
+                let reason = extract_estop_reason(&message.canonical);
+                let status = plane.deliver_estop_fallback(&device_key, seq, reason);
                 estop_fallback_reply(status, ESTOP_SESSION_LOST_PENDING, ESTOP_SESSION_LOST)
             } else {
                 (UPSTREAM_CODE, SESSION_LOST)
@@ -1790,8 +1929,9 @@ async fn serve_session(
         let (estop_gen, mut estop_fallback, admitted_lease) = match message.class {
             RcpClass::Estop => {
                 let gen = engage_estop_for_rcp(&plane.lease, &caller);
-                let guard = EstopFallbackGuard::new(plane.clone(), device_key, gen.1);
-                (Some(gen), Some(guard), None)
+                let reason = extract_estop_reason(&message.canonical);
+                let guard = EstopFallbackGuard::new(plane.clone(), device_key, gen.1, reason);
+                (Some(gen), guard, None)
             }
             RcpClass::Act => {
                 if let Some(text) = estop_refusal(&plane.lease, &message) {
@@ -2402,10 +2542,7 @@ async fn forward(
                 ESTOP_SESSION_LOST,
             )
         } else if class == RcpClass::Estop {
-            let status = estop_gen.map_or(FallbackStatus::Unavailable, |(_, seq)| {
-                check.plane.deliver_estop_fallback(&check.device_key, seq)
-            });
-            estop_fallback_reply(status, ESTOP_SESSION_LOST_PENDING, ESTOP_SESSION_LOST)
+            (UPSTREAM_CODE, ESTOP_SESSION_LOST)
         } else {
             (UPSTREAM_CODE, SESSION_LOST)
         };
@@ -2417,15 +2554,6 @@ async fn forward(
         let (code, text) = if let Some(mut guard) = estop_fallback.take() {
             estop_fallback_reply(
                 guard.trigger(),
-                ESTOP_HTTP_REJECTED_PENDING,
-                "rcpd did not answer this request",
-            )
-        } else if class == RcpClass::Estop {
-            let status = estop_gen.map_or(FallbackStatus::Unavailable, |(_, seq)| {
-                check.plane.deliver_estop_fallback(&check.device_key, seq)
-            });
-            estop_fallback_reply(
-                status,
                 ESTOP_HTTP_REJECTED_PENDING,
                 "rcpd did not answer this request",
             )
@@ -2577,18 +2705,15 @@ fn handle_estop_relay_message(
     estop_fallback: &mut Option<EstopFallbackGuard>,
     request_id: Option<&Value>,
     message: &[u8],
-) {
-    let Some(guard) = estop_fallback.as_mut() else {
-        return;
-    };
+) -> Option<FallbackStatus> {
+    let guard = estop_fallback.as_mut()?;
     match estop_relay_outcome(request_id, message) {
-        EstopRelayOutcome::Other => {}
+        EstopRelayOutcome::Other => None,
         EstopRelayOutcome::Confirmed | EstopRelayOutcome::Superseded => {
             guard.disarm();
+            None
         }
-        EstopRelayOutcome::Failed => {
-            let _ = guard.trigger_once();
-        }
+        EstopRelayOutcome::Failed => guard.trigger_once(),
     }
 }
 
@@ -2600,8 +2725,10 @@ fn handle_estop_relay_message(
 /// When `estop_fallback` is present, it stays armed until `request_id` is
 /// answered with a confirming `estop` result (or `estop_superseded`), and
 /// triggers the retrying ops delivery at most once if the body fails, times
-/// out past `head_timeout.min(OPS_ESTOP_ANSWER)`, ends unanswered, returns a
-/// non-superseded error, or loses the desk's outbound writer or task first.
+/// out past [`OPS_ESTOP_ANSWER`], ends unanswered, returns a non-superseded
+/// error (replacing `rcpd`'s error with the fallback status reply), or loses
+/// the desk's outbound writer or task first. Standalone planes with no
+/// [`RcpdEstop`] pass `None` and keep their original relay behavior unchanged.
 #[allow(clippy::too_many_arguments)]
 async fn relay_body(
     response: Response<Incoming>,
@@ -2617,7 +2744,7 @@ async fn relay_body(
         .is_some_and(|ct| ct.starts_with("text/event-stream"));
     let estop_deadline = estop_fallback
         .as_ref()
-        .map(|_| tokio::time::Instant::now() + upstream.head_timeout.min(OPS_ESTOP_ANSWER));
+        .map(|guard| tokio::time::Instant::now() + guard.body_timeout());
     let mut body = response.into_body();
     let mut events = SseBuffer::default();
     let mut whole: Vec<u8> = Vec::new();
@@ -2675,7 +2802,22 @@ async fn relay_body(
                 if is_initialize {
                     record_protocol(&upstream, request_id.as_ref(), &m);
                 }
-                handle_estop_relay_message(&mut estop_fallback, request_id.as_ref(), &m);
+                if let Some(status) =
+                    handle_estop_relay_message(&mut estop_fallback, request_id.as_ref(), &m)
+                {
+                    answered = true;
+                    if let Some(id) = request_id.clone() {
+                        let (code, text) = estop_fallback_reply(
+                            status,
+                            ESTOP_BODY_FAILED_PENDING,
+                            "rcpd's answer to this request was cut off",
+                        );
+                        if !out.error(id, code, text).await {
+                            return;
+                        }
+                    }
+                    continue;
+                }
                 answered = answered || answers(request_id.as_ref(), &m);
                 if !send_relayed_message(&out, class, request_id.as_ref(), persist.as_ref(), m)
                     .await
@@ -2715,7 +2857,19 @@ async fn relay_body(
         if is_initialize {
             record_protocol(&upstream, request_id.as_ref(), &whole);
         }
-        handle_estop_relay_message(&mut estop_fallback, request_id.as_ref(), &whole);
+        if let Some(status) =
+            handle_estop_relay_message(&mut estop_fallback, request_id.as_ref(), &whole)
+        {
+            if let Some(id) = request_id.clone() {
+                let (code, text) = estop_fallback_reply(
+                    status,
+                    ESTOP_BODY_FAILED_PENDING,
+                    "rcpd's answer to this request was cut off",
+                );
+                let _ = out.error(id, code, text).await;
+            }
+            return;
+        }
         answered = answered || answers(request_id.as_ref(), &whole);
         if !send_relayed_message(&out, class, request_id.as_ref(), persist.as_ref(), whole).await {
             if let Some(guard) = estop_fallback.as_mut() {
@@ -3029,10 +3183,21 @@ pub(crate) struct RcpdEstop {
     /// rcpd already issued an MCP session ID, awaited within the remaining
     /// teardown budget in [`Self::shut_down_with_bounds`].
     clear_delete_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// Admitted rcp-plane `estop` guards awaiting confirmation on their desk
+    /// stream so [`Self::shut_down`] can hand them off to the retrying ops
+    /// delivery at shutdown start.
+    pending_rcp_estops: Mutex<PendingRcpEstops>,
     /// Test seam notified right after [`Self::shut_down`] publishes
     /// `drain_clear_cutoff` and enters the drain loop.
     #[cfg(any(test, feature = "test-seam"))]
     on_drain_start_for_test: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+}
+
+#[derive(Default)]
+struct PendingRcpEstops {
+    draining: bool,
+    next_id: u64,
+    slots: HashMap<u64, Weak<EstopFallbackSlot>>,
 }
 
 /// RAII guard keeping [`RcpdEstop::shut_down`]'s bounded drain waiting while an
@@ -3076,6 +3241,8 @@ struct Period {
     /// The caller of the period's first engage, which every attempt of
     /// the period names.
     engager: Option<EstopCaller>,
+    /// The reason of the period's first engage, paired with `engager`.
+    reason: Option<Cow<'static, str>>,
     /// The id of the last delivery started.
     last_id: u64,
 }
@@ -3093,6 +3260,7 @@ impl Owing {
         let decision = after_answer(engages_at_start, self.engages.load(Ordering::Acquire));
         if decision == AfterAnswer::Done {
             period.engager = None;
+            period.reason = None;
             let _ = self
                 .running
                 .compare_exchange(id, 0, Ordering::AcqRel, Ordering::Acquire);
@@ -3185,6 +3353,7 @@ impl RcpdEstop {
             drain_notify,
             drain_clear_cutoff: watch::channel(None).0,
             clear_delete_tasks: Mutex::new(Vec::new()),
+            pending_rcp_estops: Mutex::new(PendingRcpEstops::default()),
             #[cfg(any(test, feature = "test-seam"))]
             on_drain_start_for_test: Mutex::new(None),
         }
@@ -3205,7 +3374,11 @@ impl RcpdEstop {
     #[cfg(test)]
     pub(crate) fn send(&self, engager: &[u8; 32]) -> bool {
         matches!(
-            self.send_caller(EstopCaller::DeviceKey(*engager), OPS_ESTOP_REASON, None),
+            self.send_caller(
+                EstopCaller::DeviceKey(*engager),
+                Cow::Borrowed(OPS_ESTOP_REASON),
+                None,
+            ),
             SendOutcome::Started
         )
     }
@@ -3218,22 +3391,23 @@ impl RcpdEstop {
         matches!(
             self.send_caller(
                 EstopCaller::DeviceKey(*engager),
-                OPS_ESTOP_REASON,
+                Cow::Borrowed(OPS_ESTOP_REASON),
                 Some(engage_gen),
             ),
             SendOutcome::Started
         )
     }
 
-    /// Like [`Self::send_for_generation`], returning whether a delivery is
-    /// pending (started or already running) or was superseded by a newer
-    /// `clear-estop`.
-    fn send_for_generation_status(&self, engager: &[u8; 32], engage_gen: u64) -> FallbackStatus {
-        match self.send_caller(
-            EstopCaller::DeviceKey(*engager),
-            OPS_ESTOP_REASON,
-            Some(engage_gen),
-        ) {
+    /// Like [`Self::send_for_generation`], carrying the desk's sanitized
+    /// `reason` and returning whether a delivery is pending (started or
+    /// already running) or was superseded by a newer `clear-estop`.
+    fn send_for_generation_status_with_reason(
+        &self,
+        engager: &[u8; 32],
+        engage_gen: u64,
+        reason: Cow<'static, str>,
+    ) -> FallbackStatus {
+        match self.send_caller(EstopCaller::DeviceKey(*engager), reason, Some(engage_gen)) {
             SendOutcome::Started | SendOutcome::AlreadyRunning => FallbackStatus::Pending,
             SendOutcome::Superseded => FallbackStatus::Superseded,
         }
@@ -3246,7 +3420,7 @@ impl RcpdEstop {
         matches!(
             self.send_caller(
                 EstopCaller::from_startup_actor(actor),
-                OPS_ESTOP_STARTUP_REASON,
+                Cow::Borrowed(OPS_ESTOP_STARTUP_REASON),
                 Some(startup_gen),
             ),
             SendOutcome::Started
@@ -3256,7 +3430,7 @@ impl RcpdEstop {
     fn send_caller(
         &self,
         engager: EstopCaller,
-        reason: &'static str,
+        reason: Cow<'static, str>,
         engage_gen: Option<u64>,
     ) -> SendOutcome {
         let span = tracing::Span::current();
@@ -3283,6 +3457,7 @@ impl RcpdEstop {
             .engager
             .get_or_insert_with(|| engager.clone())
             .clone();
+        let first_reason = period.reason.get_or_insert_with(|| reason.clone()).clone();
         self.owing.engages.fetch_add(1, Ordering::AcqRel);
         if self.owing.running.load(Ordering::Acquire) != 0 {
             drop(period);
@@ -3312,7 +3487,7 @@ impl RcpdEstop {
             target: self.target.clone(),
             shared: self.shared.clone(),
             engager: first,
-            reason,
+            reason: first_reason,
             retry_first: self.retry_first,
             retry_cap: self.retry_cap,
             stop: self.stop.subscribe(),
@@ -3433,6 +3608,7 @@ impl RcpdEstop {
                 .cleared_through_gen
                 .fetch_max(seen_seq, Ordering::AcqRel);
             period.engager = None;
+            period.reason = None;
             self.owing.running.store(0, Ordering::Release);
             self.cancel_epoch
                 .send_modify(|epoch| *epoch = epoch.saturating_add(1));
@@ -3680,6 +3856,22 @@ impl RcpdEstop {
         let drain_deadline = now + drain_bound.min(total_bound);
         let cutoff_deadline = now + clear_cutoff.min(drain_bound).min(total_bound);
         self.drain_clear_cutoff.send_replace(Some(cutoff_deadline));
+        // Hand off any admitted rcp-plane `estop` still waiting for
+        // confirmation on its desk stream so shutdown delivers it within the
+        // drain bound even if the detached connection task outlives drain.
+        let pending_slots: Vec<Weak<EstopFallbackSlot>> = {
+            let mut pending = self
+                .pending_rcp_estops
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            pending.draining = true;
+            pending.slots.drain().map(|(_, slot)| slot).collect()
+        };
+        for weak in pending_slots {
+            if let Some(slot) = weak.upgrade() {
+                let _ = slot.trigger_once();
+            }
+        }
         #[cfg(any(test, feature = "test-seam"))]
         if let Some(tx) = self
             .on_drain_start_for_test
@@ -3806,7 +3998,7 @@ struct Delivery {
     target: EstopTarget,
     shared: SharedTrust,
     engager: EstopCaller,
-    reason: &'static str,
+    reason: Cow<'static, str>,
     retry_first: Duration,
     retry_cap: Duration,
     stop: watch::Receiver<bool>,
@@ -3839,7 +4031,7 @@ impl Delivery {
                         biased;
                         outcome = estop_session(
                             &upstream,
-                            self.reason,
+                            &self.reason,
                             self.target.answer_timeout,
                             estop_gen_header.as_deref(),
                         ) => {
@@ -6432,6 +6624,7 @@ mod tests {
         let owing = Arc::new(Owing {
             period: Mutex::new(Period {
                 engager: Some(EstopCaller::DeviceKey([2; 32])),
+                reason: None,
                 last_id: 4,
             }),
             engages: AtomicU64::new(1),
@@ -6486,6 +6679,7 @@ mod tests {
         let owing = Owing {
             period: Mutex::new(Period {
                 engager: Some(EstopCaller::DeviceKey([1; 32])),
+                reason: None,
                 last_id: 5,
             }),
             engages: AtomicU64::new(3),
@@ -6543,6 +6737,7 @@ mod tests {
             let owing = Owing {
                 period: Mutex::new(Period {
                     engager: Some(EstopCaller::DeviceKey([1; 32])),
+                    reason: None,
                     last_id: 5,
                 }),
                 engages: AtomicU64::new(3),

@@ -78,8 +78,23 @@ enum FirstConnBehavior {
     SseJsonRpcError(i64),
     SseJsonRpcErrorThenTruncate(i64),
     SseHealthyEstop(i64),
+    SseDelayedHealthyEstop(i64, Duration),
     SseSupersededEstop(i64),
+    SseIsErrorEstop(i64),
+    SseJsonRpcErrorAfterRelease(i64),
+    JsonRpcError(i64),
+    JsonIsErrorEstop(i64),
     SseHoldUntilReleased,
+}
+
+async fn write_json_response(stream: &mut tokio::net::TcpStream, body: &str) {
+    let frame = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = stream.write_all(frame.as_bytes()).await;
+    let _ = stream.flush().await;
 }
 
 async fn write_sse_single_event(
@@ -109,6 +124,7 @@ async fn write_sse_single_event(
 struct StandInRcpd {
     addr: SocketAddr,
     estop_calls: Arc<AtomicUsize>,
+    estop_reasons: Arc<Mutex<Vec<String>>>,
     estop_notified: Arc<Notify>,
     release_first_body: Arc<Notify>,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
@@ -119,12 +135,14 @@ impl StandInRcpd {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let estop_calls = Arc::new(AtomicUsize::new(0));
+        let estop_reasons = Arc::new(Mutex::new(Vec::new()));
         let estop_notified = Arc::new(Notify::new());
         let release_first_body = Arc::new(Notify::new());
         let first_handled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
 
         let calls = estop_calls.clone();
+        let reasons = estop_reasons.clone();
         let notified = estop_notified.clone();
         let release = release_first_body.clone();
         tokio::spawn(async move {
@@ -235,6 +253,114 @@ impl StandInRcpd {
                                     write_sse_single_event(&mut stream, &payload, false).await;
                                     drop(stream);
                                 }
+                                FirstConnBehavior::SseDelayedHealthyEstop(id, delay) => {
+                                    let _ = stream
+                                        .write_all(
+                                            b"HTTP/1.1 200 OK\r\n\
+                                              Content-Type: text/event-stream\r\n\
+                                              Transfer-Encoding: chunked\r\n\r\n",
+                                        )
+                                        .await;
+                                    let _ = stream.flush().await;
+                                    let calls = calls.clone();
+                                    let notified = notified.clone();
+                                    tokio::spawn(async move {
+                                        tokio::time::sleep(delay).await;
+                                        calls.fetch_add(1, Ordering::AcqRel);
+                                        notified.notify_waiters();
+                                        let payload = json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": {
+                                                "content": [{
+                                                    "type": "text",
+                                                    "text": "{\"estopped\":true}"
+                                                }]
+                                            }
+                                        })
+                                        .to_string();
+                                        let chunk = format!("data: {payload}\n\n");
+                                        let frame = format!(
+                                            "{:x}\r\n{}\r\n0\r\n\r\n",
+                                            chunk.len(),
+                                            chunk
+                                        );
+                                        let _ = stream.write_all(frame.as_bytes()).await;
+                                        let _ = stream.flush().await;
+                                        drop(stream);
+                                    });
+                                }
+                                FirstConnBehavior::SseIsErrorEstop(id) => {
+                                    let payload = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "isError": true,
+                                            "content": [{
+                                                "type": "text",
+                                                "text": "{\"error\":{\"code\":\"journal_busy\",\"message\":\"busy\"},\"estopped\":false}"
+                                            }]
+                                        }
+                                    })
+                                    .to_string();
+                                    write_sse_single_event(&mut stream, &payload, false).await;
+                                    drop(stream);
+                                }
+                                FirstConnBehavior::SseJsonRpcErrorAfterRelease(id) => {
+                                    let _ = stream
+                                        .write_all(
+                                            b"HTTP/1.1 200 OK\r\n\
+                                              Content-Type: text/event-stream\r\n\
+                                              Transfer-Encoding: chunked\r\n\r\n",
+                                        )
+                                        .await;
+                                    let _ = stream.flush().await;
+                                    let release = release.clone();
+                                    tokio::spawn(async move {
+                                        release.notified().await;
+                                        let payload = json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "error": { "code": -32000, "message": "late error" }
+                                        })
+                                        .to_string();
+                                        let chunk = format!("data: {payload}\n\n");
+                                        let frame = format!(
+                                            "{:x}\r\n{}\r\n0\r\n\r\n",
+                                            chunk.len(),
+                                            chunk
+                                        );
+                                        let _ = stream.write_all(frame.as_bytes()).await;
+                                        let _ = stream.flush().await;
+                                        drop(stream);
+                                    });
+                                }
+                                FirstConnBehavior::JsonRpcError(id) => {
+                                    let payload = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": { "code": -32000, "message": "json worker failed" }
+                                    })
+                                    .to_string();
+                                    write_json_response(&mut stream, &payload).await;
+                                    drop(stream);
+                                }
+                                FirstConnBehavior::JsonIsErrorEstop(id) => {
+                                    let payload = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "isError": true,
+                                            "content": [{
+                                                "type": "text",
+                                                "text": "{\"error\":{\"code\":\"journal_busy\",\"message\":\"busy\"},\"estopped\":false}"
+                                            }]
+                                        }
+                                    })
+                                    .to_string();
+                                    write_json_response(&mut stream, &payload).await;
+                                    drop(stream);
+                                }
                                 FirstConnBehavior::SseSupersededEstop(id) => {
                                     let payload = json!({
                                         "jsonrpc": "2.0",
@@ -260,10 +386,12 @@ impl StandInRcpd {
                             _ => None,
                         };
                         let calls = calls.clone();
+                        let reasons = reasons.clone();
                         let notified = notified.clone();
                         tokio::spawn(async move {
                             let svc = service_fn(move |req: Request<Incoming>| {
                                 let calls = calls.clone();
+                                let reasons = reasons.clone();
                                 let notified = notified.clone();
                                 async move {
                                     let auth = req
@@ -328,6 +456,15 @@ impl StandInRcpd {
                                         && v.pointer("/params/name").and_then(Value::as_str)
                                             == Some("estop")
                                     {
+                                        if let Some(reason) = v
+                                            .pointer("/params/arguments/reason")
+                                            .and_then(Value::as_str)
+                                        {
+                                            reasons
+                                                .lock()
+                                                .unwrap_or_else(PoisonError::into_inner)
+                                                .push(reason.to_string());
+                                        }
                                         calls.fetch_add(1, Ordering::AcqRel);
                                         notified.notify_waiters();
                                         let resp = json!({
@@ -363,19 +500,30 @@ impl StandInRcpd {
         Self {
             addr,
             estop_calls,
+            estop_reasons,
             estop_notified,
             release_first_body,
             stop: Some(stop_tx),
         }
     }
 
+    fn estop_reasons(&self) -> Vec<String> {
+        self.estop_reasons
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     async fn wait_for_estop_calls(&self, expected: usize) {
         tokio::time::timeout(TEST_STEP, async {
             loop {
+                let notified = self.estop_notified.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 if self.estop_calls.load(Ordering::Acquire) >= expected {
                     return;
                 }
-                self.estop_notified.notified().await;
+                notified.await;
             }
         })
         .await
@@ -396,6 +544,15 @@ fn build_plane(
     token_file: PathBuf,
     dir: &Path,
 ) -> (Arc<RcpPlane>, Arc<RcpdEstop>, EstopLease) {
+    build_plane_with_body_timeout(addr, token_file, dir, OPS_ESTOP_ANSWER)
+}
+
+fn build_plane_with_body_timeout(
+    addr: SocketAddr,
+    token_file: PathBuf,
+    dir: &Path,
+    estop_body_timeout: Duration,
+) -> (Arc<RcpPlane>, Arc<RcpdEstop>, EstopLease) {
     let link = RcpLink {
         addr,
         token_file,
@@ -413,9 +570,17 @@ fn build_plane(
         tokio::runtime::Handle::current(),
         lease.epoch(),
     ));
-    let plane =
-        Arc::new(RcpPlane::new(link, shared, lease.clone()).with_rcpd_estop(rcpd_estop.clone()));
+    let plane = Arc::new(
+        RcpPlane::new(link, shared, lease.clone())
+            .with_rcpd_estop(rcpd_estop.clone())
+            .with_estop_body_timeout_for_test(estop_body_timeout),
+    );
     (plane, rcpd_estop, lease)
+}
+
+fn test_guard(plane: Arc<RcpPlane>, device_key: [u8; 32], seq: u64) -> EstopFallbackGuard {
+    EstopFallbackGuard::new(plane, device_key, seq, Cow::Borrowed(OPS_ESTOP_REASON))
+        .expect("plane with RcpdEstop must create an EstopFallbackGuard")
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -428,7 +593,7 @@ async fn failed_handoff_queue_full_starts_delivery_and_reports_pending() {
     let device_key = [7u8; 32];
     let caller = caller_identity(&device_key, Some(AccountId([8u8; 32])));
     let (epoch, seq) = engage_estop_for_rcp(&lease, &caller);
-    let guard = EstopFallbackGuard::new(plane.clone(), device_key, seq);
+    let guard = test_guard(plane.clone(), device_key, seq);
 
     // A capacity-1 channel already full forces `hand_off` to fail.
     let (to_forwarder, _rx) = mpsc::channel::<Admitted>(1);
@@ -479,7 +644,7 @@ async fn stopped_outbound_writer_starts_delivery_for_queued_estop() {
     let device_key = [9u8; 32];
     let caller = caller_identity(&device_key, Some(AccountId([10u8; 32])));
     let (epoch, seq) = engage_estop_for_rcp(&lease, &caller);
-    let guard = EstopFallbackGuard::new(plane.clone(), device_key, seq);
+    let guard = test_guard(plane.clone(), device_key, seq);
 
     let (to_forwarder, admitted_rx) = mpsc::channel::<Admitted>(4);
     to_forwarder
@@ -537,7 +702,7 @@ async fn aborted_stream_guard_delivers_when_armed_and_skips_when_disarmed() {
 
     // Disarmed guard (simulating abort after `send_request` started) must NOT deliver.
     {
-        let mut guard = EstopFallbackGuard::new(plane.clone(), device_key, seq1);
+        let mut guard = test_guard(plane.clone(), device_key, seq1);
         guard.disarm();
     }
     assert!(
@@ -549,7 +714,7 @@ async fn aborted_stream_guard_delivers_when_armed_and_skips_when_disarmed() {
     // Armed guard dropped (simulating aborted stream before `send_request`) MUST deliver.
     let (_, seq2) = engage_estop_for_rcp(&lease, &caller);
     {
-        let _guard = EstopFallbackGuard::new(plane.clone(), device_key, seq2);
+        let _guard = test_guard(plane.clone(), device_key, seq2);
     }
     server.wait_for_estop_calls(1).await;
     rcpd_estop.shut_down().await;
@@ -567,7 +732,7 @@ async fn http_401_and_500_rejections_both_start_delivery() {
     let device_key = [12u8; 32];
     let caller = caller_identity(&device_key, None);
     let (epoch, seq) = engage_estop_for_rcp(&lease, &caller);
-    let guard = EstopFallbackGuard::new(plane.clone(), device_key, seq);
+    let guard = test_guard(plane.clone(), device_key, seq);
 
     let (out_tx, mut out_rx) = mpsc::channel::<Outbound>(4);
     let out = Outlet {
@@ -626,7 +791,7 @@ async fn http_401_and_500_rejections_both_start_delivery() {
     let (plane500, rcpd_estop_500, lease500) =
         build_plane(server500.addr, token_file_500, dir500.path());
     let (epoch500, seq500) = engage_estop_for_rcp(&lease500, &caller);
-    let guard500 = EstopFallbackGuard::new(plane500.clone(), device_key, seq500);
+    let guard500 = test_guard(plane500.clone(), device_key, seq500);
     let (out_tx, mut out_rx) = mpsc::channel::<Outbound>(4);
     let out = Outlet {
         tx: out_tx,
@@ -682,7 +847,7 @@ async fn post_send_connection_drop_starts_delivery_and_reports_pending() {
     let device_key = [14u8; 32];
     let caller = caller_identity(&device_key, None);
     let (epoch, seq) = engage_estop_for_rcp(&lease, &caller);
-    let guard = EstopFallbackGuard::new(plane.clone(), device_key, seq);
+    let guard = test_guard(plane.clone(), device_key, seq);
 
     let (out_tx, mut out_rx) = mpsc::channel::<Outbound>(4);
     let out = Outlet {
@@ -739,7 +904,7 @@ async fn post_send_head_timeout_starts_delivery_and_reports_pending() {
     let device_key = [15u8; 32];
     let caller = caller_identity(&device_key, None);
     let (epoch, seq) = engage_estop_for_rcp(&lease, &caller);
-    let guard = EstopFallbackGuard::new(plane.clone(), device_key, seq);
+    let guard = test_guard(plane.clone(), device_key, seq);
 
     let (out_tx, mut out_rx) = mpsc::channel::<Outbound>(4);
     let out = Outlet {
@@ -800,7 +965,7 @@ async fn clear_estop_race_before_fallback_decision_suppresses_stale_delivery() {
     // Case 1: clear-estop already committed in EstopLease before fallback runs.
     lease.clear().expect("clear-estop commits");
     assert_eq!(
-        plane.deliver_estop_fallback(&device_key, seq1),
+        plane.deliver_estop_fallback(&device_key, seq1, Cow::Borrowed(OPS_ESTOP_REASON)),
         FallbackStatus::Superseded
     );
     assert!(!rcpd_estop.is_owing());
@@ -813,7 +978,7 @@ async fn clear_estop_race_before_fallback_decision_suppresses_stale_delivery() {
         .cleared_through_gen
         .fetch_max(seq2, Ordering::AcqRel);
     assert_eq!(
-        plane.deliver_estop_fallback(&device_key, seq2),
+        plane.deliver_estop_fallback(&device_key, seq2, Cow::Borrowed(OPS_ESTOP_REASON)),
         FallbackStatus::Superseded
     );
     assert!(!rcpd_estop.is_owing());
@@ -831,7 +996,7 @@ async fn sse_200_truncated_body_before_estop_response_starts_delivery() {
     let device_key = [16u8; 32];
     let caller = caller_identity(&device_key, None);
     let (epoch, seq) = engage_estop_for_rcp(&lease, &caller);
-    let guard = EstopFallbackGuard::new(plane.clone(), device_key, seq);
+    let guard = test_guard(plane.clone(), device_key, seq);
 
     let (out_tx, mut out_rx) = mpsc::channel::<Outbound>(4);
     let out = Outlet {
@@ -893,7 +1058,7 @@ async fn sse_200_empty_body_without_estop_response_starts_delivery() {
     let device_key = [17u8; 32];
     let caller = caller_identity(&device_key, None);
     let (epoch, seq) = engage_estop_for_rcp(&lease, &caller);
-    let guard = EstopFallbackGuard::new(plane.clone(), device_key, seq);
+    let guard = test_guard(plane.clone(), device_key, seq);
 
     let (out_tx, mut out_rx) = mpsc::channel::<Outbound>(4);
     let out = Outlet {
@@ -949,7 +1114,7 @@ async fn sse_200_json_rpc_error_response_starts_delivery_without_duplicate_reply
     let device_key = [18u8; 32];
     let caller = caller_identity(&device_key, None);
     let (epoch, seq) = engage_estop_for_rcp(&lease, &caller);
-    let guard = EstopFallbackGuard::new(plane.clone(), device_key, seq);
+    let guard = test_guard(plane.clone(), device_key, seq);
 
     let (out_tx, mut out_rx) = mpsc::channel::<Outbound>(4);
     let out = Outlet {
@@ -987,10 +1152,11 @@ async fn sse_200_json_rpc_error_response_starts_delivery_without_duplicate_reply
     .expect("200 SSE head must return a relay future");
     relay.await;
 
-    let reply_frame = out_rx.recv().await.expect("relayed JSON-RPC error");
+    let reply_frame = out_rx.recv().await.expect("fallback pending reply");
     let reply: Value = serde_json::from_slice(&reply_frame.frame).unwrap();
     assert_eq!(reply["id"], json!(12));
-    assert_eq!(reply["error"]["code"], json!(-32000));
+    assert_eq!(reply["error"]["code"], json!(UPSTREAM_CODE));
+    assert_eq!(reply["error"]["message"], json!(ESTOP_BODY_FAILED_PENDING));
     // Must not send a second reply for an id that already got one.
     assert!(out_rx.try_recv().is_err());
     server.wait_for_estop_calls(1).await;
@@ -1002,12 +1168,17 @@ async fn sse_200_body_timeout_without_estop_response_starts_delivery() {
     let dir = tempfile::tempdir().unwrap();
     let token_file = write_unit_token(dir.path(), TEST_TOKEN);
     let server = StandInRcpd::start(TEST_TOKEN, FirstConnBehavior::SseHoldAfterHead).await;
-    let (plane, rcpd_estop, lease) = build_plane(server.addr, token_file, dir.path());
+    let (plane, rcpd_estop, lease) = build_plane_with_body_timeout(
+        server.addr,
+        token_file,
+        dir.path(),
+        Duration::from_millis(80),
+    );
 
     let device_key = [19u8; 32];
     let caller = caller_identity(&device_key, None);
     let (epoch, seq) = engage_estop_for_rcp(&lease, &caller);
-    let guard = EstopFallbackGuard::new(plane.clone(), device_key, seq);
+    let guard = test_guard(plane.clone(), device_key, seq);
 
     let (out_tx, mut out_rx) = mpsc::channel::<Outbound>(4);
     let out = Outlet {
@@ -1017,7 +1188,7 @@ async fn sse_200_body_timeout_without_estop_response_starts_delivery() {
     };
     let upstream = Arc::new(Upstream {
         addr: server.addr,
-        head_timeout: Duration::from_millis(80),
+        head_timeout: Duration::from_secs(5),
         token: TEST_TOKEN.to_string(),
         caller: caller.clone(),
         session_id: Mutex::new(Some("sid-sse-timeout".into())),
@@ -1063,7 +1234,7 @@ async fn sse_200_desk_disconnect_before_estop_response_starts_delivery() {
     let device_key = [20u8; 32];
     let caller = caller_identity(&device_key, None);
     let (epoch, seq) = engage_estop_for_rcp(&lease, &caller);
-    let guard = EstopFallbackGuard::new(plane.clone(), device_key, seq);
+    let guard = test_guard(plane.clone(), device_key, seq);
 
     let (out_tx, out_rx) = mpsc::channel::<Outbound>(4);
     let out = Outlet {
@@ -1120,7 +1291,7 @@ async fn sse_200_healthy_estop_response_delivers_once_without_fallback() {
     let device_key = [21u8; 32];
     let caller = caller_identity(&device_key, None);
     let (epoch, seq) = engage_estop_for_rcp(&lease, &caller);
-    let guard = EstopFallbackGuard::new(plane.clone(), device_key, seq);
+    let guard = test_guard(plane.clone(), device_key, seq);
 
     let (out_tx, mut out_rx) = mpsc::channel::<Outbound>(4);
     let out = Outlet {
@@ -1192,7 +1363,7 @@ async fn fallback_guard_is_single_shot_across_multiple_relay_failures() {
     // body and guard drop): triggers fallback once, relays error once, sends no
     // duplicate reply.
     let (epoch, seq_relay) = engage_estop_for_rcp(&lease, &caller);
-    let guard = EstopFallbackGuard::new(plane.clone(), device_key, seq_relay);
+    let guard = test_guard(plane.clone(), device_key, seq_relay);
     let (out_tx, mut out_rx) = mpsc::channel::<Outbound>(4);
     let out = Outlet {
         tx: out_tx,
@@ -1229,16 +1400,17 @@ async fn fallback_guard_is_single_shot_across_multiple_relay_failures() {
     .expect("200 SSE head must return a relay future");
     relay.await;
 
-    let reply_frame = out_rx.recv().await.expect("relayed JSON-RPC error");
+    let reply_frame = out_rx.recv().await.expect("fallback pending reply");
     let reply: Value = serde_json::from_slice(&reply_frame.frame).unwrap();
     assert_eq!(reply["id"], json!(16));
-    assert_eq!(reply["error"]["code"], json!(-32000));
+    assert_eq!(reply["error"]["code"], json!(UPSTREAM_CODE));
+    assert_eq!(reply["error"]["message"], json!(ESTOP_BODY_FAILED_PENDING));
     assert!(out_rx.try_recv().is_err());
     server.wait_for_estop_calls(1).await;
 
     // Direct single-shot guard check: second trigger_once and Drop are no-ops.
     let (_, seq_direct) = engage_estop_for_rcp(&lease, &caller);
-    let mut direct_guard = EstopFallbackGuard::new(plane.clone(), device_key, seq_direct);
+    let mut direct_guard = test_guard(plane.clone(), device_key, seq_direct);
     assert_eq!(direct_guard.trigger_once(), Some(FallbackStatus::Pending));
     assert_eq!(direct_guard.trigger_once(), None);
     drop(direct_guard);
@@ -1262,7 +1434,7 @@ async fn clear_estop_before_delayed_body_failure_suppresses_delivery() {
     let device_key = [23u8; 32];
     let caller = caller_identity(&device_key, None);
     let (epoch, seq) = engage_estop_for_rcp(&lease, &caller);
-    let guard = EstopFallbackGuard::new(plane.clone(), device_key, seq);
+    let guard = test_guard(plane.clone(), device_key, seq);
 
     let (out_tx, mut out_rx) = mpsc::channel::<Outbound>(4);
     let out = Outlet {
@@ -1324,7 +1496,7 @@ async fn sse_200_superseded_estop_result_starts_no_delivery() {
     let device_key = [24u8; 32];
     let caller = caller_identity(&device_key, None);
     let (epoch, seq) = engage_estop_for_rcp(&lease, &caller);
-    let guard = EstopFallbackGuard::new(plane.clone(), device_key, seq);
+    let guard = test_guard(plane.clone(), device_key, seq);
 
     let (out_tx, mut out_rx) = mpsc::channel::<Outbound>(4);
     let out = Outlet {
@@ -1372,4 +1544,651 @@ async fn sse_200_superseded_estop_result_starts_no_delivery() {
     );
     assert_eq!(server.estop_calls.load(Ordering::Acquire), 0);
     rcpd_estop.shut_down().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sse_200_slow_healthy_estop_past_head_timeout_delivers_once_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let token_file = write_unit_token(dir.path(), TEST_TOKEN);
+    // SSE head arrives immediately; confirming result arrives after 400 ms,
+    // well past the 80 ms head_timeout but far below OPS_ESTOP_ANSWER (10 s).
+    let server = StandInRcpd::start(
+        TEST_TOKEN,
+        FirstConnBehavior::SseDelayedHealthyEstop(20, Duration::from_millis(400)),
+    )
+    .await;
+    let (plane, rcpd_estop, lease) = build_plane(server.addr, token_file, dir.path());
+
+    let device_key = [25u8; 32];
+    let caller = caller_identity(&device_key, None);
+    let (epoch, seq) = engage_estop_for_rcp(&lease, &caller);
+    let guard = test_guard(plane.clone(), device_key, seq);
+
+    let (out_tx, mut out_rx) = mpsc::channel::<Outbound>(4);
+    let out = Outlet {
+        tx: out_tx,
+        budget: Arc::new(Semaphore::new(65_536)),
+        capacity: 65_536,
+    };
+    let upstream = Arc::new(Upstream {
+        addr: server.addr,
+        head_timeout: Duration::from_millis(80),
+        token: TEST_TOKEN.to_string(),
+        caller: caller.clone(),
+        session_id: Mutex::new(Some("sid-sse-slow-ok".into())),
+        protocol: Mutex::new(None),
+        lost: Notify::new(),
+    });
+    let check = Arc::new(SendCheck {
+        plane: plane.clone(),
+        device_key,
+        caller,
+    });
+
+    let relay = forward(
+        upstream,
+        estop_message(20),
+        out,
+        false,
+        check,
+        None,
+        Some((epoch, seq)),
+        Some(guard),
+        None,
+    )
+    .await
+    .expect("200 SSE head must return a relay future");
+    relay.await;
+
+    let reply_frame = out_rx
+        .recv()
+        .await
+        .expect("confirming SSE estop result must be relayed unchanged");
+    let reply: Value = serde_json::from_slice(&reply_frame.frame).unwrap();
+    assert_eq!(reply["id"], json!(20));
+    assert!(
+        reply.get("error").is_none(),
+        "got unexpected error: {reply}"
+    );
+    assert_eq!(
+        reply
+            .pointer("/result/content/0/text")
+            .and_then(Value::as_str),
+        Some("{\"estopped\":true}")
+    );
+    assert!(out_rx.try_recv().is_err());
+    assert!(
+        !rcpd_estop.is_owing(),
+        "slow healthy estop must not start fallback"
+    );
+    assert_eq!(
+        server.estop_calls.load(Ordering::Acquire),
+        1,
+        "stand-in must see only the forwarded estop, no fallback"
+    );
+    rcpd_estop.shut_down().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_drains_held_rcp_estop_and_delivers_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let token_file = write_unit_token(dir.path(), TEST_TOKEN);
+    let server = StandInRcpd::start(TEST_TOKEN, FirstConnBehavior::SseHoldUntilReleased).await;
+    let (plane, rcpd_estop, lease) = build_plane(server.addr, token_file, dir.path());
+
+    let device_key = [26u8; 32];
+    let caller = caller_identity(&device_key, None);
+    let (epoch, seq) = engage_estop_for_rcp(&lease, &caller);
+    let guard = test_guard(plane.clone(), device_key, seq);
+
+    let (out_tx, _out_rx) = mpsc::channel::<Outbound>(4);
+    let out = Outlet {
+        tx: out_tx,
+        budget: Arc::new(Semaphore::new(65_536)),
+        capacity: 65_536,
+    };
+    let upstream = Arc::new(Upstream {
+        addr: server.addr,
+        head_timeout: Duration::from_secs(5),
+        token: TEST_TOKEN.to_string(),
+        caller: caller.clone(),
+        session_id: Mutex::new(Some("sid-shutdown-drain".into())),
+        protocol: Mutex::new(None),
+        lost: Notify::new(),
+    });
+    let check = Arc::new(SendCheck {
+        plane: plane.clone(),
+        device_key,
+        caller,
+    });
+
+    let relay = forward(
+        upstream,
+        estop_message(21),
+        out,
+        false,
+        check,
+        None,
+        Some((epoch, seq)),
+        Some(guard),
+        None,
+    )
+    .await
+    .expect("200 SSE head must return a relay future");
+    let relay_task = tokio::spawn(relay);
+
+    let (drain_tx, drain_rx) = tokio::sync::oneshot::channel();
+    rcpd_estop.set_on_drain_start_for_test(drain_tx);
+    let rcpd_for_shutdown = rcpd_estop.clone();
+    let shutdown_task = tokio::spawn(async move {
+        rcpd_for_shutdown.shut_down().await;
+    });
+
+    tokio::time::timeout(TEST_STEP, drain_rx)
+        .await
+        .expect("drain start seam")
+        .expect("drain sender");
+    // Fail the held stream while drain is running.
+    server.release_first_body.notify_one();
+    tokio::time::timeout(TEST_STEP, shutdown_task)
+        .await
+        .expect("shutdown completes within bound")
+        .expect("shutdown join");
+    assert!(
+        server.estop_calls.load(Ordering::Acquire) >= 1,
+        "shutdown must wait for the fallback estop to reach rcpd before returning"
+    );
+    let _ = relay_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_hands_off_held_rcp_estop_before_connection_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let token_file = write_unit_token(dir.path(), TEST_TOKEN);
+    let server = StandInRcpd::start(TEST_TOKEN, FirstConnBehavior::SseHoldAfterHead).await;
+    let (plane, rcpd_estop, lease) = build_plane(server.addr, token_file, dir.path());
+
+    let device_key = [27u8; 32];
+    let caller = caller_identity(&device_key, None);
+    let (epoch, seq) = engage_estop_for_rcp(&lease, &caller);
+    let guard = test_guard(plane.clone(), device_key, seq);
+
+    let (out_tx, _out_rx) = mpsc::channel::<Outbound>(4);
+    let out = Outlet {
+        tx: out_tx,
+        budget: Arc::new(Semaphore::new(65_536)),
+        capacity: 65_536,
+    };
+    let upstream = Arc::new(Upstream {
+        addr: server.addr,
+        head_timeout: Duration::from_secs(5),
+        token: TEST_TOKEN.to_string(),
+        caller: caller.clone(),
+        session_id: Mutex::new(Some("sid-shutdown-handoff".into())),
+        protocol: Mutex::new(None),
+        lost: Notify::new(),
+    });
+    let check = Arc::new(SendCheck {
+        plane: plane.clone(),
+        device_key,
+        caller,
+    });
+
+    // Keep the relay task alive and held throughout `shut_down()` (matching
+    // daemon.rs where `RcpdEstop::shut_down` runs before detached connection
+    // tasks are dropped).
+    let relay = forward(
+        upstream,
+        estop_message(22),
+        out,
+        false,
+        check,
+        None,
+        Some((epoch, seq)),
+        Some(guard),
+        None,
+    )
+    .await
+    .expect("200 SSE head must return a relay future");
+    let relay_task = tokio::spawn(relay);
+
+    let started = tokio::time::Instant::now();
+    rcpd_estop.shut_down().await;
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "shutdown should hand off and deliver fallback promptly, took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        server.estop_calls.load(Ordering::Acquire),
+        1,
+        "stand-in must receive the handed-off fallback estop before shutdown returns"
+    );
+    relay_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_does_not_wait_after_confirmed_rcp_estop() {
+    let dir = tempfile::tempdir().unwrap();
+    let token_file = write_unit_token(dir.path(), TEST_TOKEN);
+    let server = StandInRcpd::start(TEST_TOKEN, FirstConnBehavior::SseHealthyEstop(23)).await;
+    let (plane, rcpd_estop, lease) = build_plane(server.addr, token_file, dir.path());
+
+    let device_key = [28u8; 32];
+    let caller = caller_identity(&device_key, None);
+    let (epoch, seq) = engage_estop_for_rcp(&lease, &caller);
+    let guard = test_guard(plane.clone(), device_key, seq);
+
+    let (out_tx, mut out_rx) = mpsc::channel::<Outbound>(4);
+    let out = Outlet {
+        tx: out_tx,
+        budget: Arc::new(Semaphore::new(65_536)),
+        capacity: 65_536,
+    };
+    let upstream = Arc::new(Upstream {
+        addr: server.addr,
+        head_timeout: Duration::from_secs(5),
+        token: TEST_TOKEN.to_string(),
+        caller: caller.clone(),
+        session_id: Mutex::new(Some("sid-shutdown-confirmed".into())),
+        protocol: Mutex::new(None),
+        lost: Notify::new(),
+    });
+    let check = Arc::new(SendCheck {
+        plane: plane.clone(),
+        device_key,
+        caller,
+    });
+
+    let relay = forward(
+        upstream,
+        estop_message(23),
+        out,
+        false,
+        check,
+        None,
+        Some((epoch, seq)),
+        Some(guard),
+        None,
+    )
+    .await
+    .expect("200 SSE head must return a relay future");
+    relay.await;
+    let _ = out_rx.recv().await.expect("confirming reply");
+
+    let started = tokio::time::Instant::now();
+    rcpd_estop.shut_down().await;
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "confirmed estop must release shutdown accounting immediately, took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(server.estop_calls.load(Ordering::Acquire), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sse_200_is_error_result_replies_pending_and_starts_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let token_file = write_unit_token(dir.path(), TEST_TOKEN);
+    let server = StandInRcpd::start(TEST_TOKEN, FirstConnBehavior::SseIsErrorEstop(24)).await;
+    let (plane, rcpd_estop, lease) = build_plane(server.addr, token_file, dir.path());
+
+    let device_key = [29u8; 32];
+    let caller = caller_identity(&device_key, None);
+    let (epoch, seq) = engage_estop_for_rcp(&lease, &caller);
+    let guard = test_guard(plane.clone(), device_key, seq);
+
+    let (out_tx, mut out_rx) = mpsc::channel::<Outbound>(4);
+    let out = Outlet {
+        tx: out_tx,
+        budget: Arc::new(Semaphore::new(65_536)),
+        capacity: 65_536,
+    };
+    let upstream = Arc::new(Upstream {
+        addr: server.addr,
+        head_timeout: Duration::from_secs(5),
+        token: TEST_TOKEN.to_string(),
+        caller: caller.clone(),
+        session_id: Mutex::new(Some("sid-sse-iserr".into())),
+        protocol: Mutex::new(None),
+        lost: Notify::new(),
+    });
+    let check = Arc::new(SendCheck {
+        plane: plane.clone(),
+        device_key,
+        caller,
+    });
+
+    let relay = forward(
+        upstream,
+        estop_message(24),
+        out,
+        false,
+        check,
+        None,
+        Some((epoch, seq)),
+        Some(guard),
+        None,
+    )
+    .await
+    .expect("200 SSE head must return a relay future");
+    relay.await;
+
+    let reply_frame = out_rx.recv().await.expect("fallback pending reply");
+    let reply: Value = serde_json::from_slice(&reply_frame.frame).unwrap();
+    assert_eq!(reply["id"], json!(24));
+    assert_eq!(reply["error"]["code"], json!(UPSTREAM_CODE));
+    assert_eq!(reply["error"]["message"], json!(ESTOP_BODY_FAILED_PENDING));
+    assert!(out_rx.try_recv().is_err());
+    server.wait_for_estop_calls(1).await;
+    rcpd_estop.shut_down().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn json_200_error_and_is_error_reply_pending_and_start_delivery() {
+    for (id, behavior) in [
+        (25, FirstConnBehavior::JsonRpcError(25)),
+        (26, FirstConnBehavior::JsonIsErrorEstop(26)),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let token_file = write_unit_token(dir.path(), TEST_TOKEN);
+        let server = StandInRcpd::start(TEST_TOKEN, behavior).await;
+        let (plane, rcpd_estop, lease) = build_plane(server.addr, token_file, dir.path());
+
+        let device_key = [30u8; 32];
+        let caller = caller_identity(&device_key, None);
+        let (epoch, seq) = engage_estop_for_rcp(&lease, &caller);
+        let guard = test_guard(plane.clone(), device_key, seq);
+
+        let (out_tx, mut out_rx) = mpsc::channel::<Outbound>(4);
+        let out = Outlet {
+            tx: out_tx,
+            budget: Arc::new(Semaphore::new(65_536)),
+            capacity: 65_536,
+        };
+        let upstream = Arc::new(Upstream {
+            addr: server.addr,
+            head_timeout: Duration::from_secs(5),
+            token: TEST_TOKEN.to_string(),
+            caller: caller.clone(),
+            session_id: Mutex::new(Some("sid-json-err".into())),
+            protocol: Mutex::new(None),
+            lost: Notify::new(),
+        });
+        let check = Arc::new(SendCheck {
+            plane: plane.clone(),
+            device_key,
+            caller,
+        });
+
+        let relay = forward(
+            upstream,
+            estop_message(id),
+            out,
+            false,
+            check,
+            None,
+            Some((epoch, seq)),
+            Some(guard),
+            None,
+        )
+        .await
+        .expect("200 JSON head must return a relay future");
+        relay.await;
+
+        let reply_frame = out_rx.recv().await.expect("fallback pending reply");
+        let reply: Value = serde_json::from_slice(&reply_frame.frame).unwrap();
+        assert_eq!(reply["id"], json!(id));
+        assert_eq!(reply["error"]["code"], json!(UPSTREAM_CODE));
+        assert_eq!(reply["error"]["message"], json!(ESTOP_BODY_FAILED_PENDING));
+        assert!(out_rx.try_recv().is_err());
+        server.wait_for_estop_calls(1).await;
+        rcpd_estop.shut_down().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sse_200_error_after_clear_estop_replies_superseded_without_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let token_file = write_unit_token(dir.path(), TEST_TOKEN);
+    let server = StandInRcpd::start(
+        TEST_TOKEN,
+        FirstConnBehavior::SseJsonRpcErrorAfterRelease(27),
+    )
+    .await;
+    let (plane, rcpd_estop, lease) = build_plane(server.addr, token_file, dir.path());
+
+    let device_key = [31u8; 32];
+    let caller = caller_identity(&device_key, None);
+    let (epoch, seq) = engage_estop_for_rcp(&lease, &caller);
+    let guard = test_guard(plane.clone(), device_key, seq);
+
+    let (out_tx, mut out_rx) = mpsc::channel::<Outbound>(4);
+    let out = Outlet {
+        tx: out_tx,
+        budget: Arc::new(Semaphore::new(65_536)),
+        capacity: 65_536,
+    };
+    let upstream = Arc::new(Upstream {
+        addr: server.addr,
+        head_timeout: Duration::from_secs(5),
+        token: TEST_TOKEN.to_string(),
+        caller: caller.clone(),
+        session_id: Mutex::new(Some("sid-sse-err-sup".into())),
+        protocol: Mutex::new(None),
+        lost: Notify::new(),
+    });
+    let check = Arc::new(SendCheck {
+        plane: plane.clone(),
+        device_key,
+        caller,
+    });
+
+    let relay = forward(
+        upstream,
+        estop_message(27),
+        out,
+        false,
+        check,
+        None,
+        Some((epoch, seq)),
+        Some(guard),
+        None,
+    )
+    .await
+    .expect("200 SSE head must return a relay future");
+
+    lease.clear().expect("clear-estop commits");
+    server.release_first_body.notify_one();
+    relay.await;
+
+    let reply_frame = out_rx.recv().await.expect("superseded refusal reply");
+    let reply: Value = serde_json::from_slice(&reply_frame.frame).unwrap();
+    assert_eq!(reply["id"], json!(27));
+    assert_eq!(reply["error"]["code"], json!(DENIED_CODE));
+    assert_eq!(reply["error"]["message"], json!(ESTOP_SUPERSEDED_REFUSAL));
+    assert!(out_rx.try_recv().is_err());
+    assert!(!rcpd_estop.is_owing());
+    assert_eq!(server.estop_calls.load(Ordering::Acquire), 0);
+    rcpd_estop.shut_down().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn standalone_plane_relays_rcpd_error_unchanged_without_body_cutoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let token_file = write_unit_token(dir.path(), TEST_TOKEN);
+    let server = StandInRcpd::start(TEST_TOKEN, FirstConnBehavior::SseJsonRpcError(28)).await;
+    let link = RcpLink {
+        addr: server.addr,
+        token_file,
+        limits: RcpLimits::default(),
+    };
+    let shared = empty_shared_trust();
+    let lease = EstopLease::open(
+        Arc::new(Mutex::new(ControlLease::new(1_000_000_000))),
+        dir.path().join("estop.latch"),
+        crate::clock::RemotedClock::fixed(1_000_000),
+    );
+    // Standalone plane: no `with_rcpd_estop`.
+    let plane = Arc::new(RcpPlane::new(link, shared, lease.clone()));
+
+    let device_key = [32u8; 32];
+    let caller = caller_identity(&device_key, None);
+    let (epoch, seq) = engage_estop_for_rcp(&lease, &caller);
+    let guard = EstopFallbackGuard::new(
+        plane.clone(),
+        device_key,
+        seq,
+        Cow::Borrowed(OPS_ESTOP_REASON),
+    );
+    assert!(
+        guard.is_none(),
+        "standalone plane without RcpdEstop must not create EstopFallbackGuard"
+    );
+
+    let (out_tx, mut out_rx) = mpsc::channel::<Outbound>(4);
+    let out = Outlet {
+        tx: out_tx,
+        budget: Arc::new(Semaphore::new(65_536)),
+        capacity: 65_536,
+    };
+    let upstream = Arc::new(Upstream {
+        addr: server.addr,
+        head_timeout: Duration::from_secs(5),
+        token: TEST_TOKEN.to_string(),
+        caller: caller.clone(),
+        session_id: Mutex::new(Some("sid-standalone".into())),
+        protocol: Mutex::new(None),
+        lost: Notify::new(),
+    });
+    let check = Arc::new(SendCheck {
+        plane: plane.clone(),
+        device_key,
+        caller,
+    });
+
+    let relay = forward(
+        upstream,
+        estop_message(28),
+        out,
+        false,
+        check,
+        None,
+        Some((epoch, seq)),
+        guard,
+        None,
+    )
+    .await
+    .expect("200 SSE head must return a relay future");
+    relay.await;
+
+    let reply_frame = out_rx.recv().await.expect("relayed original error");
+    let reply: Value = serde_json::from_slice(&reply_frame.frame).unwrap();
+    assert_eq!(reply["id"], json!(28));
+    assert_eq!(reply["error"]["code"], json!(-32000));
+    assert_eq!(reply["error"]["message"], json!("rcpd worker failed"));
+    assert!(out_rx.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fallback_carries_desk_estop_reason_and_handles_overlong_or_non_string_reason() {
+    let overlong = "x".repeat(260);
+    let overlong_msg = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "estop", "arguments": { "reason": overlong } }
+    })
+    .to_string();
+    let extracted_overlong = extract_estop_reason(overlong_msg.as_bytes());
+    assert_eq!(extracted_overlong.chars().count(), ESTOP_REASON_MAX_CHARS);
+
+    let non_string_msg = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": { "name": "estop", "arguments": { "reason": 12345 } }
+    })
+    .to_string();
+    assert_eq!(
+        extract_estop_reason(non_string_msg.as_bytes()),
+        OPS_ESTOP_REASON
+    );
+
+    let empty_msg = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": { "name": "estop", "arguments": { "reason": "   \n\t" } }
+    })
+    .to_string();
+    assert_eq!(extract_estop_reason(empty_msg.as_bytes()), OPS_ESTOP_REASON);
+
+    let control_msg = json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": { "name": "estop", "arguments": { "reason": "arm\x1b[2Jhit" } }
+    })
+    .to_string();
+    let sanitized = extract_estop_reason(control_msg.as_bytes());
+    assert!(!sanitized.contains('\x1b'));
+    assert!(sanitized.contains("arm"));
+    assert!(sanitized.contains("hit"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let token_file = write_unit_token(dir.path(), TEST_TOKEN);
+    let server = StandInRcpd::start(TEST_TOKEN, FirstConnBehavior::Normal).await;
+    let device_key = [33u8; 32];
+    let caller = caller_identity(&device_key, None);
+
+    // 1. Custom desk reason reaches rcpd.
+    {
+        let (plane, rcpd_estop, lease) = build_plane(server.addr, token_file.clone(), dir.path());
+        let (_, seq) = engage_estop_for_rcp(&lease, &caller);
+        assert_eq!(
+            plane.deliver_estop_fallback(
+                &device_key,
+                seq,
+                Cow::Owned("operator panic button".into()),
+            ),
+            FallbackStatus::Pending
+        );
+        server.wait_for_estop_calls(1).await;
+        rcpd_estop.shut_down().await;
+    }
+
+    // 2. Overlong desk reason is bounded to ESTOP_REASON_MAX_CHARS and delivered.
+    {
+        let (plane, rcpd_estop, lease) = build_plane(server.addr, token_file.clone(), dir.path());
+        let (_, seq) = engage_estop_for_rcp(&lease, &caller);
+        assert_eq!(
+            plane.deliver_estop_fallback(&device_key, seq, extracted_overlong.clone()),
+            FallbackStatus::Pending
+        );
+        server.wait_for_estop_calls(2).await;
+        rcpd_estop.shut_down().await;
+    }
+
+    // 3. Non-string reason falls back to OPS_ESTOP_REASON and still delivers.
+    {
+        let (plane, rcpd_estop, lease) = build_plane(server.addr, token_file, dir.path());
+        let (_, seq) = engage_estop_for_rcp(&lease, &caller);
+        assert_eq!(
+            plane.deliver_estop_fallback(
+                &device_key,
+                seq,
+                extract_estop_reason(non_string_msg.as_bytes()),
+            ),
+            FallbackStatus::Pending
+        );
+        server.wait_for_estop_calls(3).await;
+        rcpd_estop.shut_down().await;
+    }
+
+    let reasons = server.estop_reasons();
+    assert_eq!(reasons.len(), 3);
+    assert_eq!(reasons[0], "operator panic button");
+    assert_eq!(reasons[1], extracted_overlong);
+    assert_eq!(reasons[2], OPS_ESTOP_REASON);
 }

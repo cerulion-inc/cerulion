@@ -730,8 +730,10 @@ async fn rcp1_restart_later_desk_estop_on_lost_session_reaches_rcpd_and_graph() 
     let lost = s.call_tool(2, "arm.step", json!({})).await;
     assert_eq!(lost["error"]["code"], json!(-32603), "{lost}");
 
-    // Send a later desk estop on the already-lost session.
-    let reply = s.call_tool(3, "estop", json!({})).await;
+    // Send a later desk estop with a custom reason on the already-lost session.
+    let reply = s
+        .call_tool(3, "estop", json!({ "reason": "desk lost-session stop" }))
+        .await;
     assert_eq!(reply["error"]["code"], json!(-32603), "{reply}");
     let msg = reply["error"]["message"].as_str().unwrap_or("");
     assert!(
@@ -743,6 +745,11 @@ async fn rcp1_restart_later_desk_estop_on_lost_session_reaches_rcpd_and_graph() 
     assert!(f.rcpd.latch_file_exists());
     let frames = f.rcpd.wait_for_estop_frames(1).await;
     assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(
+        frames[0]["args"]["reason"],
+        json!("desk lost-session stop"),
+        "fallback delivery after lost session must carry the desk's reason to rcpd"
+    );
 
     f.shutdown().await;
 }
