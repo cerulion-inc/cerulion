@@ -62,6 +62,8 @@ pub const MAX_CALL_JSON_BYTES: usize = MAX_CALL_BYTES as usize - 1024;
 const IDLE: Duration = Duration::from_millis(1);
 pub(crate) const DRIVER_OBSERVATION: &str = "\0driver.observation";
 pub(crate) const DRIVER_FRESHNESS: Duration = Duration::from_secs(1);
+/// How long a clear waits for received observations to be decoded.
+const DECODE_WAIT: Duration = Duration::from_millis(250);
 
 /// Why a journaled call produced no answer.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -255,8 +257,11 @@ fn store_newest(newest: &NewestState, name: &str, frame: StateFrame) {
 struct Mailbox {
     waiting: Option<StateFrame>,
     closed: bool,
-    #[cfg(test)]
-    busy: bool,
+    /// Frames handed to the decoder so far.
+    received: u64,
+    /// Every frame up to this count is decoded or was replaced by a decoded
+    /// one.
+    decoded: u64,
     #[cfg(test)]
     stalled: bool,
 }
@@ -277,12 +282,8 @@ impl StopDecoder {
             .spawn(move || {
                 let (mailbox, wake) = &*worker;
                 loop {
-                    let mut frame = {
+                    let (mut frame, count) = {
                         let mut mailbox = mailbox.lock().unwrap_or_else(PoisonError::into_inner);
-                        #[cfg(test)]
-                        {
-                            mailbox.busy = false;
-                        }
                         loop {
                             #[cfg(test)]
                             let ready = !mailbox.stalled;
@@ -290,11 +291,7 @@ impl StopDecoder {
                             let ready = true;
                             if ready {
                                 if let Some(frame) = mailbox.waiting.take() {
-                                    #[cfg(test)]
-                                    {
-                                        mailbox.busy = true;
-                                    }
-                                    break frame;
+                                    break (frame, mailbox.received);
                                 }
                             }
                             if mailbox.closed {
@@ -307,6 +304,10 @@ impl StopDecoder {
                         .ok()
                         .map(|observation| observation.stop);
                     store_newest(&newest, DRIVER_OBSERVATION, frame);
+                    mailbox
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .decoded = count;
                 }
             })?;
         Ok(Self(shared))
@@ -314,11 +315,11 @@ impl StopDecoder {
 
     fn submit(&self, frame: StateFrame) {
         let (mailbox, wake) = &*self.0;
-        let skipped = mailbox
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .waiting
-            .replace(frame);
+        let skipped = {
+            let mut mailbox = mailbox.lock().unwrap_or_else(PoisonError::into_inner);
+            mailbox.received += 1;
+            mailbox.waiting.replace(frame)
+        };
         wake.notify_one();
         drop(skipped);
     }
@@ -329,7 +330,7 @@ impl StopDecoder {
         loop {
             {
                 let mailbox = self.0 .0.lock().unwrap();
-                if mailbox.waiting.is_none() && !mailbox.busy {
+                if mailbox.decoded == mailbox.received {
                     return;
                 }
             }
@@ -371,7 +372,6 @@ pub struct Journal {
     state_topics: Arc<BTreeMap<String, String>>,
     manager: Arc<TransportManager>,
     config: JournalConfig,
-    #[cfg(test)]
     decoder: Option<Arc<(Mutex<Mailbox>, Condvar)>>,
 }
 
@@ -408,7 +408,6 @@ impl Journal {
         );
         let thread_newest = Arc::clone(&newest);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-        #[cfg(test)]
         let (decoder_tx, decoder_rx) = mpsc::channel();
         let scope_manager = Arc::clone(&manager);
         let scope_config = config.clone();
@@ -417,7 +416,6 @@ impl Journal {
             .spawn(move || {
                 let ports = match Ports::open(&manager, &config, &state, latch, thread_newest) {
                     Ok(ports) => {
-                        #[cfg(test)]
                         let _ = decoder_tx.send(ports.decoder.as_ref().map(|d| Arc::clone(&d.0)));
                         let _ = ready_tx.send(Ok(()));
                         ports
@@ -438,7 +436,6 @@ impl Journal {
                 state_topics,
                 manager: scope_manager,
                 config: scope_config,
-                #[cfg(test)]
                 decoder: decoder_rx.recv().ok().flatten(),
             }),
             Ok(Err(e)) => Err(e),
@@ -664,6 +661,41 @@ impl Journal {
             }
             frame => Ok(frame.and_then(|frame| frame.stop.map(|stop| (stop, frame.arrived)))),
         }
+    }
+
+    /// Wait, for at most [`DECODE_WAIT`], until every driver
+    /// observation received before this call is decoded. Frames received
+    /// later do not extend the wait. Returns whether the decoder caught up.
+    pub(crate) async fn decoded_so_far(&self) -> bool {
+        let Some(decoder) = &self.decoder else {
+            return true;
+        };
+        let progress = || {
+            let mailbox = decoder.0.lock().unwrap_or_else(PoisonError::into_inner);
+            (mailbox.received, mailbox.decoded)
+        };
+        let (target, _) = progress();
+        let deadline = Instant::now() + DECODE_WAIT;
+        while progress().1 < target {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(IDLE).await;
+        }
+        true
+    }
+
+    /// Whether a driver observation waits for the decoder.
+    #[cfg(test)]
+    pub(crate) fn decoder_has_waiting(&self) -> bool {
+        self.decoder
+            .as_ref()
+            .unwrap()
+            .0
+            .lock()
+            .unwrap()
+            .waiting
+            .is_some()
     }
 
     /// Replace the cached driver observation's text and keep what was
@@ -1830,6 +1862,7 @@ mod tests {
             &serde_json::json!({"seq": 100, "from": "bag_play"}).to_string(),
         );
         tokio::time::sleep(settle).await;
+        assert!(journal.decoded_so_far().await);
         assert!(
             journal
                 .state_sample(super::DRIVER_OBSERVATION, false)
@@ -1861,6 +1894,7 @@ mod tests {
         };
         assert_eq!(seen["from"], "live");
         tokio::time::sleep(settle).await;
+        assert!(journal.decoded_so_far().await);
         let (latest_text, _) = journal
             .state_sample(super::DRIVER_OBSERVATION, false)
             .expect("sample")
@@ -1931,6 +1965,7 @@ mod tests {
             &serde_json::json!({"seq": 103, "from": "replay_x"}).to_string(),
         );
         tokio::time::sleep(settle).await;
+        assert!(journal.decoded_so_far().await);
         let (latest_text, _) = journal
             .state_sample(super::DRIVER_OBSERVATION, false)
             .expect("sample")

@@ -893,8 +893,9 @@ field. A published clear is receipted `ok` or `error:<outcome>`, and any
 outcome other than an acknowledged clear leaves the latch closed. When
 neither side is latched, `estop_clear` writes an `intent` receipt before it
 takes effect; if that receipt cannot be written, it returns
-`receipt_failed` and changes nothing. Before committing, it reads the
-observation again: a stale one is refused as `source_stale`, a request
+`receipt_failed` and changes nothing. Before committing, it waits up to 250 ms
+for observations already received to be decoded (refusing with
+`source_stale` if they are not) and reads the observation again: a stale one is refused as `source_stale`, a request
 cancelled meanwhile as `cancelled`, and a newer stop or a changed driver
 stop state as `estop_overtaken`. It then writes
 `ok`, or `denied` for a refusal. An `ok` that cannot be written is logged as

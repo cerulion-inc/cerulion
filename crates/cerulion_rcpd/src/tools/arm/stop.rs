@@ -246,6 +246,9 @@ impl ToolHost {
                         .remote_sample(DRIVER_OBSERVATION)
                         .map_err(|reason| call.deny("local_only", &reason))?;
                 }
+                // Account for every frame received so far, including one
+                // still being decoded.
+                let caught_up = self.journal.decoded_so_far().await;
                 let committed = {
                     let _io = self.latch_io.lock().unwrap_or_else(PoisonError::into_inner);
                     let latest = self
@@ -254,6 +257,7 @@ impl ToolHost {
                         .map_err(Uncommitted::LocalOnly)
                         .and_then(|sample| {
                             sample
+                                .filter(|_| caught_up)
                                 .filter(|(_, arrived)| arrived.elapsed() < FRESH)
                                 .map(|(stop, _)| stop)
                                 .ok_or(Uncommitted::Stale)
