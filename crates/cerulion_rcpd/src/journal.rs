@@ -236,6 +236,8 @@ struct StateFrame {
     text: String,
     remotely_visible: bool,
     arrived: Instant,
+    /// The stop state of a valid driver observation, decoded on arrival.
+    stop: Option<cerulion_rcp::ObservedStop>,
 }
 
 fn captured_state_visible(
@@ -525,6 +527,33 @@ impl Journal {
             }
             frame => Ok(frame.map(|frame| (frame.text.clone(), frame.arrived))),
         }
+    }
+
+    /// The stop state decoded from the newest driver observation and when
+    /// that frame arrived. Copies two fixed-size values and decodes nothing,
+    /// so it is safe under the stop lock. `remote` applies the capture-time
+    /// check of [`Self::state_sample`].
+    pub(crate) fn driver_stop(
+        &self,
+        remote: bool,
+    ) -> Result<Option<(cerulion_rcp::ObservedStop, Instant)>, String> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match state.get(DRIVER_OBSERVATION).and_then(Option::as_ref) {
+            Some(frame) if remote && !frame.remotely_visible => {
+                self.manager.record_remote_access_refusal();
+                Err("cached state belongs to an excluded or unavailable producer".into())
+            }
+            frame => Ok(frame.and_then(|frame| frame.stop.map(|stop| (stop, frame.arrived)))),
+        }
+    }
+
+    /// Replace the cached driver observation's text and keep what was
+    /// decoded from it, so a reader that decodes again sees `text`.
+    #[cfg(test)]
+    pub(crate) fn overwrite_driver_text(&self, text: &str) {
+        let mut state = self.state.lock().unwrap();
+        let frame = state.get_mut(DRIVER_OBSERVATION).unwrap().as_mut().unwrap();
+        frame.text = text.to_owned();
     }
 }
 
@@ -1035,6 +1064,10 @@ impl Ports {
                             )
                         });
                 drop(local_scope);
+                let stop = (port.name == DRIVER_OBSERVATION)
+                    .then(|| cerulion_rcp::Observation::parse(&frame.text).ok())
+                    .flatten()
+                    .map(|observation| observation.stop);
                 self.newest
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -1044,6 +1077,7 @@ impl Ports {
                             text: frame.text,
                             remotely_visible,
                             arrived,
+                            stop,
                         }),
                     );
             }

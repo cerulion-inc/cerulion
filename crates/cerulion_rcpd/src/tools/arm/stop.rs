@@ -49,10 +49,11 @@ impl ToolHost {
                 self.require_local_clear_if_unreadable();
                 self.latch.store(true, Ordering::SeqCst);
                 let observed = self
-                    .driver_observation(false)
+                    .journal
+                    .driver_stop(false)
                     .ok()
                     .flatten()
-                    .map_or(0, |(observation, _)| observation.stop.generation);
+                    .map_or(0, |(stop, _)| stop.generation);
                 let generation = self
                     .stops
                     .stop_generation
@@ -236,22 +237,24 @@ impl ToolHost {
                     })?;
                 // The observation may have aged or changed while the intent
                 // was written. Remote admission is rechecked here, outside
-                // `latch_io`; the cached sample is read again inside it.
+                // `latch_io`; the stop state the journal decoded on arrival
+                // is read again inside it, so nothing is decoded there.
                 let remote = crate::caller::remote().is_some();
                 if remote {
-                    self.driver_observation(true)
+                    self.journal
+                        .remote_sample(DRIVER_OBSERVATION)
                         .map_err(|reason| call.deny("local_only", &reason))?;
                 }
                 let committed = {
                     let _io = self.latch_io.lock().unwrap_or_else(PoisonError::into_inner);
                     let latest = self
                         .journal
-                        .state_sample(DRIVER_OBSERVATION, remote)
+                        .driver_stop(remote)
                         .map_err(Uncommitted::LocalOnly)
                         .and_then(|sample| {
                             sample
                                 .filter(|(_, arrived)| arrived.elapsed() < FRESH)
-                                .and_then(|(text, _)| Observation::parse(&text).ok())
+                                .map(|(stop, _)| stop)
                                 .ok_or(Uncommitted::Stale)
                         });
                     let mut state = self
@@ -262,7 +265,7 @@ impl ToolHost {
                         Err(Uncommitted::Overtaken)
                     } else {
                         latest.and_then(|latest| {
-                            if latest.stop.latched || latest.stop.generation != generation {
+                            if latest.latched || latest.generation != generation {
                                 return Err(Uncommitted::Overtaken);
                             }
                             commit_gen_locked(&mut state);

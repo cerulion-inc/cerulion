@@ -2924,4 +2924,48 @@ mod tests {
             }
         }
     }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_decisions_under_the_lock_use_the_decoded_stop_state() {
+        // Overwriting the cached text shows whether a decision made under
+        // `latch_io` decodes the observation there.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (host, mgr, commands) = arm_host("decoded_stop_state", dir.path());
+        let mut publisher = mgr
+            .create_publisher_simple(
+                &commands.replace("/commands", "/observations"),
+                cerulion_core::wire::MaxSliceLen::const_new(4096),
+            )
+            .expect("observation publisher");
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !matches!(host.driver_observation(false), Ok(Some(_))) {
+                let mut proxy = publisher.loan_proxy::<RosString>().expect("loan");
+                proxy
+                    .set_data(&open_clear_observation(1, false, 5))
+                    .expect("set");
+                drop(proxy);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the journal saw the observation");
+        let (code, stages) = interfere_with_open_clear(&host, dir.path(), None, || async {
+            host.journal.overwrite_driver_text("not an observation");
+        })
+        .await;
+        assert_eq!(code, None);
+        assert_eq!(stages, ["Intent", "Ok"]);
+
+        assert!(host.admit_estop(None));
+        let h = Arc::clone(&host);
+        let stop = tokio::spawn(async move { h.driver_estop("d".into(), None).await });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while host.stops.driver_stops_queued.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the stop was queued");
+        stop.abort();
+        assert_eq!(host.stops.stop_generation.load(Ordering::SeqCst), 6);
+    }
 }
