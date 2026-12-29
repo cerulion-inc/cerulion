@@ -788,6 +788,15 @@ impl Harness {
             json!("estop_overtaken"),
             "{headers:?}: {payload}"
         );
+        let message = payload["error"]["message"].as_str().expect("message");
+        for needed in [
+            "local estop_clear",
+            "x-cerulion-estop-gen",
+            "x-cerulion-caller",
+            "restart",
+        ] {
+            assert!(message.contains(needed), "{needed} missing: {message}");
+        }
         assert_eq!(payload["estopped"], json!(true), "{payload}");
         assert!(self.latch.exists(), "{headers:?}: latch file must stay");
         assert_eq!(self.graph.frames(), frames, "{headers:?}: no clear frame");

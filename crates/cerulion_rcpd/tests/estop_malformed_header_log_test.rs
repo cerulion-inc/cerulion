@@ -17,14 +17,15 @@ use cerulion_core::message::ShmMessage;
 use cerulion_core::wire::MaxSliceLen;
 use cerulion_core::{TransportConfig, TransportManager};
 use cerulion_rcpd::caller::{
-    CALLER_HEADER, ESTOP_GEN_HEADER, FENCING_TOKEN_HEADER, LEASE_ID_HEADER,
+    estop_gen_scope, EstopGeneration, CALLER_HEADER, ESTOP_GEN_HEADER, FENCING_TOKEN_HEADER,
+    LEASE_ID_HEADER,
 };
 use cerulion_rcpd::http::{BearerToken, HttpServer};
 use cerulion_rcpd::journal::Journal;
 use cerulion_rcpd::manifest::RcpManifest;
 use cerulion_rcpd::observer::GraphSource;
 use cerulion_rcpd::server::RcpServer;
-use cerulion_rcpd::tools::{latch_path, ReceiptLock, ToolHost, ESTOP_TOOL};
+use cerulion_rcpd::tools::{latch_path, ReceiptLock, ToolHost, ESTOP_CLEAR_TOOL, ESTOP_TOOL};
 use native_ros2_messages::std_msgs::String as RosString;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -103,6 +104,7 @@ struct Harness {
     _receipts: PathBuf,
     latch: PathBuf,
     _graph: StandInGraph,
+    host: Arc<ToolHost>,
     stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
     serving: Option<tokio::task::JoinHandle<()>>,
 }
@@ -148,13 +150,14 @@ tools:\n  - name: arm.step\n    description: Step.\n    safety_class: reversible
             ToolHost::open(manifest.tools.clone(), journal, latch_flag, &receipts, lock)
                 .expect("host"),
         );
+        let served = Arc::clone(&host);
         let feed = GraphSource::new(mgr, manifest.identity).feed();
         let state = manifest.state;
 
         let token = BearerToken::from_env_value(Some(TOKEN.into())).expect("token");
         let server =
             HttpServer::bind_serving("127.0.0.1:0".parse().expect("addr"), token, move || {
-                RcpServer::with_tools(feed.clone(), host.clone(), state.clone())
+                RcpServer::with_tools(feed.clone(), served.clone(), state.clone())
             })
             .await
             .expect("bind");
@@ -184,6 +187,7 @@ tools:\n  - name: arm.step\n    description: Step.\n    safety_class: reversible
             _receipts: receipts,
             latch,
             _graph: graph,
+            host,
             stop_tx: Some(stop_tx),
             serving: Some(serving),
         }
@@ -311,14 +315,14 @@ struct Held {
 /// A log writer that holds the first line containing `needle` until released.
 #[derive(Clone)]
 struct HeldLine {
-    needle: &'static str,
+    needle: Arc<Mutex<&'static str>>,
     state: Arc<(Mutex<Held>, Condvar)>,
 }
 
 impl HeldLine {
     fn new(needle: &'static str) -> Self {
         Self {
-            needle,
+            needle: Arc::new(Mutex::new(needle)),
             state: Arc::default(),
         }
     }
@@ -350,9 +354,10 @@ impl HeldLine {
 impl Write for HeldLine {
     fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
         let text = String::from_utf8_lossy(line);
+        let needle = *self.needle.lock().unwrap();
         let (state, wake) = &*self.state;
         let mut held = state.lock().unwrap();
-        if !held.reached && text.contains(self.needle) {
+        if !held.reached && text.contains(needle) {
             held.reached = true;
             wake.notify_all();
             let _ = wake
@@ -459,4 +464,64 @@ async fn estop_latches_before_dropped_header_warnings_are_written() {
         caller && generation && lease,
         "latch must be closed while the dropped-header warning is held: caller={caller} generation={generation} lease={lease}"
     );
+
+    *line.needle.lock().unwrap() = "overtake-this-clear";
+    local_clear_hold_survives_an_overtaken_local_clear(&line).await;
+}
+
+async fn call(host: &ToolHost, tool: &str, reason: &str) -> Value {
+    let args = json!({ "reason": reason }).as_object().cloned();
+    let result = host.call(tool, args).await;
+    let text = &result.content[0].as_text().expect("text").text;
+    serde_json::from_str(text).expect("json")
+}
+
+async fn tagged_clear(host: &ToolHost) -> Value {
+    let generation = EstopGeneration { epoch: 1, seq: 1 };
+    estop_gen_scope(generation, call(host, ESTOP_CLEAR_TOOL, "remote")).await
+}
+
+/// An estop lands after a local clear opened the latch and before its frame
+/// is queued, which is where the clear writes its log line.
+async fn local_clear_hold_survives_an_overtaken_local_clear(line: &HeldLine) {
+    let h = Harness::start("overtaken_clear").await;
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "tools/call",
+        "params": { "name": ESTOP_TOOL, "arguments": {} }
+    })
+    .to_string();
+    let headers = [(ESTOP_GEN_HEADER, "not-a-gen")];
+    let reply = raw_post(h.addr, Some(TOKEN), Some(&h.session_id), &headers, &body).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    assert!(h.host.estopped());
+
+    let host = Arc::clone(&h.host);
+    let clear =
+        tokio::spawn(async move { call(&host, ESTOP_CLEAR_TOOL, "overtake-this-clear").await });
+    let line_wait = line.clone();
+    let reached = tokio::task::spawn_blocking(move || line_wait.wait_reached())
+        .await
+        .expect("wait thread");
+    assert!(reached, "the clear never wrote its line");
+    assert!(!h.host.estopped(), "the clear has opened the latch");
+    assert_eq!(call(&h.host, ESTOP_TOOL, "newer").await["estopped"], true);
+    line.release();
+
+    let overtaken = clear.await.expect("clear task");
+    assert_eq!(
+        overtaken["error"]["message"],
+        "an estop engaged before the clear reached the graph; the e-stop is engaged"
+    );
+    let refused = tagged_clear(&h.host).await;
+    assert_eq!(refused["error"]["code"], "estop_overtaken", "{refused}");
+    assert!(h.latch.exists());
+
+    let retried = call(&h.host, ESTOP_CLEAR_TOOL, "retry").await;
+    assert_eq!(retried["estopped"], false, "{retried}");
+    call(&h.host, ESTOP_TOOL, "later").await;
+    let cleared = tagged_clear(&h.host).await;
+    assert_eq!(cleared["estopped"], false, "{cleared}");
+    h.shutdown().await;
 }

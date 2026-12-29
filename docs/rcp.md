@@ -259,7 +259,9 @@ Every `estop_clear` that carries that header or names a caller, including
 each clear forwarded by `cerulion-remoted` and each one from a non-loopback
 address, is then refused with `estop_overtaken`. To lift that refusal, clear
 the e-stop with an `estop_clear` that carries neither header, over stdio or
-from a loopback address. Restarting the daemon also lifts it.
+from a loopback address. A local clear that is refused, including
+one overtaken by a newer `estop`, does not lift it. Restarting the daemon also
+lifts it.
 
 `estop_clear` takes the same optional `reason` (at most 200 characters; any
 other argument is refused as `invalid_args`, receipted
