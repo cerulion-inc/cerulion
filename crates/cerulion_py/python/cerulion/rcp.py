@@ -493,6 +493,8 @@ class RcpClient:
         self._initialize_result: dict[str, Any] | None = None
         self._connected = False
         self._next_id = 0
+        self._subscriptions: set[str] = set()
+        self._lost_subscriptions: set[str] = set()
 
     @property
     def base_url(self) -> str:
@@ -549,6 +551,7 @@ class RcpClient:
         self._initialize_result = None
         self._connected = False
         self._negotiated_protocol_version = self._protocol_version
+        self._subscriptions = set()
 
     def set_lease(self, lease_id: str, fencing_token: int | str) -> None:
         """Attach a control lease and fencing token to subsequent requests."""
@@ -592,6 +595,7 @@ class RcpClient:
 
     def close(self) -> None:
         """Terminate the active MCP session with HTTP DELETE, if one was assigned."""
+        self._lost_subscriptions = set()
         session_id = self._session_id
         if session_id is None:
             self._reset_session()
@@ -729,6 +733,8 @@ class RcpClient:
             raise ValueError("resource URI must be a non-empty string")
         self._ensure_connected()
         self._rpc_request("resources/subscribe", {"uri": uri})
+        self._subscriptions.add(uri)
+        self._lost_subscriptions.discard(uri)
 
     def unsubscribe_resource(self, uri: str) -> None:
         """Unsubscribe from updates for a resource URI."""
@@ -736,6 +742,8 @@ class RcpClient:
             raise ValueError("resource URI must be a non-empty string")
         self._ensure_connected()
         self._rpc_request("resources/unsubscribe", {"uri": uri})
+        self._subscriptions.discard(uri)
+        self._lost_subscriptions.discard(uri)
 
     def subscribe_graph(self) -> None:
         """Subscribe to updates for ``robot://graph``."""
@@ -758,6 +766,10 @@ class RcpClient:
         listener should be open per session at a time; ``Last-Event-ID`` is
         tracked across calls within a session so the server can replay missed
         events when resuming.
+
+        If ``estop`` replaced an expired session that had subscriptions, the
+        next listener raises ``RcpTransportError`` once, naming the lost URIs
+        that have not been subscribed again.
         """
         if timeout is not None and (
             isinstance(timeout, bool)
@@ -770,8 +782,10 @@ class RcpClient:
             isinstance(max_events, bool) or not isinstance(max_events, int) or max_events < 0
         ):
             raise ValueError("max_events must be a non-negative integer or None")
+        self._raise_lost_subscriptions()
 
         def stream() -> Iterator[RcpNotification]:
+            self._raise_lost_subscriptions()
             if max_events == 0 or timeout == 0:
                 return
             self._ensure_connected()
@@ -892,18 +906,31 @@ class RcpClient:
 
         An expired-session 404 means the tool handler never saw the request. The
         handshake omits the lease too, so a bad lease cannot block the stop.
+        Lost subscriptions are left for the next listener to report.
         """
+        subscriptions = self._subscriptions
         try:
             return self._request_estop_once(params)
         except RcpTransportError as exc:
             if not exc._session_expired:
                 raise
+        self._lost_subscriptions |= subscriptions
         return self._request_estop_once(params)
 
     def _request_estop_once(self, params: dict[str, Any]) -> Any:
         if not self._connected:
             self._handshake(attach_lease=False)
         return self._rpc_request("tools/call", params, attach_lease=False)
+
+    def _raise_lost_subscriptions(self) -> None:
+        if not self._lost_subscriptions:
+            return
+        lost = ", ".join(sorted(self._lost_subscriptions))
+        self._lost_subscriptions = set()
+        raise RcpTransportError(
+            "the RCP session was replaced while sending estop and its subscriptions "
+            f"were lost; subscribe again to: {lost}"
+        )
 
     def _ensure_connected(self) -> None:
         if not self._connected:

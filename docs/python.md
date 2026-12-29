@@ -891,7 +891,12 @@ with RcpClient(
   manage MCP resource subscriptions. `listen_notifications(timeout=None,
   max_events=None)` streams `RcpNotification` dicts from the session's
   standalone GET SSE channel, tracking `Last-Event-ID` across calls in the same
-  session and replying to server `ping` requests automatically.
+  session and replying to server `ping` requests automatically. When `estop`
+  replaces an expired session that had subscriptions, `estop` itself succeeds or
+  fails as usual, and the next `listen_notifications()` raises
+  `RcpTransportError` once, naming the lost URIs. Subscribe to them again, then
+  listen. Subscribing to every lost URI first, or calling `close()`, clears the
+  report.
 
 RCP errors derive from `cerulion.rcp.RcpError` (also exported on `cerulion`):
 

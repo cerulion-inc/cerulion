@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 from cerulion.rcp import (
     FENCING_TOKEN_HEADER,
+    GRAPH_URI,
     LEASE_ID_HEADER,
     SESSION_ID_HEADER,
     RcpClient,
@@ -44,6 +45,7 @@ class FakeRcpd:
     def __init__(self) -> None:
         self.issue_sessions = True
         self.sessions: set[str] = set()
+        self.subscribed: dict[str, list[str]] = {}
         self.issued = 0
         self.latched = False
         self.graph_frames: list[tuple[str, dict[str, Any]]] = []
@@ -113,6 +115,29 @@ class FakeRcpd:
                 self.end_headers()
                 self.wfile.write(body)
 
+            def do_GET(self) -> None:
+                """Send one update per URI this session subscribed to, then end the stream."""
+                headers = {key.lower(): value for key, value in self.headers.items()}
+                rcpd.seen.append(("listen", headers))
+                session = headers.get(SESSION_ID_HEADER.lower(), "")
+                if session not in rcpd.sessions:
+                    self.reply(404, b"Not Found: Session not found")
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                for uri in rcpd.subscribed.get(session, []):
+                    update = {
+                        "jsonrpc": "2.0",
+                        "method": "notifications/resources/updated",
+                        "params": {"uri": uri},
+                    }
+                    self.wfile.write(f"data: {json.dumps(update)}\n\n".encode())
+
+            def do_DELETE(self) -> None:
+                rcpd.sessions.discard(self.headers.get(SESSION_ID_HEADER, ""))
+                self.reply(204, b"")
+
             def do_POST(self) -> None:
                 request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 method = request["method"]
@@ -146,6 +171,12 @@ class FakeRcpd:
                     answer = {"result": {"protocolVersion": params["protocolVersion"]}}
                 elif method == "tools/call":
                     answer = rcpd.call(operation, params["arguments"], headers)
+                elif method == "resources/subscribe":
+                    rcpd.subscribed.setdefault(presented or "", []).append(params["uri"])
+                    answer = {"result": {}}
+                elif method == "resources/unsubscribe":
+                    rcpd.subscribed[presented or ""].remove(params["uri"])
+                    answer = {"result": {}}
                 elif method == "resources/read":
                     answer = {"result": {"contents": [{"uri": params["uri"], "text": "{}"}]}}
                 else:
@@ -388,3 +419,126 @@ def test_a_refused_connection_is_not_retried(monkeypatch: pytest.MonkeyPatch) ->
         client.estop()
 
     assert opened == 1
+
+
+ARM = "robot://state/arm"
+
+
+def updated_uris(client: RcpClient) -> list[str]:
+    return [event["params"]["uri"] for event in client.listen_notifications()]
+
+
+def estop_after_losing(rcpd: FakeRcpd, *uris: str) -> RcpClient:
+    client = RcpClient(rcpd.url)
+    client.connect()
+    for uri in uris:
+        client.subscribe_resource(uri)
+    rcpd.restart()
+    assert client.estop() == {"estopped": True}
+    return client
+
+
+@pytest.mark.parametrize("send", ESTOP_PATHS)
+def test_the_next_listener_reports_subscriptions_lost_to_an_estop(
+    rcpd: FakeRcpd, send: SendEstop
+) -> None:
+    client = RcpClient(rcpd.url)
+    client.subscribe_graph()
+    client.subscribe_resource(ARM)
+    assert updated_uris(client) == [GRAPH_URI, ARM]
+    rcpd.restart()
+    rcpd.seen.clear()
+
+    assert send(client, "halt") == {"estopped": True}
+
+    assert rcpd.graph_frames == [("estop", {"reason": "halt"})]
+    assert [operation for operation, _ in rcpd.seen] == [
+        "estop",
+        "initialize",
+        "notifications/initialized",
+        "estop",
+    ]
+    with pytest.raises(RcpTransportError, match="session was replaced") as caught:
+        client.listen_notifications()
+    assert str(caught.value).endswith(f"subscribe again to: {GRAPH_URI}, {ARM}")
+    assert caught.value.status is None
+    assert rcpd.headers_of("listen") == []
+
+    assert updated_uris(client) == []
+    client.subscribe_graph()
+    client.subscribe_resource(ARM)
+    assert updated_uris(client) == [GRAPH_URI, ARM]
+
+
+def test_a_listener_created_before_the_estop_reports_the_loss(rcpd: FakeRcpd) -> None:
+    client = RcpClient(rcpd.url)
+    client.subscribe_graph()
+    listener = client.listen_notifications()
+    rcpd.restart()
+    client.estop()
+
+    with pytest.raises(RcpTransportError, match="subscriptions were lost"):
+        next(listener)
+
+    assert rcpd.headers_of("listen") == []
+
+
+def test_subscribing_again_clears_the_report(rcpd: FakeRcpd) -> None:
+    client = estop_after_losing(rcpd, GRAPH_URI, ARM)
+    client.subscribe_graph()
+    client.subscribe_resource(ARM)
+
+    assert updated_uris(client) == [GRAPH_URI, ARM]
+
+
+def test_the_report_names_only_uris_not_subscribed_again(rcpd: FakeRcpd) -> None:
+    client = estop_after_losing(rcpd, GRAPH_URI, ARM)
+    client.subscribe_graph()
+
+    with pytest.raises(RcpTransportError) as caught:
+        client.listen_notifications()
+
+    assert str(caught.value).endswith(f"subscribe again to: {ARM}")
+    assert updated_uris(client) == [GRAPH_URI]
+
+
+def test_close_clears_the_report(rcpd: FakeRcpd) -> None:
+    client = estop_after_losing(rcpd, GRAPH_URI)
+    client.close()
+
+    assert updated_uris(client) == []
+
+
+def test_no_loss_is_reported_without_active_subscriptions(rcpd: FakeRcpd) -> None:
+    assert updated_uris(estop_after_losing(rcpd)) == []
+
+    client = RcpClient(rcpd.url)
+    client.subscribe_graph()
+    client.unsubscribe_graph()
+    rcpd.restart()
+    client.estop()
+    assert updated_uris(client) == []
+
+
+def test_an_estop_on_a_live_session_keeps_its_subscriptions(rcpd: FakeRcpd) -> None:
+    client = RcpClient(rcpd.url)
+    client.subscribe_graph()
+    client.estop()
+
+    assert updated_uris(client) == [GRAPH_URI]
+
+
+@pytest.mark.parametrize("failing", ["initialize", "estop"])
+def test_the_loss_is_still_reported_when_the_resend_fails(rcpd: FakeRcpd, failing: str) -> None:
+    client = RcpClient(rcpd.url)
+    client.subscribe_graph()
+    rcpd.restart()
+    rcpd.faults[failing] = [503]
+    with pytest.raises(RcpTransportError) as caught:
+        client.estop()
+    assert caught.value.status == 503
+
+    assert client.estop() == {"estopped": True}
+
+    with pytest.raises(RcpTransportError, match="subscriptions were lost"):
+        client.listen_notifications()
