@@ -49,8 +49,6 @@ impl Tick {
                 )
             });
         let mut batch = Vec::new();
-        // Only a failed write leaves a target pending, and that failure froze it.
-        let mut frozen = self.target_stamp.is_some();
         if dropped {
             for (_, input) in
                 frames.extract_if(.., |(_, input)| matches!(input, Input::JointState(_)))
@@ -61,9 +59,10 @@ impl Tick {
                     }
                 }
             }
-            batch.push(self.driver.on_frame(Input::FrameDropped, true, &mut frozen));
+            batch.push(self.driver.on_frame(Input::FrameDropped, true));
         }
-        for (_, input) in frames.drain(..) {
+        let mut rest: VecDeque<Input> = frames.drain(..).map(|(_, input)| input).collect();
+        while let Some(input) = rest.pop_front() {
             let input = match input {
                 Input::JointState(ref sample) if !self.driver.accepts(sample) => {
                     emergency = true;
@@ -71,12 +70,51 @@ impl Tick {
                 }
                 input => input,
             };
-            batch.push(
-                self.driver
-                    .on_frame(input, emergency || self.retry, &mut frozen),
-            );
+            // The target leaves only after the whole batch, so build a stop
+            // and its results from the newest feedback before the next move.
+            let stops = match &input {
+                Input::Command(frame) => {
+                    matches!(frame.command, Command::Hold { .. } | Command::Estop { .. })
+                }
+                Input::JointState(_) => false,
+                Input::FrameDropped | Input::CommandUnreadable(_) => true,
+            };
+            let mut output = self.driver.on_frame(input, emergency || self.retry);
+            if stops
+                || output
+                    .outcomes
+                    .iter()
+                    .any(|reply| reply.outcome == OutcomeKind::Unknown)
+            {
+                self.retain_ahead(&mut rest);
+                self.driver.refreeze(&mut output);
+            }
+            batch.push(output);
         }
         self.queue(batch, emergency);
+    }
+
+    fn retain_ahead(&mut self, rest: &mut VecDeque<Input>) {
+        let mut i = 0;
+        while let Some(input) = rest.get(i) {
+            match input {
+                Input::Command(CommandFrame {
+                    command:
+                        Command::MoveJoints {
+                            targets,
+                            stop_generation,
+                        },
+                    ..
+                }) if self.driver.may_admit(*stop_generation, targets) => return,
+                Input::JointState(sample) if !self.driver.accepts(sample) => return,
+                Input::JointState(_) => {
+                    if let Some(Input::JointState(sample)) = rest.remove(i) {
+                        self.driver.retain_measurement(sample);
+                    }
+                }
+                _ => i += 1,
+            }
+        }
     }
 
     fn queue(&mut self, batch: Vec<crate::driver::Outputs>, mut emergency: bool) {
@@ -370,29 +408,49 @@ mod tests {
 
     #[test]
     fn a_freeze_uses_feedback_that_follows_the_stop_in_its_batch() {
+        use cerulion_rcp::StopMotion;
         let movement = |wire| {
             let raw = r#"{"call_id":1,"tool":"move_joints","args":{"targets":{"a":{"position":1.0,"speed":1.0}},"stop_generation":0}}"#;
             (wire, Input::Command(CommandFrame::parse(raw).unwrap()))
         };
-        let unreadable = |wire| (wire, Input::CommandUnreadable(None));
+        let unreadable = |wire| (wire, Input::CommandUnreadable(Some(9)));
         let stops: [fn(u64) -> (u64, Input); 3] = [estop, hold, unreadable];
-        for stop in stops {
+        for (i, stop) in stops.into_iter().enumerate() {
             let mut tick = Tick::default();
-            tick.ingest(&mut vec![sample(1, 0, 0.0), movement(2)], false);
+            let quiet = JointSample::from_parts(0, vec!["a".into()], [&[0.0]; 3]).unwrap();
+            tick.ingest(&mut vec![(1, Input::JointState(quiet)), movement(2)], false);
             tick.published();
             tick.published();
-            tick.ingest(
-                &mut vec![sample(5, 20, 0.25), stop(3), sample(4, 10, 0.125)],
-                false,
-            );
+            let mut batch = vec![stop(3), sample(4, 10, 0.125), sample(6, 20, 0.25)];
+            if i != 1 {
+                // A latched driver refuses this move, so it hides no feedback.
+                batch.push(movement(5));
+            }
+            tick.ingest(&mut batch, false);
             assert_eq!(target(&tick), Some((20_000_000, 0.25)));
+            let o = obs(&tick);
+            assert_eq!((o.seq, o.observed_at_ns), (3, 20_000_000));
+            assert_eq!(o.joints["a"].position, 0.25);
+            let mut replies = 0;
+            for _ in 0..4 {
+                if tick.outcome().is_some() {
+                    let reply = out(&tick);
+                    assert_eq!(
+                        (reply.observation_seq, reply.stop.motion),
+                        (3, StopMotion::Stopping)
+                    );
+                    replies += 1;
+                }
+                tick.published();
+            }
+            assert_eq!(replies, if i == 1 { 2 } else { 3 });
             // Once sent, the freeze stays where it was.
-            tick.published();
-            tick.ingest(&mut vec![sample(6, 30, 0.375)], false);
+            tick.ingest(&mut vec![sample(7, 30, 0.375)], false);
             assert_eq!(target(&tick), None);
             assert_eq!(tick.setpoints()["a"], 0.25);
         }
 
+        // A move admitted after a hold starts from the refreshed pose.
         let mut tick = Tick::default();
         tick.ingest(&mut vec![sample(1, 0, 0.0), movement(2)], false);
         tick.published();
@@ -400,16 +458,14 @@ mod tests {
         tick.published();
         tick.ingest(&mut vec![sample(6, 260, 0.2)], false);
         assert_eq!(target(&tick), Some((260_000_000, 0.375)));
-    }
 
-    #[test]
-    fn a_retried_freeze_uses_the_newest_feedback() {
+        // The first feedback can follow the stop in the same batch.
         let mut tick = Tick::default();
-        tick.ingest(&mut vec![sample(1, 0, 0.0), estop(2)], false);
-        tick.write_failed();
-        tick.finish(false, true);
-        tick.ingest(&mut vec![sample(3, 10, 0.125)], false);
-        assert_eq!(target(&tick), Some((10_000_000, 0.125)));
+        tick.ingest(&mut vec![hold(1), sample(2, 10, 0.5)], false);
+        assert_eq!(target(&tick), Some((10_000_000, 0.5)));
+        assert_eq!(obs(&tick).motion, MotionState::Holding);
+        tick.published();
+        assert_eq!(out(&tick).observation_seq, 1);
     }
 
     #[test]
