@@ -42,13 +42,20 @@ def fetch(root):
         for path, digest in source["files"].items():
             rel = under_assets(source["dest"], path)
             pinned.add(rel)
+            refuse_symlink(root, rel)
             target = root / rel
             if target.is_file() and hashlib.sha256(target.read_bytes()).hexdigest() == digest:
                 print(f"ok      {rel}")
                 continue
             url = source["url"].replace("{path}", path)
-            with urllib.request.urlopen(url, timeout=60) as resp:
-                data = resp.read()
+            try:
+                with urllib.request.urlopen(url, timeout=60) as resp:
+                    data = resp.read()
+            except BaseException:
+                # Whatever is here failed the digest check above, so a failed
+                # download must not leave it for a later reader.
+                target.unlink(missing_ok=True)
+                raise
             got = hashlib.sha256(data).hexdigest()
             if got != digest:
                 target.unlink(missing_ok=True)
@@ -57,10 +64,22 @@ def fetch(root):
             target.write_bytes(data)
             print(f"fetched {rel}")
     copies = body_copies(root, pinned)
+    for dst in copies.values():
+        refuse_symlink(root, dst)
     for src, dst in copies.items():
         (root / dst).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(root / src, root / dst)
     print(f"copied  {URDF_TO} and {len(copies) - 1} meshes beside it")
+
+
+def refuse_symlink(root, rel):
+    """Refuse rel under root when it or one of its parent folders is a
+    symbolic link, so nothing is read, written or deleted through a link."""
+    path = root
+    for part in rel.parts:
+        path = path / part
+        if path.is_symlink():
+            raise FetchError(f"refusing to use the symbolic link at {path.relative_to(root)}")
 
 
 def body_copies(root, pinned):

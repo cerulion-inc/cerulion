@@ -6,6 +6,7 @@ Run from the workspace root:
     python3 -B -I -m unittest discover -s tools -v
 """
 
+import http.client
 import json
 import os
 import sys
@@ -14,6 +15,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fetch_assets  # noqa: E402
@@ -90,10 +92,77 @@ class Fetch(unittest.TestCase):
         self.assertFalse((self.root / "body").exists())
 
     def test_a_path_escaping_assets_is_refused(self):
-        for dest, path in [("..", "LICENSE"), ("so_arm100", "../../LICENSE"), ("/tmp", "LICENSE")]:
+        # The absolute destination is a sibling of the workspace, so a write
+        # there is visible to this test.
+        outside = self.root.parent / "escaped"
+        for dest, path in [("..", "LICENSE"), ("so_arm100", "../../LICENSE"), (str(outside), "LICENSE")]:
             self.assertEqual(self.run_with({path: LICENSE_SHA}, dest=dest), 1, (dest, path))
             self.assertFalse((self.root / "LICENSE").exists())
             self.assertFalse((self.root / "assets/LICENSE").exists())
+            self.assertFalse((outside / "LICENSE").exists())
+
+    def test_a_stale_file_is_removed_when_its_replacement_cannot_be_fetched(self):
+        stale = self.root / "assets/so_arm100/LICENSE"
+        stale.parent.mkdir(parents=True)
+        stale.write_bytes(b"stale\n")
+        (self.upstream / "LICENSE").unlink()
+        self.assertEqual(self.run_with({"LICENSE": LICENSE_SHA, URDF_PATH: URDF_SHA}), 1)
+        self.assertFalse(stale.exists())
+        self.assertFalse((self.root / "body/robot.urdf").exists())
+
+    def test_a_stale_file_is_removed_when_opening_or_reading_raises_another_error(self):
+        stale = self.root / "assets/so_arm100/LICENSE"
+        stale.parent.mkdir(parents=True)
+        for error in [http.client.IncompleteRead(b"part"), ValueError("invalid URL")]:
+            for phase in ["open", "read"]:
+                with self.subTest(error=type(error).__name__, phase=phase):
+                    stale.write_bytes(b"stale\n")
+                    response = mock.MagicMock()
+                    response.__enter__.return_value = response
+                    response.read.side_effect = error
+                    kwargs = {"side_effect": error} if phase == "open" else {"return_value": response}
+                    with mock.patch.object(fetch_assets.urllib.request, "urlopen", **kwargs):
+                        if isinstance(error, ValueError):
+                            self.assertEqual(self.run_with({"LICENSE": LICENSE_SHA, URDF_PATH: URDF_SHA}), 1)
+                        else:
+                            with self.assertRaises(type(error)):
+                                self.run_with({"LICENSE": LICENSE_SHA, URDF_PATH: URDF_SHA})
+                    self.assertFalse(stale.exists())
+
+    def test_a_symlinked_assets_folder_is_refused_and_the_outside_file_is_unchanged(self):
+        outside = self.root.parent / "outside_assets"
+        (outside / "so_arm100").mkdir(parents=True)
+        victim = outside / "so_arm100/LICENSE"
+        (self.root / "assets").symlink_to(outside, target_is_directory=True)
+        # A successful download would overwrite it; a failed one or a digest
+        # mismatch would delete it.
+        for upstream in [LICENSE, b"wrong digest\n", None]:
+            with self.subTest(upstream=upstream):
+                victim.write_bytes(b"keep\n")
+                source = self.upstream / "LICENSE"
+                source.unlink(missing_ok=True)
+                if upstream is not None:
+                    source.write_bytes(upstream)
+                status = self.run_with({"LICENSE": LICENSE_SHA, URDF_PATH: URDF_SHA})
+                self.assertTrue(victim.exists())
+                self.assertEqual(victim.read_bytes(), b"keep\n")
+                self.assertEqual(status, 1)
+
+    def test_a_symlinked_body_destination_is_refused_and_its_target_is_unchanged(self):
+        outside = self.root.parent / "outside.urdf"
+        outside.write_bytes(b"keep\n")
+        (self.root / "body").mkdir()
+        (self.root / "body/robot.urdf").symlink_to(outside)
+        self.assertEqual(self.run_with({URDF_PATH: URDF_SHA}), 1)
+        self.assertEqual(outside.read_bytes(), b"keep\n")
+        self.assertTrue((self.root / "body/robot.urdf").is_symlink())
+
+    def test_a_symlinked_body_directory_is_refused_and_nothing_lands_outside(self):
+        outside = self.root.parent / "outside_body"
+        outside.mkdir()
+        (self.root / "body").symlink_to(outside, target_is_directory=True)
+        self.assertEqual(self.run_with({URDF_PATH: URDF_SHA}), 1)
+        self.assertEqual(list(outside.iterdir()), [])
 
 
 if __name__ == "__main__":
