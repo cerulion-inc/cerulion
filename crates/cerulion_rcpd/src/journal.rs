@@ -35,7 +35,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use cerulion_core::message::ShmMessage;
@@ -233,21 +233,121 @@ type NewestState = Arc<Mutex<BTreeMap<String, Option<StateFrame>>>>;
 
 #[derive(Clone)]
 struct StateFrame {
-    text: String,
+    /// Shared, so the state lock is never held across a copy.
+    text: Arc<String>,
     remotely_visible: bool,
     arrived: Instant,
-    /// The stop state of a driver observation, filled by the first reader
-    /// that decodes it. The journal thread never decodes observations.
-    stop: Arc<OnceLock<Option<cerulion_rcp::ObservedStop>>>,
+    /// The stop state of a valid driver observation.
+    stop: Option<cerulion_rcp::ObservedStop>,
 }
 
-/// What [`Journal::driver_stop`] found.
-pub(crate) enum DriverStop {
-    /// No valid observation.
-    Missing,
-    /// A newer frame arrived and nobody has decoded it yet.
-    Undecoded,
-    Decoded(cerulion_rcp::ObservedStop, Instant),
+/// Cache `frame` as the newest of `name`; the replaced frame is freed after
+/// the lock is released.
+fn store_newest(newest: &NewestState, name: &str, frame: StateFrame) {
+    let replaced = newest
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(name.to_owned(), Some(frame));
+    drop(replaced);
+}
+
+#[derive(Default)]
+struct Mailbox {
+    waiting: Option<StateFrame>,
+    closed: bool,
+    #[cfg(test)]
+    busy: bool,
+    #[cfg(test)]
+    stalled: bool,
+}
+
+/// Decodes driver observations on a thread of its own, so that neither the
+/// journal thread, which publishes stops, nor a stop's caller ever parses
+/// one. A frame enters the cache only once decoded, with its text and stop
+/// state together and its original arrival time. Only the newest waiting
+/// frame is kept.
+struct StopDecoder(Arc<(Mutex<Mailbox>, Condvar)>);
+
+impl StopDecoder {
+    fn spawn(newest: NewestState) -> std::io::Result<Self> {
+        let shared = Arc::new((Mutex::new(Mailbox::default()), Condvar::new()));
+        let worker = Arc::clone(&shared);
+        std::thread::Builder::new()
+            .name(String::from("rcp-observation"))
+            .spawn(move || {
+                let (mailbox, wake) = &*worker;
+                loop {
+                    let mut frame = {
+                        let mut mailbox = mailbox.lock().unwrap_or_else(PoisonError::into_inner);
+                        #[cfg(test)]
+                        {
+                            mailbox.busy = false;
+                        }
+                        loop {
+                            #[cfg(test)]
+                            let ready = !mailbox.stalled;
+                            #[cfg(not(test))]
+                            let ready = true;
+                            if ready {
+                                if let Some(frame) = mailbox.waiting.take() {
+                                    #[cfg(test)]
+                                    {
+                                        mailbox.busy = true;
+                                    }
+                                    break frame;
+                                }
+                            }
+                            if mailbox.closed {
+                                return;
+                            }
+                            mailbox = wake.wait(mailbox).unwrap_or_else(PoisonError::into_inner);
+                        }
+                    };
+                    frame.stop = cerulion_rcp::Observation::parse(&frame.text)
+                        .ok()
+                        .map(|observation| observation.stop);
+                    store_newest(&newest, DRIVER_OBSERVATION, frame);
+                }
+            })?;
+        Ok(Self(shared))
+    }
+
+    fn submit(&self, frame: StateFrame) {
+        let (mailbox, wake) = &*self.0;
+        let skipped = mailbox
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .waiting
+            .replace(frame);
+        wake.notify_one();
+        drop(skipped);
+    }
+
+    #[cfg(test)]
+    fn settle(&self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            {
+                let mailbox = self.0 .0.lock().unwrap();
+                if mailbox.waiting.is_none() && !mailbox.busy {
+                    return;
+                }
+            }
+            assert!(Instant::now() < deadline, "the decoder did not settle");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+impl Drop for StopDecoder {
+    fn drop(&mut self) {
+        let (mailbox, wake) = &*self.0;
+        mailbox
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .closed = true;
+        wake.notify_one();
+    }
 }
 
 fn captured_state_visible(
@@ -271,6 +371,8 @@ pub struct Journal {
     state_topics: Arc<BTreeMap<String, String>>,
     manager: Arc<TransportManager>,
     config: JournalConfig,
+    #[cfg(test)]
+    decoder: Option<Arc<(Mutex<Mailbox>, Condvar)>>,
 }
 
 impl std::fmt::Debug for Journal {
@@ -306,6 +408,8 @@ impl Journal {
         );
         let thread_newest = Arc::clone(&newest);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        #[cfg(test)]
+        let (decoder_tx, decoder_rx) = mpsc::channel();
         let scope_manager = Arc::clone(&manager);
         let scope_config = config.clone();
         std::thread::Builder::new()
@@ -313,6 +417,8 @@ impl Journal {
             .spawn(move || {
                 let ports = match Ports::open(&manager, &config, &state, latch, thread_newest) {
                     Ok(ports) => {
+                        #[cfg(test)]
+                        let _ = decoder_tx.send(ports.decoder.as_ref().map(|d| Arc::clone(&d.0)));
                         let _ = ready_tx.send(Ok(()));
                         ports
                     }
@@ -332,6 +438,8 @@ impl Journal {
                 state_topics,
                 manager: scope_manager,
                 config: scope_config,
+                #[cfg(test)]
+                decoder: decoder_rx.recv().ok().flatten(),
             }),
             Ok(Err(e)) => Err(e),
             Err(_) => Err(RcpdError::Session {
@@ -464,10 +572,8 @@ impl Journal {
     }
 
     pub(crate) fn has_driver(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains_key(DRIVER_OBSERVATION)
+        // Read without a lock: an `estop` asks before it closes the latch.
+        self.state_topics.contains_key(DRIVER_OBSERVATION)
     }
 
     async fn submit(
@@ -529,51 +635,34 @@ impl Journal {
         name: &str,
         remote: bool,
     ) -> Result<Option<(String, Instant)>, String> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        match state.get(name).and_then(Option::as_ref) {
+        let frame = {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.get(name).cloned().flatten()
+        };
+        match frame {
             Some(frame) if remote && !frame.remotely_visible => {
                 self.manager.record_remote_access_refusal();
                 Err("cached state belongs to an excluded or unavailable producer".into())
             }
-            frame => Ok(frame.map(|frame| (frame.text.clone(), frame.arrived))),
+            frame => Ok(frame.map(|frame| (frame.text.to_string(), frame.arrived))),
         }
     }
 
-    /// Decode the stop state of the newest driver observation and remember
-    /// it for that frame. Call it outside the stop lock.
-    pub(crate) fn decode_driver_stop(&self) -> Option<cerulion_rcp::ObservedStop> {
-        let (text, cell) = {
-            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let frame = state.get(DRIVER_OBSERVATION)?.as_ref()?;
-            if let Some(stop) = frame.stop.get() {
-                return *stop;
-            }
-            (frame.text.clone(), Arc::clone(&frame.stop))
-        };
-        *cell.get_or_init(|| {
-            cerulion_rcp::Observation::parse(&text)
-                .ok()
-                .map(|observation| observation.stop)
-        })
-    }
-
-    /// The stop state already decoded from the newest driver observation and
-    /// when that frame arrived. Copies fixed-size values and decodes nothing,
+    /// The stop state decoded from the newest driver observation and when
+    /// that frame arrived. Copies two fixed-size values and decodes nothing,
     /// so it is safe under the stop lock. `remote` applies the capture-time
     /// check of [`Self::state_sample`].
-    pub(crate) fn driver_stop(&self, remote: bool) -> Result<DriverStop, String> {
+    pub(crate) fn driver_stop(
+        &self,
+        remote: bool,
+    ) -> Result<Option<(cerulion_rcp::ObservedStop, Instant)>, String> {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         match state.get(DRIVER_OBSERVATION).and_then(Option::as_ref) {
             Some(frame) if remote && !frame.remotely_visible => {
                 self.manager.record_remote_access_refusal();
                 Err("cached state belongs to an excluded or unavailable producer".into())
             }
-            Some(frame) => Ok(match frame.stop.get() {
-                None => DriverStop::Undecoded,
-                Some(None) => DriverStop::Missing,
-                Some(Some(stop)) => DriverStop::Decoded(*stop, frame.arrived),
-            }),
-            None => Ok(DriverStop::Missing),
+            frame => Ok(frame.and_then(|frame| frame.stop.map(|stop| (stop, frame.arrived)))),
         }
     }
 
@@ -583,7 +672,15 @@ impl Journal {
     pub(crate) fn overwrite_driver_text(&self, text: &str) {
         let mut state = self.state.lock().unwrap();
         let frame = state.get_mut(DRIVER_OBSERVATION).unwrap().as_mut().unwrap();
-        frame.text = text.to_owned();
+        frame.text = Arc::new(text.to_owned());
+    }
+
+    /// Hold back or release the observation decoder.
+    #[cfg(test)]
+    pub(crate) fn stall_decoder(&self, stalled: bool) {
+        let (mailbox, wake) = &**self.decoder.as_ref().unwrap();
+        mailbox.lock().unwrap().stalled = stalled;
+        wake.notify_one();
     }
 }
 
@@ -693,6 +790,7 @@ struct Ports {
     /// filters replay and unidentified publishers on the outcome and
     /// observation ports.
     driver_sources: Option<DriverSourceFilter>,
+    decoder: Option<StopDecoder>,
     state: Vec<StatePort>,
     newest: NewestState,
     latch: Arc<AtomicBool>,
@@ -895,6 +993,11 @@ impl Ports {
             calls,
             results,
             driver_sources: has_driver.then(DriverSourceFilter::default),
+            decoder: if has_driver {
+                Some(StopDecoder::spawn(Arc::clone(&newest)).map_err(RcpdError::ObserverSpawn)?)
+            } else {
+                None
+            },
             state: state_ports,
             newest,
             latch,
@@ -1094,18 +1197,16 @@ impl Ports {
                             )
                         });
                 drop(local_scope);
-                self.newest
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(
-                        port.name.clone(),
-                        Some(StateFrame {
-                            text: frame.text,
-                            remotely_visible,
-                            arrived,
-                            stop: Arc::default(),
-                        }),
-                    );
+                let frame = StateFrame {
+                    text: Arc::new(frame.text),
+                    remotely_visible,
+                    arrived,
+                    stop: None,
+                };
+                match &self.decoder {
+                    Some(decoder) if port.name == DRIVER_OBSERVATION => decoder.submit(frame),
+                    _ => store_newest(&self.newest, &port.name, frame),
+                }
             }
         }
     }
@@ -1395,13 +1496,13 @@ mod tests {
                 .get(super::DRIVER_OBSERVATION)
                 .and_then(|entry| entry.as_ref())
                 .expect("observation frame");
-            (frame.text.clone(), frame.arrived)
+            (frame.text.to_string(), frame.arrived)
         };
 
-        ports.refresh_state();
+        ports.refresh_settled();
         send(&mut publisher, r#"{"seq":1}"#);
         std::thread::sleep(DRIVER_FRESHNESS + Duration::from_millis(50));
-        ports.refresh_state();
+        ports.refresh_settled();
         let stops = Arc::new(Stops::default());
         let (text, arrived) = sample();
         assert_eq!(text, r#"{"seq":1}"#);
@@ -1412,7 +1513,7 @@ mod tests {
         );
 
         send(&mut publisher, r#"{"seq":2}"#);
-        ports.refresh_state();
+        ports.refresh_settled();
         let (text, arrived) = sample();
         assert_eq!(text, r#"{"seq":2}"#);
         assert_eq!(
@@ -1467,7 +1568,7 @@ mod tests {
             super::Ports::open(&mgr, &config, &state, latch, newest.clone()).expect("ports");
         // Drive late-joiner retained history delivery as the graph runtime does.
         publisher.check_subscriber_events();
-        ports.refresh_state();
+        ports.refresh_settled();
         let stops = Arc::new(Stops::default());
         let retained_is_fresh = newest
             .lock()
@@ -1483,13 +1584,13 @@ mod tests {
         );
 
         send(&mut publisher, r#"{"seq":2}"#);
-        ports.refresh_state();
+        ports.refresh_settled();
         let guard = newest.lock().unwrap();
         let frame = guard
             .get(super::DRIVER_OBSERVATION)
             .and_then(|entry| entry.as_ref())
             .expect("post-open observation");
-        assert_eq!(frame.text, r#"{"seq":2}"#);
+        assert_eq!(*frame.text, r#"{"seq":2}"#);
         assert_eq!(
             arm_gate(&clear(frame.arrived, &stops), false, Instant::now()),
             ArmGate::Publish
@@ -1621,10 +1722,10 @@ mod tests {
             // Connect the subscriber to `ghost_pub` while it is alive (zero
             // frames sent yet, so `driver_sources` has not cached its id),
             // then send and drop both publisher and node before draining.
-            ports.refresh_state();
+            ports.refresh_settled();
             send_ros_string(&mut ghost_pub, r#"{"seq":999,"from":"ghost"}"#);
         }
-        ports.refresh_state();
+        ports.refresh_settled();
         assert!(
             newest
                 .lock()
@@ -1650,14 +1751,14 @@ mod tests {
             .expect("replay pub");
         send_ros_string(&mut live_pub, r#"{"seq":1,"from":"live"}"#);
         send_ros_string(&mut replay_pub, r#"{"seq":2,"from":"bag_play"}"#);
-        ports.refresh_state();
+        ports.refresh_settled();
 
         let guard = newest.lock().unwrap();
         let frame = guard
             .get(super::DRIVER_OBSERVATION)
             .and_then(|entry| entry.as_ref())
             .expect("live frame kept from [live, replay] batch");
-        assert_eq!(frame.text, r#"{"seq":1,"from":"live"}"#);
+        assert_eq!(*frame.text, r#"{"seq":1,"from":"live"}"#);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1984,5 +2085,14 @@ mod tests {
             .expect("task joined")
             .expect("call ok");
         assert_eq!(reply["from"], "bag_play");
+    }
+    impl super::Ports {
+        /// Drain state and wait for the observation decoder.
+        fn refresh_settled(&mut self) {
+            self.refresh_state();
+            if let Some(decoder) = &self.decoder {
+                decoder.settle();
+            }
+        }
     }
 }

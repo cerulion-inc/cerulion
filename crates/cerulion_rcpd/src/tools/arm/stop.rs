@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
-use crate::journal::DriverStop;
-
-/// How often an already-open clear decodes a replaced observation before it
-/// gives up.
-const DECODE_ATTEMPTS: usize = 8;
 
 /// Why an already-open clear was not committed.
 enum Uncommitted {
@@ -13,7 +8,6 @@ enum Uncommitted {
     Stale,
     Cancelled,
     LocalOnly(String),
-    Replaced,
 }
 
 impl ToolHost {
@@ -29,8 +23,6 @@ impl ToolHost {
             digest,
         };
         let id = self.next_call_id();
-        // Decoded here so that no observation is decoded under `latch_io`.
-        let earlier = self.journal.decode_driver_stop();
         let queued = {
             let _io = self.latch_io.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(generation) = remote_gen {
@@ -57,12 +49,12 @@ impl ToolHost {
             .map(|()| {
                 self.require_local_clear_if_unreadable();
                 self.latch.store(true, Ordering::SeqCst);
-                let observed = match self.journal.driver_stop(false) {
-                    Ok(DriverStop::Decoded(stop, _)) => Some(stop),
-                    Ok(DriverStop::Undecoded) => earlier,
-                    _ => None,
-                }
-                .map_or(0, |stop| stop.generation);
+                let observed = self
+                    .journal
+                    .driver_stop(false)
+                    .ok()
+                    .flatten()
+                    .map_or(0, |(stop, _)| stop.generation);
                 let generation = self
                     .stops
                     .stop_generation
@@ -246,34 +238,31 @@ impl ToolHost {
                     })?;
                 // The observation may have aged or changed while the intent
                 // was written. Remote admission is rechecked here, outside
-                // `latch_io`, and so is the decoding. Inside it only the
-                // decoded stop state of the newest frame is read.
+                // `latch_io`; the stop state decoded off the journal thread
+                // is read again inside it, so nothing is decoded there.
                 let remote = crate::caller::remote().is_some();
                 if remote {
                     self.journal
                         .remote_sample(DRIVER_OBSERVATION)
                         .map_err(|reason| call.deny("local_only", &reason))?;
                 }
-                let mut attempts = 0;
-                let committed = loop {
-                    self.journal.decode_driver_stop();
-                    attempts += 1;
+                let committed = {
                     let _io = self.latch_io.lock().unwrap_or_else(PoisonError::into_inner);
-                    let latest = match self.journal.driver_stop(remote) {
-                        Ok(DriverStop::Decoded(stop, arrived)) if arrived.elapsed() < FRESH => {
-                            Ok(stop)
-                        }
-                        Ok(DriverStop::Undecoded) if attempts < DECODE_ATTEMPTS => {
-                            Err(Uncommitted::Replaced)
-                        }
-                        Ok(_) => Err(Uncommitted::Stale),
-                        Err(reason) => Err(Uncommitted::LocalOnly(reason)),
-                    };
+                    let latest = self
+                        .journal
+                        .driver_stop(remote)
+                        .map_err(Uncommitted::LocalOnly)
+                        .and_then(|sample| {
+                            sample
+                                .filter(|(_, arrived)| arrived.elapsed() < FRESH)
+                                .map(|(stop, _)| stop)
+                                .ok_or(Uncommitted::Stale)
+                        });
                     let mut state = self
                         .remote_gen
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner);
-                    let decided = if overtaken_locked(&state) || self.estopped() {
+                    if overtaken_locked(&state) || self.estopped() {
                         Err(Uncommitted::Overtaken)
                     } else if cancel.as_ref().is_some_and(Cancel::is_cancelled) {
                         Err(Uncommitted::Cancelled)
@@ -285,16 +274,11 @@ impl ToolHost {
                             commit_gen_locked(&mut state);
                             Ok(())
                         })
-                    };
-                    if !matches!(decided, Err(Uncommitted::Replaced)) {
-                        break decided;
                     }
                 };
                 committed.map_err(|why| match why {
                     Uncommitted::Overtaken => refuse_overtaken(),
-                    Uncommitted::Stale | Uncommitted::Replaced => {
-                        call.dispatch_failure(JournalError::SourceStale)
-                    }
+                    Uncommitted::Stale => call.dispatch_failure(JournalError::SourceStale),
                     Uncommitted::Cancelled => call.dispatch_failure(JournalError::Cancelled),
                     Uncommitted::LocalOnly(reason) => call.deny("local_only", &reason),
                 })?;

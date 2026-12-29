@@ -2952,17 +2952,6 @@ mod tests {
         .await
         .expect("the journal saw the observation");
         let (code, stages) = interfere_with_open_clear(&host, dir.path(), None, None, || async {
-            // The clear decodes while it waits for the lock.
-            tokio::time::timeout(Duration::from_secs(10), async {
-                while matches!(
-                    host.journal.driver_stop(false),
-                    Ok(crate::journal::DriverStop::Undecoded)
-                ) {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .expect("the clear decodes outside latch_io");
             host.journal.overwrite_driver_text("not an observation");
         })
         .await;
@@ -3018,35 +3007,35 @@ mod tests {
         assert_eq!(host.needs_local_clear.load(Ordering::SeqCst), 1);
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_journal_thread_does_not_decode_driver_observations() {
-        // Text replaced after arrival is what a later reader decodes, so the
-        // journal thread that publishes urgent commands did not decode it.
+    async fn an_estop_is_published_while_an_observation_is_being_decoded() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (host, mgr, commands) = arm_host("journal_no_decode", dir.path());
+        let (host, mgr, commands) = arm_host("stalled_decoder", dir.path());
+        let stop_tap = Arc::new(AtomicBool::new(false));
+        let seen = tap(mgr.clone(), commands.clone(), stop_tap.clone());
         let mut publisher = mgr
             .create_publisher_simple(
                 &commands.replace("/commands", "/observations"),
                 cerulion_core::wire::MaxSliceLen::const_new(4096),
             )
             .expect("observation publisher");
+        let mut send = |text: String| {
+            let mut proxy = publisher.loan_proxy::<RosString>().expect("loan");
+            proxy.set_data(&text).expect("set");
+        };
         tokio::time::timeout(Duration::from_secs(15), async {
             while !matches!(host.driver_observation(false), Ok(Some(_))) {
-                let mut proxy = publisher.loan_proxy::<RosString>().expect("loan");
-                proxy
-                    .set_data(&open_clear_observation(1, false, 5))
-                    .expect("set");
-                drop(proxy);
+                send(open_clear_observation(1, false, 5));
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
         .expect("the journal saw the observation");
-        host.journal
-            .overwrite_driver_text(&open_clear_observation(1, false, 9));
 
-        assert!(host.admit_estop(None));
+        host.journal.stall_decoder(true);
+        send(open_clear_observation(2, true, 9));
+        tokio::time::sleep(Duration::from_millis(100)).await;
         let h = Arc::clone(&host);
-        let stop = tokio::spawn(async move { h.driver_estop("d".into(), None).await });
+        let stop = tokio::spawn(async move { h.call_mcp(ESTOP_TOOL.into(), None, || false).await });
         tokio::time::timeout(Duration::from_secs(10), async {
             while host.stops.driver_stops_queued.load(Ordering::SeqCst) == 0 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -3054,7 +3043,25 @@ mod tests {
         })
         .await
         .expect("the stop was queued");
+        assert!(host.estopped());
+        // The newest decoded generation, plus one.
+        assert_eq!(host.stops.stop_generation.load(Ordering::SeqCst), 6);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        stop_tap.store(true, Ordering::Relaxed);
+        assert_eq!(seen.join().expect("tap"), [ESTOP_TOOL]);
         stop.abort();
-        assert_eq!(host.stops.stop_generation.load(Ordering::SeqCst), 10);
+
+        // Once decoded, the newer frame is what readers see.
+        host.journal.stall_decoder(false);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !matches!(
+                host.journal.driver_stop(false),
+                Ok(Some((stop, _))) if stop.latched && stop.generation == 9
+            ) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the decoder caught up");
     }
 }
