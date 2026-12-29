@@ -1,0 +1,80 @@
+<mujoco model="rcp_so101_kitchen">
+  <!-- The SO-101 arm from MuJoCo Menagerie, included unchanged. tools/fetch_assets.py
+       downloads it at the commit assets.lock pins. -->
+  <include file="../assets/mujoco_menagerie/robotstudio_so101/so101.xml"/>
+
+  <!-- The included file sets meshdir="assets", which MuJoCo resolves against this
+       file's folder, so the scene names the Menagerie mesh folder itself. -->
+  <compiler meshdir="../assets/mujoco_menagerie/robotstudio_so101/assets"/>
+
+  <visual>
+    <headlight diffuse="0.6 0.6 0.6" ambient="0.3 0.3 0.3" specular="0 0 0"/>
+    <global azimuth="150" elevation="-25" offwidth="1280" offheight="960"/>
+  </visual>
+
+  <asset>
+    <texture type="skybox" builtin="gradient" rgb1="0.85 0.88 0.92" rgb2="0.55 0.6 0.66" width="512" height="3072"/>
+    <texture type="2d" name="tiles" builtin="checker" mark="edge" rgb1="0.82 0.8 0.76" rgb2="0.78 0.76 0.72"
+      markrgb="0.6 0.6 0.6" width="300" height="300"/>
+    <material name="floor" texture="tiles" texuniform="true" texrepeat="4 4"/>
+    <material name="wood" rgba="0.62 0.45 0.3 1"/>
+    <material name="ceramic_blue" rgba="0.2 0.4 0.75 1"/>
+    <material name="ceramic_white" rgba="0.93 0.93 0.9 1"/>
+    <material name="glass" rgba="0.75 0.85 0.8 1"/>
+    <material name="cap_red" rgba="0.75 0.15 0.12 1"/>
+  </asset>
+
+  <worldbody>
+    <light pos="0.2 -0.3 1.6" dir="0 0.2 -1" directional="true" diffuse="0.6 0.6 0.6"/>
+    <geom name="floor" type="plane" size="0 0 0.05" pos="0 0 -0.75" material="floor"/>
+
+    <!-- Table: the top surface is at z = 0, and the robot base stands on it at the origin. -->
+    <body name="table" pos="0.15 0 0">
+      <geom name="table_top" type="box" size="0.4 0.35 0.02" pos="0 0 -0.02" material="wood" friction="0.8 0.005 0.0001"/>
+      <geom type="box" size="0.02 0.02 0.365" pos="0.36 0.31 -0.405" material="wood"/>
+      <geom type="box" size="0.02 0.02 0.365" pos="-0.36 0.31 -0.405" material="wood"/>
+      <geom type="box" size="0.02 0.02 0.365" pos="0.36 -0.31 -0.405" material="wood"/>
+      <geom type="box" size="0.02 0.02 0.365" pos="-0.36 -0.31 -0.405" material="wood"/>
+    </body>
+
+    <!-- The front camera: the whole table, from the front left and above. -->
+    <camera name="front" mode="fixed" pos="0.75 -0.65 0.55" xyaxes="0.66 0.75 0 -0.38 0.33 0.86" fovy="50"/>
+
+    <!-- Spice jar: a glass cylinder with a red cap, placed between the open jaws of
+         the grasp pose. -->
+    <body name="spice_jar" pos="0.22 -0.002 0">
+      <freejoint name="spice_jar_free"/>
+      <geom name="jar_body" type="cylinder" size="0.016 0.035" pos="0 0 0.035" material="glass" mass="0.06"
+        condim="4" friction="1.2 0.01 0.001"/>
+      <geom name="jar_cap" type="cylinder" size="0.017 0.006" pos="0 0 0.076" material="cap_red" mass="0.005"
+        condim="4" friction="1.2 0.01 0.001"/>
+    </body>
+
+    <!-- Mug: a cylinder with a box handle. -->
+    <body name="mug" pos="0.18 0.2 0">
+      <freejoint name="mug_free"/>
+      <geom name="mug_body" type="cylinder" size="0.035 0.045" pos="0 0 0.045" material="ceramic_blue" mass="0.25"/>
+      <geom name="mug_handle" type="box" size="0.006 0.008 0.025" pos="0.042 0 0.048" material="ceramic_blue" mass="0.02"/>
+    </body>
+
+    <!-- Plate: a thin wide cylinder with a low rim. -->
+    <body name="plate" pos="0.2 -0.25 0">
+      <freejoint name="plate_free"/>
+      <geom name="plate_base" type="cylinder" size="0.08 0.004" pos="0 0 0.004" material="ceramic_white" mass="0.3"/>
+      <geom name="plate_rim" type="cylinder" size="0.09 0.002" pos="0 0 0.01" material="ceramic_white" mass="0.05"/>
+    </body>
+  </worldbody>
+
+  <!-- The start state: the arm above the table with the gripper open, every object
+       where its body is placed above. qpos lists the six arm joints (shoulder_pan,
+       shoulder_lift, elbow_flex, wrist_flex, wrist_roll, gripper), then x y z and
+       the w x y z quaternion of the spice jar, the mug and the plate. -->
+  <keyframe>
+    <key name="home"
+      qpos="0 -0.6 0 1.6 1.5844 1.0
+            0.22 -0.002 0 1 0 0 0
+            0.18 0.2 0 1 0 0 0
+            0.2 -0.25 0 1 0 0 0"
+      ctrl="0 -0.6 0 1.6 1.5844 1.0"/>
+  </keyframe>
+</mujoco>
