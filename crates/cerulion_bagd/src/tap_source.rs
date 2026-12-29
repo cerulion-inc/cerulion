@@ -260,10 +260,6 @@ impl End {
         }
     }
 
-    pub(crate) fn saw_mirror(&self) -> bool {
-        !self.mirrors.is_empty()
-    }
-
     /// Whether an unproven frame of `origin` is a loss.
     pub(crate) fn loses(&self, origin: u128) -> bool {
         !self.mirrors.contains(&origin)

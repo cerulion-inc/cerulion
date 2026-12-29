@@ -4433,7 +4433,8 @@ pub enum PreCloseDrainStop {
     /// it skipped the tap at the top or exited on the bound mid-pass.
     StagingFull { topic: String },
     /// This tap was not drained for another reason: the pass ended before it
-    /// was reached, or its queue could not be examined after the pass.
+    /// was reached, its queue could not be examined after the pass, or a frame
+    /// in the window waits for its publisher's proof or was dropped without it.
     NotDrained { topic: String },
 }
 
@@ -5658,6 +5659,10 @@ struct TapState {
     gate: Option<tap_source::SourceGate>,
     /// Frames counted as lost because their publisher was never proven.
     unproven_dropped: u64,
+    /// When the last of them was dropped, or a queue could not be read to count
+    /// them. A capture whose window reaches it can miss frames, even if the
+    /// queue is empty.
+    unproven_dropped_at: Option<Instant>,
     /// Frames drained since the last flush, in wire order — COPIES, holding no
     /// SHM borrow (see [`StagedFrame`]).
     held: StagedFrames,
@@ -6212,6 +6217,13 @@ impl TapState {
         gate.step(mgr, &self.topic, &|visit| sub.visit_publishers(visit))
     }
 
+    fn drop_unproven(&mut self, frames: u64) {
+        if frames > 0 {
+            self.unproven_dropped += frames;
+            self.unproven_dropped_at = Some(Instant::now());
+        }
+    }
+
     /// Total frames lost on this tap: wire-sequence gaps plus any headerless
     /// frames dropped past the staging cap while scanning for a valid header.
     fn total_frames_lost(&self) -> u64 {
@@ -6233,7 +6245,7 @@ impl TapState {
     /// A tap that ended before it had a frame. The manifest names its topic as
     /// untapped, not as tapped.
     fn ended_empty(&self) -> bool {
-        self.sub.is_none() && self.drained_total == 0 && self.unproven_dropped == 0
+        self.sub.is_none() && self.drained_total == 0 && self.unproven_dropped_at.is_none()
     }
 
     /// The schema to register for this tap: the learned/exact one, or the
@@ -11558,6 +11570,7 @@ fn open_tap(
         sub: Some(sub),
         gate: gated.then(tap_source::SourceGate::new),
         unproven_dropped: 0,
+        unproven_dropped_at: None,
         held: StagedFrames::default(),
         window_harvested: 0,
         staging_full_passes: 0,
@@ -12476,16 +12489,12 @@ impl Recorder {
                 .map(|(t, _)| t.clone()),
         );
         for tap in &mut rec.taps {
-            // An undecided source stays open: the drain asks again.
-            if let Ok(Some(end)) = tap.look_at_source(mgr) {
-                Self::end_tap(
-                    tap,
-                    end.why,
-                    0,
-                    &mut rec.discovery_known,
-                    &mut rec.discovery_ledger,
-                );
-            }
+            Self::settle_opened_tap(
+                tap,
+                mgr,
+                &mut rec.discovery_known,
+                &mut rec.discovery_ledger,
+            );
         }
         rec.gather_mirrors_once(mgr, shutdown);
         // The ARM-TIME scan. On the `graph run --record` path this typically
@@ -12534,7 +12543,8 @@ impl Recorder {
         let topics: Vec<_> = taps
             .iter()
             .filter(|tap| {
-                self.tap_basis(tap) == crate::absorbance::LossCountingBasis::PrefixInvisible
+                tap.sub.is_some()
+                    && self.tap_basis(tap) == crate::absorbance::LossCountingBasis::PrefixInvisible
             })
             .map(|tap| tap.topic.as_str())
             .collect();
@@ -13562,11 +13572,10 @@ impl Recorder {
         );
 
         let first_new = self.taps.len();
-        let mut mirrored = Vec::new();
         for topic in decision.attach {
             // A late attachment cannot establish coverage before it opened.
             let attached_late = self.discovery_armed;
-            let opened = open_tap(
+            match open_tap(
                 mgr,
                 &topic,
                 None,
@@ -13581,27 +13590,35 @@ impl Recorder {
                 // bound almost nothing.
                 tap_depth_mode(self.flashback.as_ref().map(|p| p.settings())),
                 true,
-            )
-            .map_err(|e| e.to_string())
-            .and_then(|mut tap| Ok((tap.look_at_source(mgr)?, tap)));
-            match opened {
-                // It attached after the check that planned this topic.
-                Ok((Some(end), _)) if end.saw_mirror() => {
+            ) {
+                Ok(mut tap) => {
                     self.discovery_known.insert(topic.clone());
-                    self.discovery_ledger
-                        .insert(topic.clone(), untapped_by(&end.why));
-                    mirrored.push(topic);
-                }
-                Ok((None, tap)) => {
+                    // A retry that SUCCEEDS clears its earlier verdict: the
+                    // manifest must describe the run's outcome, not its history.
+                    self.discovery_ledger.remove(&topic);
+                    Self::settle_opened_tap(
+                        &mut tap,
+                        mgr,
+                        &mut self.discovery_known,
+                        &mut self.discovery_ledger,
+                    );
+                    // The ledger names it. It holds no frame and needs no channel.
+                    if tap.ended_empty() {
+                        continue;
+                    }
+                    let live = tap.sub.is_some();
+                    self.taps.push(tap);
+                    if self.bag_exists() {
+                        self.unregistered_taps += 1;
+                    }
+                    if !live {
+                        continue;
+                    }
                     tracing::info!(
                         topic = %topic,
                         attached_late,
                         "bagd DISCOVERED a live producer the declared tap set did not name — recording it"
                     );
-                    self.discovery_known.insert(topic.clone());
-                    // A retry that SUCCEEDS clears its earlier verdict: the
-                    // manifest must describe the run's outcome, not its history.
-                    self.discovery_ledger.remove(&topic);
                     // Hand the newly-tapped topic to the resolver. This
                     // is the load-bearing half of the ladder's coverage — the
                     // dynamically-registered producers live discovery exists to record
@@ -13609,25 +13626,17 @@ impl Recorder {
                     if let Some(r) = &self.schema_resolver {
                         r.note_topic(&topic);
                     }
-                    self.taps.push(tap);
-                    if self.bag_exists() {
-                        self.unregistered_taps += 1;
-                    }
                 }
-                refused => {
-                    let error = match refused {
-                        Ok((end, _)) => end.map(|e| e.why.to_string()).unwrap_or_default(),
-                        Err(error) => error,
-                    };
+                Err(e) => {
                     let reason = UntappedReason::AttachFailed {
-                        error: error.clone(),
+                        error: e.to_string(),
                     };
                     // Loud only on a CHANGED verdict: a slot-exhausted topic
                     // re-fails every 250 ms and must not flood.
                     if self.discovery_ledger.get(&topic) != Some(&reason) {
                         tracing::warn!(
                             topic = %topic,
-                            error = %error,
+                            error = %e,
                             "bagd discovered a live producer but could NOT tap it — it will be \
                              named in the recording's coverage manifest as untapped"
                         );
@@ -13637,7 +13646,12 @@ impl Recorder {
             }
         }
 
-        let attached_discovered_taps = discovered_taps + (self.taps.len() - first_new);
+        let attached = self.taps[first_new..]
+            .iter()
+            .filter(|t| t.sub.is_some())
+            .count();
+        let attached_discovered_taps = discovered_taps + attached;
+        let mut mirrored = Vec::new();
         for (topic, reason) in decision.skipped {
             if should_settle_skipped(&reason, attached_discovered_taps) {
                 self.discovery_known.insert(topic.clone());
@@ -13674,7 +13688,7 @@ impl Recorder {
         // window closes by the wall going quiet, not by scans accumulating -
         // which is what lets an event-driven enumeration, silent on a settled
         // machine, release the hold at all.
-        if self.taps.len() > first_new {
+        if attached > 0 {
             self.discovery_last_add = Some(Instant::now());
             if self.discovery_armed {
                 self.warn_about_history(&self.taps[first_new..]);
@@ -13982,19 +13996,41 @@ impl Recorder {
             .is_none_or(|h| h.writable.load(Ordering::Relaxed))
     }
 
+    /// Look at the source of a tap that just opened. A verdict to end is final,
+    /// as it is in the drain. An undecided or unreadable source keeps the tap:
+    /// the drain asks again and bounds the wait.
+    fn settle_opened_tap(
+        tap: &mut TapState,
+        mgr: &TransportManager,
+        known: &mut BTreeSet<String>,
+        ledger: &mut BTreeMap<String, UntappedReason>,
+    ) {
+        let (Ok(Some(end)), Some(sub)) = (tap.look_at_source(mgr), &mut tap.sub) else {
+            return;
+        };
+        let (lost, read) = Self::discard_queue(sub, tap.tap_buffer_depth, |o| end.loses(o));
+        Self::end_tap(tap, end.why, lost, read.err().as_ref(), known, ledger);
+    }
+
     /// End a tap for the rest of the recording and give its slot back. `lost`
-    /// is how many of its queued frames were discarded.
+    /// is how many of its queued frames were discarded. A queue that could not
+    /// be read (`unread`) makes the end a gap: frames may be missing uncounted.
     fn end_tap(
         tap: &mut TapState,
-        why: tap_source::Why,
+        mut why: tap_source::Why,
         lost: u64,
+        unread: Option<&BagdError>,
         known: &mut BTreeSet<String>,
         ledger: &mut BTreeMap<String, UntappedReason>,
     ) {
         tap.sub = None;
         tap.gate = None;
         tap.last_pass_exit = DrainExit::Emptied;
-        tap.unproven_dropped += lost;
+        tap.drop_unproven(lost);
+        if let Some(error) = unread {
+            tap.unproven_dropped_at = Some(Instant::now());
+            why = tap_source::Why::Gap(format!("{why}; its queue could not be read: {error}"));
+        }
         tracing::warn!(
             topic = %tap.topic,
             why = %why,
@@ -14008,26 +14044,30 @@ impl Recorder {
     }
 
     /// Discard at most `depth` queued frames and count those that `counts`
-    /// picks. A live publisher can refill the queue forever.
+    /// picks. A live publisher can refill the queue forever. A read error stops
+    /// it and keeps the count so far.
     fn discard_queue(
         sub: &mut DataOnlySubscriber,
         depth: usize,
         counts: impl Fn(u128) -> bool,
-    ) -> Result<u64, BagdError> {
+    ) -> (u64, Result<(), BagdError>) {
         let mut sample = Vec::with_capacity(DRAIN_REQUEST_SAMPLES);
         let mut counted = 0;
         for _ in 0..depth {
-            if sub.drain_owned(DRAIN_REQUEST_SAMPLES, &mut sample)? == 0 {
-                break;
+            match sub.drain_owned(DRAIN_REQUEST_SAMPLES, &mut sample) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(error) => return (counted, Err(error.into())),
             }
             counted += sample.drain(..).filter(|s| counts(s.origin())).count() as u64;
         }
-        Ok(counted)
+        (counted, Ok(()))
     }
 
     /// Count the frames behind a tap that still waits for its publisher's
-    /// proof. They are not recorded, so the recording must say so.
-    fn count_waiting_tail(&mut self) -> Result<(), BagdError> {
+    /// proof. They are not recorded, so the recording must say so. A queue that
+    /// cannot be read leaves a lower bound and does not stop the finalize.
+    fn count_waiting_tail(&mut self) {
         for tap in &mut self.taps {
             let (Some(gate), Some(sub)) = (&mut tap.gate, &mut tap.sub) else {
                 continue;
@@ -14037,16 +14077,17 @@ impl Recorder {
             }
             // Every publisher slot can have left a full queue behind.
             let depth = tap.tap_buffer_depth * sub.max_publishers();
-            let lost = 1 + Self::discard_queue(sub, depth, |_| true)?;
-            tap.unproven_dropped += lost;
+            let (behind, read) = Self::discard_queue(sub, depth, |_| true);
+            let lost = 1 + behind;
+            tap.drop_unproven(lost);
             tracing::warn!(
                 topic = %tap.topic,
                 frames_lost = lost,
+                error = read.err().map(tracing::field::display),
                 "bagd did not record a topic's last frames: the recording ended before their \
                  source was proven"
             );
         }
-        Ok(())
     }
 
     /// Drain every tap up to its remaining STAGING budget, learning attach-mode
@@ -14347,6 +14388,7 @@ impl Recorder {
                                     );
                                 }
                                 tap.unproven_dropped += 1;
+                                tap.unproven_dropped_at = Some(pass_now);
                                 // The queue moved: a shutdown must look again.
                                 any = true;
                                 unproven_this_pass += 1;
@@ -14654,15 +14696,17 @@ impl Recorder {
             }
             if let Some(end) = end {
                 // Left behind only if the staging budget stopped the loop.
-                let lost = lost_at_end
-                    + Self::discard_queue(sub, left_after_end, |origin| end.loses(origin))?;
+                let (left, read) =
+                    Self::discard_queue(sub, left_after_end, |origin| end.loses(origin));
                 Self::end_tap(
                     tap,
                     end.why,
-                    lost,
+                    lost_at_end + left,
+                    read.as_ref().err(),
                     &mut self.discovery_known,
                     &mut self.discovery_ledger,
                 );
+                read?;
             }
         }
         Ok(any)
@@ -16208,7 +16252,6 @@ impl Recorder {
     /// double-finalize (it would just re-create + finalize an empty tail file
     /// — the driver calls this exactly once).
     fn finalize(&mut self) -> Result<BagdSummary, BagdError> {
-        self.count_waiting_tail()?;
         // A WINDOW-ONLY recorder has no continuous bag to
         // finalize. It takes its own short path rather than being threaded
         // through `finalize_threaded`, which exists to close a bag, drain the
@@ -16252,6 +16295,8 @@ impl Recorder {
         // requester waited for a verdict that could never come, and the incident
         // bag did not exist.
         self.resolve_flashback_at_shutdown(now_ns);
+        // After the capture closed: its drain check reads the waiting frames.
+        self.count_waiting_tail();
         self.log_flashback_terminal(now_ns);
         if self.window_only() {
             return Ok(self.finalize_window_only());
@@ -17195,7 +17240,8 @@ impl Recorder {
     /// caller for which the due-ness test is exactly wrong.
     /// After a `drain_taps` pass: every window tap the pass left with frames
     /// still queued, classified by [`classify_pre_close_exit`] from how the
-    /// tap's drain ended and a non-consuming `has_samples` probe. Taps the
+    /// tap's drain ended and a non-consuming `has_samples` probe, and every one
+    /// that dropped an unproven frame inside the capture's window. Taps the
     /// plane excludes from the window are not consulted (their frames never
     /// enter it). Only a tap that did NOT empty its queue is probed, so a
     /// healthy pass costs nothing here.
@@ -17203,10 +17249,21 @@ impl Recorder {
         let Some(plane) = self.flashback.as_ref() else {
             return Vec::new();
         };
+        // The window's floor is on the drive clock.
+        let floor = plane.active_floor_ns().unwrap_or(0);
+        let in_window = |at: Instant| {
+            self.drive_start
+                .is_none_or(|start| at.saturating_duration_since(start).as_nanos() as u64 >= floor)
+        };
         self.taps
             .iter()
             .filter(|t| !plane.excludes_topic(&t.topic))
             .filter_map(|t| {
+                if t.unproven_dropped_at.is_some_and(in_window) {
+                    return Some(PreCloseDrainStop::NotDrained {
+                        topic: t.topic.clone(),
+                    });
+                }
                 if t.last_pass_exit == DrainExit::Emptied {
                     return None;
                 }
@@ -25035,7 +25092,7 @@ mod refused_attach_retry_tests {
         }
     }
 
-    fn read_saved_coverage(path: &std::path::Path) -> RecordCoverage {
+    pub(super) fn read_saved_coverage(path: &std::path::Path) -> RecordCoverage {
         let reader = cerulion_bag::BagReader::open(path).expect("open finalized bag");
         let att = reader
             .attachment(RECORD_COVERAGE_ATTACHMENT)
@@ -33455,8 +33512,9 @@ mod tap_source_tests {
     }
 
     fn ended(rec: &Recorder, topic: &str) -> bool {
-        let tap = rec.taps.iter().find(|t| t.topic == topic).expect("a tap");
-        tap.sub.is_none()
+        let mut taps = rec.taps.iter().filter(|t| t.topic == topic).peekable();
+        assert!(taps.peek().is_some(), "a tap");
+        taps.all(|t| t.sub.is_none())
     }
 
     #[test]
@@ -33718,7 +33776,8 @@ mod tap_source_tests {
                 port.publish_raw(&frame(HASH, seq, 1)).unwrap();
             }
         }
-        let counted = Recorder::discard_queue(&mut sub, depth, |_| true).unwrap();
+        let (counted, read) = Recorder::discard_queue(&mut sub, depth, |_| true);
+        read.unwrap();
         assert_eq!(counted, depth as u64);
         assert!(sub.has_samples().unwrap());
     }
@@ -33933,14 +33992,7 @@ mod tap_source_tests {
         let _a = mgr.create_subscriber("/a").unwrap();
         let leases = exhaust_leases(&mgr, "/a");
         let dir = tempfile::tempdir().unwrap();
-        let mut cfg = BagdConfig::new(
-            dir.path().join("bag.mcap"),
-            vec![TapSpec::attach("/initial")],
-        );
-        cfg.discover_live = true;
-        cfg.status_period = None;
-        cfg.flashback = Some(pre_close_drain_marker_tests::settings(dir.path(), true));
-        let mut rec = Recorder::setup(&mgr, cfg, &AtomicBool::new(false)).unwrap();
+        let mut rec = window_recorder(&mgr, dir.path());
         let mut local = mgr.create_publisher("/a", SLICE, 0).unwrap();
         local.publish_raw(&frame(HASH, 0, 1)).unwrap();
         pass(&mut rec);
@@ -33960,6 +34012,164 @@ mod tap_source_tests {
             std::thread::yield_now();
         }
         assert!(rec.taps_left_undrained_after_pass().is_empty());
+    }
+
+    /// The topic already publishes when it is found, so its first look fails.
+    #[test]
+    #[serial]
+    fn a_tap_stays_open_while_its_source_cannot_be_proven_yet() {
+        for proven in [true, false] {
+            let mgr = manager(false);
+            let _initial = mgr.create_publisher("/initial", SLICE, 0).unwrap();
+            let mut local = mgr.create_publisher("/a", SLICE, 0).unwrap();
+            let leases = exhaust_leases(&mgr, "/a");
+            let dir = tempfile::tempdir().unwrap();
+            let mut rec = recorder(&mgr, dir.path());
+            assert_eq!(mgr.topic_subscriber_count("/a"), 1, "the tap is kept");
+            local.publish_raw(&frame(HASH, 0, 1)).unwrap();
+            assert_eq!(rec.retry_refused_attaches(&mgr), 0, "nothing to reopen");
+            pass(&mut rec);
+            let mut leases = (!proven).then_some(leases);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while held(&rec, "/a").is_empty() && !ended(&rec, "/a") {
+                assert!(Instant::now() < deadline, "the wait is bounded");
+                pass(&mut rec);
+                std::thread::yield_now();
+            }
+            leases.take();
+            assert_eq!(rec.retry_refused_attaches(&mgr), 0);
+            rec.rescan_discovery(&mgr);
+            assert_eq!(ended(&rec, "/a"), !proven, "a verdict is final");
+            assert_eq!(rec.discovery_ledger.contains_key("/a"), !proven);
+            assert_eq!(lost(&rec, "/a"), u64::from(!proven));
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn a_gap_seen_while_a_tap_opens_is_final() {
+        let mgr = manager(true);
+        let _initial = mgr.create_publisher("/initial", SLICE, 0).unwrap();
+        let local = mgr.create_publisher("/input", SLICE, 0).unwrap();
+        mgr.register_run_ingress_topic("/input", HASH, SLICE)
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut rec = recorder(&mgr, dir.path());
+        assert!(rec.discovery_ledger["/input"].is_coverage_gap());
+        drop(local);
+        assert_eq!(rec.retry_refused_attaches(&mgr), 0);
+        rec.rescan_discovery(&mgr);
+        assert_eq!(mgr.topic_subscriber_count("/input"), 0, "not reopened");
+        assert!(rec.discovery_ledger["/input"].is_coverage_gap());
+    }
+
+    /// A queue that cannot be read to its end still marks what it hides.
+    #[test]
+    #[serial]
+    fn frames_that_arrived_before_the_first_look_are_counted_when_it_ends_the_tap() {
+        for (fault_after, counted) in [(None, 2), (Some(0), 0), (Some(1), 1)] {
+            let mgr = manager(true);
+            let _initial = mgr.create_publisher("/initial", SLICE, 0).unwrap();
+            let _input = mgr.create_subscriber("/input").unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let mut rec = window_recorder(&mgr, dir.path());
+            let mut local = mgr.create_publisher("/input", SLICE, 0).unwrap();
+            mgr.register_run_ingress_topic("/input", HASH, SLICE)
+                .unwrap();
+            connect(&rec, "/input");
+            local.publish_raw(&frame(HASH, 0, 7)).unwrap();
+            local.publish_raw(&frame(HASH, 1, 7)).unwrap();
+            let tap = rec.taps.iter_mut().find(|t| t.topic == "/input").unwrap();
+            if let (Some(n), Some(sub)) = (fault_after, &mut tap.sub) {
+                sub.fault_inject_receive_after_for_test(n);
+            }
+            let (known, ledger) = (&mut rec.discovery_known, &mut rec.discovery_ledger);
+            Recorder::settle_opened_tap(tap, &mgr, known, ledger);
+            assert!(!tap.ended_empty(), "it stays listed");
+            assert!(ended(&rec, "/input"));
+            assert_eq!(lost(&rec, "/input"), counted);
+            let why = format!("{:?}", rec.discovery_ledger["/input"]);
+            assert_eq!(why.contains("could not be read"), fault_after.is_some());
+            let stops = rec.taps_left_undrained_after_pass();
+            assert_eq!(stops.len(), 1, "a capture is missing frames");
+        }
+    }
+
+    /// A window-only recorder that follows new topics.
+    fn window_recorder(mgr: &Arc<TransportManager>, dir: &std::path::Path) -> Recorder {
+        let mut cfg = BagdConfig::new(dir.join("bag.mcap"), vec![TapSpec::attach("/initial")]);
+        cfg.discover_live = true;
+        cfg.status_period = None;
+        cfg.flashback = Some(pre_close_drain_marker_tests::settings(dir, true));
+        Recorder::setup(mgr, cfg, &AtomicBool::new(false)).unwrap()
+    }
+
+    fn open_capture(rec: &mut Recorder, at_ns: u64) -> PathBuf {
+        let request = cerulion_core::flashback::channel::FlashbackRequestFrame {
+            request_id: cerulion_core::flashback::channel::mint_request_id(),
+            request: cerulion_core::flashback::trigger::CaptureRequest::manual("proof"),
+        };
+        let _ = rec.decide_flashback_request(&request, at_ns);
+        let plane = rec.flashback.as_ref().unwrap();
+        plane.active_path().expect("an open capture").to_owned()
+    }
+
+    /// The frame waits for its proof, or its publisher left and it was dropped.
+    #[test]
+    #[serial]
+    fn a_capture_closed_by_shutdown_reports_its_unproven_frames() {
+        for departed in [false, true] {
+            let mgr = manager(false);
+            let mut initial = mgr.create_publisher("/initial", SLICE, 0).unwrap();
+            let _a = mgr.create_subscriber("/a").unwrap();
+            let _leases = exhaust_leases(&mgr, "/a");
+            let dir = tempfile::tempdir().unwrap();
+            let mut rec = window_recorder(&mgr, dir.path());
+            initial.publish_raw(&frame(HASH, 0, 0)).unwrap();
+            let mut local = mgr.create_publisher("/a", SLICE, 0).unwrap();
+            connect(&rec, "/a");
+            local.publish_raw(&frame(HASH, 0, 1)).unwrap();
+            let _local = (!departed).then_some(local);
+            pass(&mut rec);
+            pass(&mut rec);
+            rec.harvest_window(1);
+            let path = open_capture(&mut rec, 2);
+            assert_eq!(rec.finalize().unwrap().frames_lost, 1);
+
+            let coverage = refused_attach_retry_tests::read_saved_coverage(&path);
+            assert_eq!(coverage.pre_close_drain_incomplete, Some(true));
+            let topic = "/a".to_string();
+            assert_eq!(
+                coverage.pre_close_drain_stops,
+                [PreCloseDrainStop::NotDrained { topic }]
+            );
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn only_a_frame_dropped_inside_the_window_marks_the_capture() {
+        // The frame was dropped at one minute. The window reaches back 30 seconds.
+        for (capture_at_s, marked) in [(60, 1), (3600, 0)] {
+            let mgr = manager(false);
+            let _initial = mgr.create_publisher("/initial", SLICE, 0).unwrap();
+            let _a = mgr.create_subscriber("/a").unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let mut rec = window_recorder(&mgr, dir.path());
+            let start = Instant::now();
+            rec.drive_start = Some(start);
+            let mut local = mgr.create_publisher("/a", SLICE, 0).unwrap();
+            connect(&rec, "/a");
+            local.publish_raw(&frame(HASH, 0, 1)).unwrap();
+            drop(local);
+            pass(&mut rec);
+            let tap = rec.taps.iter_mut().find(|t| t.topic == "/a").unwrap();
+            assert!(tap.unproven_dropped_at.is_some(), "the drop was stamped");
+            tap.unproven_dropped_at = Some(start + Duration::from_secs(60));
+            open_capture(&mut rec, capture_at_s * 1_000_000_000);
+            assert!(rec.flashback.as_ref().unwrap().active_floor_ns() > Some(0));
+            assert_eq!(rec.taps_left_undrained_after_pass().len(), marked);
+        }
     }
 
     /// Two publishers that fill their queues on `/a`.
@@ -34034,9 +34244,8 @@ mod tap_source_tests {
         })));
         rec.rescan_discovery(&mgr);
         assert!(mirror.lock().unwrap().take().is_some(), "the hook ran");
-        assert!(logs_contain(
-            "bagd excluded topics for the rest of this recording"
-        ));
+        assert!(logs_contain("a network mirror was seen on this topic"));
+        assert!(!logs_contain("recording it"));
 
         let mut local = mgr.create_publisher("/shared", SLICE, 0).unwrap();
         local.publish_raw(&frame(HASH, 0, 2)).unwrap();

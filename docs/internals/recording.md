@@ -315,7 +315,10 @@ by definition and must stay so:
     Any other publisher beside it or in its place ends the tap: its frames count
     as lost, unless it is a mirror, and the topic is a coverage gap.
   - A network mirror ends the tap before anything is recorded, even with a local
-    publisher beside it. One that attaches while the tap opens is just as final.
+    publisher beside it.
+  - The first look, right after a tap opens, follows the same rules as the drain:
+    a verdict is final, and a source that cannot be proven yet keeps the tap for
+    the bounded wait. A tap that opened is never opened again.
 - The topics `bag record --all` and `--regex` pick at the start follow the same
   rule (`BagdConfig::exclude_mirrored_taps`). A topic given by name is recorded
   from whoever publishes it.
@@ -328,10 +331,10 @@ by definition and must stay so:
   is not a loss. One pass discards at most one queue's worth per tap. An ending
   tap reads that much once and then closes, so with several full publisher
   queues its count is a lower bound. The end of the recording counts every
-  queue behind a waiting frame. Such a frame, and any discard, also keeps a
-  capture's pre-close drain and the shutdown drain from reading as finished
-  early. A publisher that attaches, sends and leaves between two drains never
-  connects to the tap, so its frames are not counted.
+  queue behind a waiting frame, after an open capture has closed. A capture whose
+  window holds a waiting frame or a counted drop reads `pre_close_drain_incomplete`.
+  A publisher that attaches, sends and leaves between two drains never connects
+  to the tap, so its frames are not counted.
 - **An excluded mirror topic stays out for the rest of the recording**, even if a
   local producer takes the name later. `remote_mirror` says that a mirror was
   seen, not that the current producer is one. A warning names the topic, and the
