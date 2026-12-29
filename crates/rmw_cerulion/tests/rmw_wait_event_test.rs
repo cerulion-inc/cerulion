@@ -3373,6 +3373,10 @@ fn a_second_trigger_before_the_post_wake_scan_is_not_lost() {
 
         let fired_before = test_seams::post_wake_scan_triggers_fired();
         let _seam = test_seams::PostWakeScanTriggerGuard::arm(state.shared_clone());
+        // Hold off the 20 ms publisher-event pump: if the wake pass pumps, its
+        // scope widens to ProbeScope::All and skips the post-wake guard-flag
+        // scan (and this seam) completely.
+        let _pump = PumpHeldOff::new();
 
         let gc_addr = (*gc).data as usize;
         let ws_addr = ws as usize;
