@@ -190,6 +190,40 @@ is below 0.02 rad/s for five consecutive samples. The second rule lets a
 gripper finish closing against an object. The outcome reports the measured
 final position for each commanded joint.
 
+An emergency stop takes priority over queued observations. With feedback,
+the driver sends the frozen target, latched observation and first e-stop
+acknowledgement in the same tick. The topics can arrive in either order.
+A failed target write delays acknowledgement until the frozen target
+stages successfully. A failed observation alone does not. The acknowledgement
+does not prove delivery to the arm or physical standstill. Before the first
+measurement there is no pose to publish; the driver answers an
+identifiable e-stop with sequence zero.
+
+The driver sends one reply per tick, with e-stops first. It skips older
+unsent observations but keeps the original move and hold results. These
+can cite a skipped sequence and wait for that observation or a newer one.
+A new stop rejects any pending clear. A clear needs a later batch and a
+matching generation. Its reply follows successful target and observation writes.
+
+A write failure latches the driver and blocks clears through retry. The
+driver reserves space for a due target but chooses its positions only
+after the other writes. If an observation or reply fails during motion,
+the target freezes at the measured pose in that same tick. If no target
+was due, the failure creates one whenever feedback is available. A failed
+reply also switches the observation to stopped before it is sent. A clear
+can share a tick with other writes, but cannot succeed if one fails.
+
+A broken port can stay silent. Check measured motion independently.
+A transport fault during recording may not recur during replay and can
+cause resimulation to differ.
+
+Call IDs must be below 2^53. An invalid ID latches the driver without a
+reply for that ID. The driver tracks up to 32 distinct joint names of up
+to 128 bytes each and buffers up to 64 frames per output queue. Exceeding
+these limits stops motion. Reply overload can discard pending replies.
+Treat a missing reply as an unknown result. Restart the driver if the stop
+generation is exhausted.
+
 `hold` and `estop` freeze the joints at the latest measured pose and preempt
 the active move, even if the command names an older generation. An e-stop
 rejects further moves until a clear names its current generation. If either
