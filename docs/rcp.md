@@ -16,7 +16,13 @@ agent drives this way, with a recording that replays with no agent. Its demo
 script expects an [ASPIRE](https://github.com/NVlabs/ASPIRE) embodiment that is
 not yet published; the plant and the replay run from this repository alone.
 
+With an RCP 2 arm driver, `hold` and `estop` are published before their
+receipt is written (see [Arm driver tools](#arm-driver-tools)).
+
 Runs started with `--local`, `--network off` or `CERULION_NETWORK=off` keep their graph, state and tool journal local. Remote requests are refused before reaching those topics; configured external eye requests also respect this scope. Cached private state stays local after its producer exits. Remote graph topic diagnostics require an eligible live producer; local observations retain history. Local tool calls remain available. Emergency-stop operations remain available independently of network scope.
+
+With an RCP 2 arm driver, only `estop` is independent of network scope;
+a remote `estop_clear` respects it (see [Arm driver tools](#arm-driver-tools)).
 
 ## Try it in simulation
 
@@ -157,6 +163,9 @@ tools:                  # optional
 is used, and without a graph the host name. `graph` is the graph YAML whose
 nodes `robot://graph` lists. Unknown keys are refused.
 
+Under RCP 2 a `driver` section can replace `journal` (see
+[Arm driver tools](#arm-driver-tools)).
+
 `input_schema` takes a subset of JSON Schema: an object root with
 `properties`, `required` and `additionalProperties` (default `false`), and
 properties of type `number` or `integer` (`minimum`, `maximum`), `string`
@@ -196,7 +205,8 @@ declares.
 
 `tools/list` returns the manifest's tools in the order the manifest declares
 them, then the built-in `estop`, then, under `limits.estop_clear: agent`, the
-built-in `estop_clear`. RCP 2 may add [the Body tool](#the-body-rcp-2-experimental).
+built-in `estop_clear`. RCP 2 may add [the Body tool](#the-body-rcp-2-experimental) and
+[arm driver tools](#arm-driver-tools).
 Manifest calls run these steps in order:
 
 1. A name the manifest does not declare is refused (`not_in_manifest`) and
@@ -231,6 +241,17 @@ A refused call returns `isError: true` with
 are handled one at a time, in the order they arrive.
 
 ## E-stop
+
+This section describes RCP 1 and RCP 2 without a `driver`. Under RCP 2 the
+`args` of every `estop` and `estop_clear` frame also carry
+`stop_generation`, as in
+`{"call_id": N, "tool": "estop", "args": {"reason": ..., "stop_generation": G}}`.
+With a `driver`, [Arm driver tools](#arm-driver-tools) replaces this section's frames,
+results, receipts and ordering: `estop` publishes before its receipt, and
+`estop_clear` opens the latch only after the driver acknowledges the clear.
+The paragraph below on a repeated or malformed `x-cerulion-estop-gen` header
+still applies, except that a local clear the driver does not acknowledge
+does not lift the refusal either.
 
 `estop` takes an optional `reason` (cut to 200 characters). It closes the
 latch before anything else, without waiting for a call in flight; publishes
@@ -611,6 +632,9 @@ call already sent to rcpd is stopped by rcpd's own latch, which closes on an
 the `estop` reaches it and has not yet published, and the call it is running
 has already reached the graph, which receives the e-stop frame next.
 
+The arm driver tool `hold` does not check these lease headers (see
+[Arm driver tools](#arm-driver-tools)).
+
 The `estop` that an ops `engage-estop` sends goes over the same loopback link
 and token file, on an MCP session of its own, with the `reason` `the robot's
 ops e-stop was engaged (engage-estop)`; rcpd receipts and journals it under
@@ -694,6 +718,8 @@ even while e-stopped. The tool writes a read receipt, returns it in
 `_meta.receipt`, and never publishes. Extra arguments return `invalid_args`.
 A manifest cannot declare the same tool name with a Body. Read-only manifest
 tools still work; mutating manifest calls are denied with `limits_missing`.
+A manifest with a `driver` section cannot declare `tools` (see
+[Arm driver tools](#arm-driver-tools)).
 
 ### Robot card v1
 
@@ -795,3 +821,124 @@ that were hashed or checked against their pins, not from a later read.
 Confirmation covers the workspace files at startup. It does not inspect the
 running graph or the built node libraries. Rebuild the nodes from the
 unmodified sources, and do not run other processes on the simulation's topics.
+
+### Arm driver tools
+
+Under RCP 2, `driver` replaces `journal`; the manifest cannot set both.
+Nor can it set `driver` and `tools`: the driver's command topic carries only
+the arm commands below, so the daemon refuses to start with one line naming
+both keys. `jev` and `--verify-bag` check the `driver` topics in place of the
+journal topics, as the daemon does, without reading the Body.
+`command_topic`, `outcome_topic` and `observation_topic` are distinct,
+absolute `std_msgs/String` topics. The experimental `cameras` map reserves
+absolute image topics by name. Camera names use the characters of tool
+names. No driver or camera topic may repeat another one, a `state` topic or
+an eye topic. Unknown `driver` keys are refused. A driver needs an arm Body
+(a card with `embodiment: arm`): without one the daemon refuses to start,
+because no limit check could apply to its commands. RCP 1 rejects `driver`.
+
+An arm Body with a `driver` adds `state {}` and `hold {}`; without a `driver`
+they are neither listed nor served. `state` reads the newest driver
+observation as JSON, even while stopped, or returns `source_stale` if none
+has arrived. A remote caller reads an observation only when its producer
+admitted remote access when it was captured and its topic admits remote
+access now; otherwise the call returns `local_only`, receipted `denied`.
+Reads do not publish commands. `state` and `hold` take no arguments: any
+argument, an array included, returns `invalid_args` and publishes nothing.
+`estop` never refuses its arguments: a `reason` that is not a string is
+sent as an empty one. An answered command returns `operation_id`,
+`outcome`, optional `reason`, `observation_seq`, `stop` and a terminal
+`receipt`. An answered driver command returns `isError: false` even when the driver
+rejects it, so callers must read `outcome` and, for `estop_clear`,
+`estopped`. An answered clear succeeded only when `outcome` is `"completed"`
+and `estopped` is false. If neither the daemon nor the driver is latched,
+`estop_clear` publishes nothing and returns `estopped: false` and
+`was_estopped: false` with no `outcome`.
+`estop` also returns `estopped: true` (the daemon's latch is closed) and
+`graph_acknowledged` (whether the driver acknowledged a latched stop of its
+generation), which the ops plane reads. `estop_clear` also returns `estopped:
+false` only when the daemon's latch was opened and `estopped: true` otherwise,
+which the ops plane reads. Remote e-stop generation ordering and the local-clear
+hold after an unreadable generation header apply to the driver path as well.
+
+`hold` and `estop` never wait behind another call. `hold` is refused while
+latched. Because both only reduce motion, they publish first and write their
+intent receipt right after. A receipt that cannot be written is logged as an
+error, and the published command stands. An acknowledged stop's `motion` can
+be `stopping`; read `state` to see how the joints settle. A `hold` or
+`estop_clear` whose MCP request is cancelled or dropped before it is
+published is never published and is receipted `denied` (`cancelled`);
+`estop` always publishes. A command that was published keeps waiting for
+its outcome and writes its receipts, cancelled or not.
+
+Under RCP 2 `hold`, `estop` and `estop_clear` carry a stop generation. With a driver, call
+`estop` if its stop is open while the daemon's is closed, such as at startup.
+`estop_clear` needs a driver observation received less than one second ago;
+otherwise it returns `source_stale` and publishes nothing. The daemon measures
+an observation's age from when it last polled that topic before receiving it,
+so a frame that sat in the queue during a stall counts as old and retained
+history published before the daemon subscribed does not count as fresh; drivers
+must keep publishing observations while latched. It uses the
+observed stop generation and opens the daemon's latch only after the driver
+acknowledges that generation and the terminal receipt is durable. A newer
+stop wins, even one that engages while the clear waits to be published: that
+clear returns `estop_overtaken` and publishes nothing. The latch file stays
+on disk. Remote `hold` and `estop_clear` calls respect network scope
+(`local_only` when excluded), while `estop` remains available independently
+of network scope.
+
+With a driver, a refused `estop_clear` such as `estop_overtaken` or
+`source_stale` is receipted `denied` and its error carries no `estopped`
+field. A published clear is receipted `ok` or `error:<outcome>`, and any
+outcome other than an acknowledged clear leaves the latch closed. When
+neither side is latched, `estop_clear` writes an `intent` receipt before it
+takes effect; if that receipt cannot be written, it returns
+`receipt_failed` and changes nothing. Before committing, it waits up to 250 ms
+for observations already received to be decoded (refusing with
+`source_stale` if they are not) and reads the observation again: a stale one is refused as `source_stale`, a request
+cancelled meanwhile as `cancelled`, and a newer stop or a changed driver
+stop state as `estop_overtaken`. It then writes
+`ok`, or `denied` for a refusal. An `ok` that cannot be written is logged as
+an error, the clear stands, and the result carries the `intent` receipt.
+A driver `estop` does not rewrite
+`<receipts>.estop`, which RCP 2 creates at startup. The daemon parses each
+outcome frame exactly as published, so a repeated key makes it `unknown`.
+
+`hold` stays lease-free in `cerulion-rcpd` because it only stops motion: the
+daemon does not check control leases or fencing tokens on `hold`, while still
+enforcing its e-stop latch and remote network scope (`local_only` when
+excluded). Over `cerulion-remoted`, `hold` is classified as `Act`, so
+`cerulion-remoted` enforces `Act` access scope and the ops e-stop latch while
+forwarding lease headers rather than refusing on lease state.
+
+On a driver's observation and outcome topics, `cerulion-rcpd` accepts frames
+only from live, named publishers and drops frames from `cerulion_bag_play`,
+any node whose name begins with `cerulion_replay_`, any unnamed publisher, or
+a publisher the daemon had not identified before it departed. The driver must
+therefore run under a named node that is none of those forms.
+
+On the command side, plain `cerulion bag play` refuses to play any
+`std_msgs/String` channel in which a recorded frame is a JSON object with
+top-level `tool` and `args` keys, whatever the topic is named, and plays the
+other channels. To replay such a recording, use
+`cerulion bag play <BAG> --resim all`, which re-executes the graph on a
+private shared-memory namespace (see
+[Recorded RCP command channels](bag.md#recorded-rcp-command-channels-are-refused-by-name)).
+
+Run the driver and `cerulion-rcpd` as the same OS user: by default, the
+transport's shared-memory and metadata files are accessible only to the
+user that created them, so processes of two unprivileged users cannot share
+a topic. The filter does not compare user ids, but when the daemon lacks
+permission to inspect a publisher's node, it logs a warning and drops that
+publisher's frames, so no observation or outcome from it is used.
+
+The `cerulion_rcp` codec refuses any malformed command frame, a malformed
+`estop` included, and does not enforce a driver's fault response. A driver
+must therefore advance its stop generation, latch its stop, halt, and fence
+clears in the same batch on any command frame it cannot read, so a clear
+already in flight for an earlier generation cannot release the fault latch.
+`examples/rcp_so101/nodes/so101_driver` advances its stop generation, freezes
+to its last measured pose, fences clears in the same batch (`estop_overtaken`),
+preempts any active move with reason `command_unreadable`, and rejects the
+command with `command_unreadable` when an unambiguous `call_id` can still be
+read from a JSON object.

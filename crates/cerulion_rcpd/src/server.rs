@@ -419,11 +419,14 @@ impl ServerHandler for RcpServer {
             }
             Err(error) => return Err(error),
         };
+        let token = context.ct.clone();
         let call = scope_tool_call(
             caller,
             estop_gen,
             lease,
-            host.call(&request.name, request.arguments),
+            host.call_mcp(request.name.into_owned(), request.arguments, move || {
+                token.is_cancelled()
+            }),
         );
         let result = if dropped_gen.is_some() {
             crate::caller::unreadable_estop_gen_scope(call).await

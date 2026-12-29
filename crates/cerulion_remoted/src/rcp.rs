@@ -8754,4 +8754,52 @@ mod tests {
         let _ = stop_srv_tx.send(());
         let _ = server_task.await;
     }
+
+    #[test]
+    fn an_rcp2_driver_estop_answer_confirms_the_latch_whatever_the_driver_said() {
+        // docs/rcp.md, One e-stop for the ops and rcp planes: the `estop`
+        // reaches rcpd once rcpd answers that its latch closed. Under RCP 2
+        // with a driver, rcpd's result is the driver's typed outcome beside
+        // `estopped` and `graph_acknowledged`.
+        let answered = |body: &str| json!({ "content": [{ "type": "text", "text": body }] });
+        let acknowledged = r#"{"outcome":"completed","observation_seq":11,
+            "stop":{"latched":true,"generation":1,"motion":"stopped"},
+            "estopped":true,"graph_acknowledged":true,"operation_id":4294967297,
+            "receipt":{"seq":3,"hash":"5f3c"}}"#;
+        let silent = r#"{"outcome":"unknown","may_have_executed":true,
+            "reason":"no answer on /so101/rcp/outcome within 2000 ms",
+            "estopped":true,"graph_acknowledged":false,"operation_id":4294967298,
+            "receipt":{"seq":5,"hash":"9a01"}}"#;
+        for _ in 0..2 {
+            assert_eq!(estop_outcome(&answered(acknowledged)), Ok(true));
+            assert_eq!(estop_outcome(&answered(silent)), Ok(false));
+        }
+        // The typed outcome alone does not say the latch closed.
+        let typed_only = r#"{"outcome":"completed","observation_seq":11,
+            "stop":{"latched":true,"generation":1,"motion":"stopped"},"operation_id":1}"#;
+        assert!(estop_outcome(&answered(typed_only))
+            .unwrap_err()
+            .starts_with("rcpd's estop answer does not say estopped: "));
+
+        // Driver `estop_clear` results carry `estopped: false` only when the
+        // daemon's latch opened; unacknowledged or receipt-failed answers carry
+        // `estopped: true` and are rejected by `estop_clear_outcome`.
+        let clear_opened = r#"{"outcome":"completed","observation_seq":12,
+            "stop":{"latched":false,"generation":1,"motion":"idle"},
+            "estopped":false,"operation_id":4294967299,
+            "receipt":{"seq":6,"hash":"1b2c"}}"#;
+        let clear_still_latched = r#"{"outcome":"rejected","observation_seq":12,
+            "stop":{"latched":true,"generation":1,"motion":"stopped"},
+            "estopped":true,"operation_id":4294967300,
+            "receipt":{"seq":7,"hash":"3d4e"}}"#;
+        let clear_typed_only = r#"{"outcome":"completed","observation_seq":12,
+            "stop":{"latched":false,"generation":1,"motion":"idle"},"operation_id":2}"#;
+        assert_eq!(estop_clear_outcome(&answered(clear_opened)), Ok(()));
+        assert!(estop_clear_outcome(&answered(clear_still_latched))
+            .unwrap_err()
+            .starts_with("rcpd's estop_clear answer does not say estopped=false: "));
+        assert!(estop_clear_outcome(&answered(clear_typed_only))
+            .unwrap_err()
+            .starts_with("rcpd's estop_clear answer does not say estopped=false: "));
+    }
 }

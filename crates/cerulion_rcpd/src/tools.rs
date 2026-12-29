@@ -47,7 +47,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cerud::receipt::{args_digest, Receipt, ReceiptLog, ReceiptOutcome};
 use cerud::CerudError;
@@ -55,9 +55,11 @@ use rmcp::model::{CallToolResult, ContentBlock, JsonObject, MetaObject, Tool, To
 use serde_json::{json, Value};
 
 use crate::body::DESCRIBE_ROBOT;
-use crate::journal::{Journal, JournalError, MAX_CALL_JSON_BYTES};
+use crate::journal::{Cancel, Journal, JournalError, Stops, MAX_CALL_JSON_BYTES};
 use crate::manifest::{EstopClear, SafetyClass, ToolSpec};
 use crate::{BodyView, Rcp, RcpdError};
+
+pub(crate) mod arm;
 
 /// The built-in emergency stop tool.
 pub const ESTOP_TOOL: &str = "estop";
@@ -74,6 +76,13 @@ pub const ESTOP_REASON_MAX_CHARS: usize = 200;
 
 /// How long `estop` waits for the graph to acknowledge.
 const ESTOP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Refusal message for a remote or tagged `estop_clear` while a local-clear
+/// hold is active after an unreadable `x-cerulion-estop-gen` header.
+const ESTOP_HELD_MESSAGE: &str =
+    "an estop arrived with a repeated or malformed x-cerulion-estop-gen header; \
+     a local estop_clear over stdio or loopback without x-cerulion-estop-gen or \
+     x-cerulion-caller is required, or a restart of cerulion-rcpd";
 
 /// The built-in tool that clears the e-stop latch, served under
 /// `limits.estop_clear: agent`.
@@ -404,6 +413,9 @@ pub struct ToolHost {
     /// Held while the latch file, intent receipt, and journal urgent queue
     /// change together. Never blocks a fresh `estop` from closing `latch`.
     latch_io: Mutex<()>,
+    /// The stop counters; a clear refuses when `engages` moved between the
+    /// clear's request and the clear taking effect.
+    stops: Arc<Stops>,
     /// Fast in-memory lock for remote generation ordering and immediate latch
     /// admission. Lock order when both locks are taken is strictly
     /// `latch_io` then `remote_gen`.
@@ -415,9 +427,6 @@ pub struct ToolHost {
     /// reads it after `engages`. Kept apart from `RemoteEstopEpoch` so an
     /// epoch switch preserves it.
     needs_local_clear: AtomicU64,
-    /// How many times `estop` has been called; a clear refuses when it moved
-    /// between the clear's request and the clear taking effect.
-    engages: AtomicU64,
     /// Monotonic high-water marks for control-lease fencing tokens and
     /// lease-free clear generations accepted for mutating calls.
     fencing_state: Mutex<FencingHighWater>,
@@ -449,6 +458,21 @@ fn receipt_json(receipt: &Receipt) -> Value {
     json!({ "seq": receipt.seq, "hash": receipt.entry_hash, "prev": receipt.prev_hash })
 }
 
+fn with_receipt(mut result: CallToolResult, receipt: Option<&Receipt>) -> CallToolResult {
+    result.meta = Some(MetaObject(JsonObject::from_iter([(
+        "receipt".into(),
+        json!(receipt.map(receipt_json)),
+    )])));
+    result
+}
+
+fn receipted_read(value: Value, receipt: Option<&Receipt>) -> CallToolResult {
+    with_receipt(
+        CallToolResult::success(vec![ContentBlock::text(value.to_string())]),
+        receipt,
+    )
+}
+
 fn refusal(code: &str, message: &str, receipt: Option<&Receipt>, extra: Value) -> CallToolResult {
     let mut body = json!({
         "error": { "code": code, "message": message },
@@ -473,6 +497,9 @@ fn journal_class(error: &JournalError) -> &'static str {
         JournalError::Timeout { .. } => "timeout",
         JournalError::Publish { .. } => "publish_failed",
         JournalError::Estopped => "estopped",
+        JournalError::SourceStale => "source_stale",
+        JournalError::Cancelled => "cancelled",
+        JournalError::Overtaken => "estop_overtaken",
         JournalError::Stopped => "journal_stopped",
     }
 }
@@ -570,9 +597,9 @@ impl ToolHost {
             rcp: Rcp::V1,
             body: None,
             latch_io: Mutex::new(()),
+            stops: Arc::default(),
             remote_gen: Mutex::new(RemoteEstopEpoch::default()),
             needs_local_clear: AtomicU64::new(0),
-            engages: AtomicU64::new(0),
             fencing_state: Mutex::new(FencingHighWater::default()),
             lease_clock_ns: None,
             on_call_lock_wait: None,
@@ -658,6 +685,12 @@ impl ToolHost {
     /// The shared Body, exposed only under RCP 2.
     pub fn body(&self) -> Option<&BodyView> {
         self.body.as_deref().filter(|_| self.rcp.is_v2())
+    }
+
+    /// The arm Body when the host also has a driver to serve its tools.
+    fn arm_body(&self) -> Option<&BodyView> {
+        self.body()
+            .filter(|body| body.is_arm() && self.journal.has_driver())
     }
 
     /// The handle for state reads.
@@ -748,7 +781,57 @@ impl ToolHost {
                 .annotate(safety_annotations(SafetyClass::Read).idempotent(true)),
             );
         }
+        if self.arm_body().is_some() {
+            out.extend(arm::catalog());
+        }
         out
+    }
+
+    /// `tools/call` from MCP. An arm command, a driver `estop_clear` or a
+    /// driver `estop` runs on its own task. `client_cancelled` (read before
+    /// the command is queued and again when the journal takes it) and a
+    /// dropped request cancel an arm command or a clear only while it is not
+    /// yet dispatched; a driver `estop` never reads them and always publishes.
+    pub(crate) async fn call_mcp(
+        self: &Arc<Self>,
+        name: String,
+        args: Option<JsonObject>,
+        client_cancelled: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> CallToolResult {
+        let driver = self.rcp.is_v2() && self.journal.has_driver();
+        let urgent_stop = name == ESTOP_TOOL && driver;
+        let driver_clear = name == ESTOP_CLEAR_TOOL && driver;
+        let arm_motion = name == arm::HOLD && self.arm_body().is_some();
+        if !urgent_stop && !driver_clear && !arm_motion {
+            return self.call(&name, args).await;
+        }
+        let scope = crate::caller::ScopeSnapshot::capture();
+        let estop_admission = urgent_stop.then(|| {
+            let remote_gen = crate::caller::estop_gen();
+            let admitted = self.admit_estop(remote_gen);
+            (remote_gen, admitted)
+        });
+        let clear_seen = driver_clear.then(|| self.stops.engages.load(Ordering::SeqCst));
+        let cancel_on_drop = arm::CancelOnDrop::new(client_cancelled);
+        let cancel = cancel_on_drop.cancel();
+        let host = self.clone();
+        let worker = async move {
+            let call = async {
+                let args = args.unwrap_or_default();
+                if let Some((remote_gen, admitted)) = estop_admission {
+                    host.estop_after_admit(&args, remote_gen, admitted).await
+                } else if driver_clear {
+                    host.estop_clear_with_seen(&args, Some(cancel), clear_seen)
+                        .await
+                } else {
+                    host.arm_call(&name, args, Some(cancel)).await
+                }
+            };
+            scope.run(call).await
+        };
+        tokio::spawn(worker).await.unwrap_or_else(|error| {
+            refusal("journal_stopped", &error.to_string(), None, Value::Null)
+        })
     }
 
     /// `tools/call`.
@@ -758,7 +841,10 @@ impl ToolHost {
             return self.estop(&args).await;
         }
         if name == ESTOP_CLEAR_TOOL {
-            return self.estop_clear(&args).await;
+            return self.estop_clear(&args, None).await;
+        }
+        if self.arm_body().is_some() && matches!(name, arm::HOLD | arm::STATE) {
+            return self.arm_call(name, args, None).await;
         }
         let args_value = Value::Object(args.clone());
         let digest = args_digest(&args_value);
@@ -774,13 +860,7 @@ impl ToolHost {
                 );
             }
             let receipt = self.record(name, &digest, ReceiptOutcome::Ok);
-            let mut result =
-                CallToolResult::success(vec![ContentBlock::text(body.body_json().to_string())]);
-            result.meta = Some(MetaObject(JsonObject::from_iter([(
-                "receipt".into(),
-                json!(receipt.as_ref().map(receipt_json)),
-            )])));
-            return result;
+            return receipted_read(body.body_json(), receipt.as_ref());
         }
         let Some(spec) = self.tools.iter().find(|t| t.name == name) else {
             let verb = if valid_tool_name(name) {
@@ -805,10 +885,6 @@ impl ToolHost {
             );
         };
         let class = json!({ "safety_class": spec.safety_class.as_str() });
-        if let Err(reason) = crate::schema::validate(&spec.input_schema, &args) {
-            let receipt = self.record(name, &digest, ReceiptOutcome::Error("invalid_args".into()));
-            return refusal("invalid_args", &reason, receipt.as_ref(), class);
-        }
         if self.body().is_some() && spec.safety_class.is_mutating() {
             let receipt = self.record(name, &digest, ReceiptOutcome::Denied);
             return refusal(
@@ -817,6 +893,10 @@ impl ToolHost {
                 receipt.as_ref(),
                 class,
             );
+        }
+        if let Err(reason) = crate::schema::validate(&spec.input_schema, &args) {
+            let receipt = self.record(name, &digest, ReceiptOutcome::Error("invalid_args".into()));
+            return refusal("invalid_args", &reason, receipt.as_ref(), class);
         }
         let remote_scope = if crate::caller::remote().is_some() {
             match self.journal.remote_scope() {
@@ -1072,14 +1152,14 @@ impl ToolHost {
             } else {
                 state.max_engage_seq = state.max_engage_seq.max(generation.seq);
             }
-            self.engages.fetch_add(1, Ordering::SeqCst);
+            self.stops.engages.fetch_add(1, Ordering::SeqCst);
             self.latch.store(true, Ordering::SeqCst);
             true
         } else {
             self.require_local_clear_if_unreadable();
             // Count the engage, then close the latch, before anything that can
             // fail or wait.
-            self.engages.fetch_add(1, Ordering::SeqCst);
+            self.stops.engages.fetch_add(1, Ordering::SeqCst);
             self.latch.store(true, Ordering::SeqCst);
             true
         }
@@ -1117,14 +1197,37 @@ impl ToolHost {
         // Close the latch immediately (before waiting on `latch_io`, receipts,
         // or files) for every untagged or fresh tagged e-stop.
         let admitted = self.admit_estop(remote_gen);
+        self.estop_after_admit(args, remote_gen, admitted).await
+    }
+
+    async fn estop_after_admit(
+        &self,
+        args: &JsonObject,
+        remote_gen: Option<crate::caller::EstopGeneration>,
+        admitted: bool,
+    ) -> CallToolResult {
         let reason = reason_arg(args);
         let clean = json!({ "reason": reason });
         let digest = args_digest(&clean);
         if !admitted {
             return self.superseded_estop_refusal(&digest);
         }
+        if self.rcp.is_v2() && self.journal.has_driver() {
+            return self.driver_estop(reason, remote_gen).await;
+        }
         let call_id = self.next_call_id();
-        let frame = Journal::frame(call_id, ESTOP_TOOL, &clean);
+        let frame = if self.rcp.is_v2() {
+            arm::command_frame(
+                call_id,
+                cerulion_rcp::Command::Estop {
+                    reason: reason.clone(),
+                    stop_generation: Some(self.stops.engages.load(Ordering::SeqCst)),
+                },
+            )
+            .expect("an e-stop reason and generation can be serialized")
+        } else {
+            Journal::frame(call_id, ESTOP_TOOL, &clean)
+        };
         // `engage_latch_io` returns with the frame queued and `latch_io`
         // released; its failed writes are logged after that. If a matching
         // clear committed in the gap between `admit_estop` and `latch_io`,
@@ -1263,9 +1366,7 @@ impl ToolHost {
         let held = || remote_clear && self.needs_local_clear.load(Ordering::SeqCst) != 0;
         let overtaken_message = || {
             if held() {
-                "an estop arrived with a repeated or malformed x-cerulion-estop-gen header; \
-                 a local estop_clear over stdio or loopback without x-cerulion-estop-gen or \
-                 x-cerulion-caller is required, or a restart of cerulion-rcpd"
+                ESTOP_HELD_MESSAGE
             } else {
                 "an estop engaged after the clear was requested; the e-stop is engaged"
             }
@@ -1279,7 +1380,7 @@ impl ToolHost {
                 .remote_gen
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            self.engages.load(Ordering::SeqCst) != seen
+            self.stops.engages.load(Ordering::SeqCst) != seen
                 || held()
                 || remote_gen.is_some_and(|generation| {
                     state.epoch == generation.epoch && state.max_engage_seq > generation.seq
@@ -1338,7 +1439,7 @@ impl ToolHost {
             .remote_gen
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let overtaken_during_io = self.engages.load(Ordering::SeqCst) != seen
+        let overtaken_during_io = self.stops.engages.load(Ordering::SeqCst) != seen
             || held()
             || remote_gen.is_some_and(|generation| {
                 state.epoch == generation.epoch && state.max_engage_seq > generation.seq
@@ -1381,7 +1482,18 @@ impl ToolHost {
         self.journal.call(call_id, frame, ESTOP_TIMEOUT, true).await
     }
 
-    async fn estop_clear(&self, args: &JsonObject) -> CallToolResult {
+    /// `estop_clear`; a driver clear whose MCP request reports `cancel` before
+    /// it is published is never published.
+    async fn estop_clear(&self, args: &JsonObject, cancel: Option<Cancel>) -> CallToolResult {
+        self.estop_clear_with_seen(args, cancel, None).await
+    }
+
+    async fn estop_clear_with_seen(
+        &self,
+        args: &JsonObject,
+        cancel: Option<Cancel>,
+        seen: Option<u64>,
+    ) -> CallToolResult {
         let digest = args_digest(&Value::Object(args.clone()));
         if self.estop_clear == EstopClear::Operator {
             let receipt = self.record(ESTOP_CLEAR_TOOL, &digest, ReceiptOutcome::Denied);
@@ -1408,10 +1520,13 @@ impl ToolHost {
             return refusal("invalid_args", &reason, receipt.as_ref(), Value::Null);
         }
         let reason = reason_arg(args);
+        if self.rcp.is_v2() && self.journal.has_driver() {
+            return self.driver_clear(reason, digest, cancel, seen).await;
+        }
         let clean = json!({ "reason": reason });
         // Read before waiting behind a call in flight: an estop engaged while
         // this clear waits is not cleared by it.
-        let seen = self.engages.load(Ordering::SeqCst);
+        let seen = seen.unwrap_or_else(|| self.stops.engages.load(Ordering::SeqCst));
         let _serial = self.call_lock.lock().await;
         let answered = if remote_call_in_scope() {
             0
@@ -1427,7 +1542,7 @@ impl ToolHost {
         // Settled when this drops, before `call_lock` is released.
         let mut settling = LocalClearSettling {
             required: &self.needs_local_clear,
-            engages: &self.engages,
+            engages: &self.stops.engages,
             answered,
             seen,
             outcome: None,
@@ -1449,7 +1564,18 @@ impl ToolHost {
         }
         tracing::warn!(reason = %reason, "e-stop cleared");
         let call_id = self.next_call_id();
-        let frame = Journal::frame(call_id, ESTOP_CLEAR_TOOL, &clean);
+        let frame = if self.rcp.is_v2() {
+            arm::command_frame(
+                call_id,
+                cerulion_rcp::Command::EstopClear {
+                    reason,
+                    stop_generation: seen,
+                },
+            )
+            .expect("a clear reason and generation can be serialized")
+        } else {
+            Journal::frame(call_id, ESTOP_CLEAR_TOOL, &clean)
+        };
         let answer = self.journal_clear(call_id, frame).await;
         settling.outcome = Some(!matches!(answer, Err(JournalError::Estopped)));
         let (result, graph_error) = match answer {
@@ -1619,14 +1745,165 @@ mod tests {
         handle
     }
 
+    /// An RCP 2 host over the arm Body fixture with a driver whose
+    /// observation stream is private to `tag`, its latch open, with its
+    /// transport and command topic.
+    fn arm_host(tag: &str, dir: &Path) -> (Arc<ToolHost>, Arc<TransportManager>, String) {
+        let tag = format!("rcpd_arm_unit_{tag}_{}", std::process::id());
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        for (from, to) in [
+            ("body-arm-card.yaml", "card.yaml"),
+            ("body-arm.urdf", "arm.urdf"),
+        ] {
+            std::fs::copy(fixtures.join(from), dir.join(to)).expect("fixture");
+        }
+        let body = crate::BodyView::load(dir, "card.yaml", "arm.urdf").expect("arm Body");
+        let mgr = TransportManager::init_for_test(
+            TransportConfig {
+                node_name: tag.clone(),
+                ..Default::default()
+            },
+            cerulion_core::testing::iceoryx_test_config(),
+        )
+        .expect("transport");
+        let config = JournalConfig {
+            calls_topic: format!("/{tag}/commands"),
+            results_topic: format!("/{tag}/outcomes"),
+        };
+        let commands = config.calls_topic.clone();
+        let observation = crate::manifest::StateResource {
+            name: crate::journal::DRIVER_OBSERVATION.into(),
+            topic: format!("/{tag}/observations"),
+        };
+        let latch = Arc::new(AtomicBool::new(false));
+        let receipts = dir.join("log.jsonl");
+        let lock = ReceiptLock::acquire(&receipts).expect("lock");
+        let journal =
+            Journal::spawn(mgr.clone(), config, vec![observation], latch.clone()).expect("journal");
+        let host = ToolHost::open(Vec::new(), journal, latch.clone(), &receipts, lock)
+            .expect("host")
+            .with_rcp(crate::Rcp::V2)
+            .with_body(Some(Arc::new(body)));
+        latch.store(false, Ordering::SeqCst);
+        (Arc::new(host), mgr, commands)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_arm_command_whose_request_is_already_cancelled_is_receipted_denied_unpublished() {
+        // docs/rcp.md, Arm driver tools: a `hold` or `estop_clear` whose MCP
+        // request is cancelled before it is published is never published and
+        // is receipted `denied`; `estop` always publishes. The request reads
+        // cancelled before the handler starts, and no watcher task runs first.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (host, mgr, commands) = arm_host("cancelled", dir.path());
+        let stop = Arc::new(AtomicBool::new(false));
+        let tap = tap(mgr, commands, stop.clone());
+        let cancelled = serde_json::json!({
+            "code": "cancelled",
+            "message": "the request was cancelled before its command was published",
+        });
+        let hold = host.call_mcp("hold".into(), None, || true).await;
+        let body: serde_json::Value =
+            serde_json::from_str(&hold.content[0].as_text().expect("text").text).expect("JSON");
+        assert_eq!(body["error"], cancelled);
+        host.latch.store(true, Ordering::SeqCst);
+        let clear = host.call_mcp(ESTOP_CLEAR_TOOL.into(), None, || true).await;
+        let body: serde_json::Value =
+            serde_json::from_str(&clear.content[0].as_text().expect("text").text).expect("JSON");
+        assert_eq!(body["error"], cancelled);
+        assert!(host.estopped(), "a cancelled clear leaves the latch closed");
+        let estop = host.call_mcp(ESTOP_TOOL.into(), None, || true).await;
+        let body: serde_json::Value =
+            serde_json::from_str(&estop.content[0].as_text().expect("text").text).expect("JSON");
+        assert_eq!(body["estopped"], true);
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(tap.join().expect("tap"), [ESTOP_TOOL]);
+        let stages: Vec<String> = cerud::receipt::read_all(&dir.path().join("log.jsonl"))
+            .expect("receipts")
+            .iter()
+            .map(|r| format!("{}:{:?}", r.verb, r.outcome))
+            .collect();
+        assert_eq!(
+            stages[..2],
+            ["hold:Denied", "estop_clear:Denied"],
+            "{stages:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_arm_command_cancelled_after_it_was_queued_is_receipted_denied_unpublished() {
+        // docs/rcp.md, Arm driver tools: a `hold` or `estop_clear` whose MCP
+        // request is cancelled before it is published is never published and
+        // is receipted `denied`. The request reads open when the host checks
+        // it and cancelled when the journal takes the command.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (host, mgr, commands) = arm_host("queued_cancel", dir.path());
+        let stop = Arc::new(AtomicBool::new(false));
+        let tap = tap(mgr.clone(), commands.clone(), stop.clone());
+        let open_once = || {
+            let reads = std::sync::atomic::AtomicU32::new(0);
+            move || reads.fetch_add(1, Ordering::SeqCst) >= 1
+        };
+        let cancelled = serde_json::json!({
+            "code": "cancelled",
+            "message": "the request was cancelled before its command was published",
+        });
+        let hold = host.call_mcp("hold".into(), None, open_once()).await;
+        let body: serde_json::Value =
+            serde_json::from_str(&hold.content[0].as_text().expect("text").text).expect("JSON");
+        assert_eq!(body["error"], cancelled);
+        // A clear is queued only on a fresh, latched driver observation.
+        let observations = commands.replace("/commands", "/observations");
+        let mut publisher = mgr
+            .create_publisher_simple(
+                &observations,
+                cerulion_core::wire::MaxSliceLen::const_new(4096),
+            )
+            .expect("observation publisher");
+        let observation = r#"{"seq":1,"observed_at_ns":1,"motion":"stopped","operation":null,
+            "stop":{"latched":true,"generation":1},
+            "joints":{"shoulder":{"position":0.25,"velocity":0,"effort":0}}}"#;
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !matches!(host.driver_observation(false), Ok(Some(_))) {
+                let mut proxy = publisher.loan_proxy::<RosString>().expect("loan");
+                proxy.set_data(observation).expect("set");
+                drop(proxy);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the journal saw the observation");
+        host.latch.store(true, Ordering::SeqCst);
+        let clear = host
+            .call_mcp(ESTOP_CLEAR_TOOL.into(), None, open_once())
+            .await;
+        let body: serde_json::Value =
+            serde_json::from_str(&clear.content[0].as_text().expect("text").text).expect("JSON");
+        assert_eq!(body["error"], cancelled);
+        assert!(host.estopped());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        stop.store(true, Ordering::Relaxed);
+        assert!(tap.join().expect("tap").is_empty(), "nothing was published");
+        let stages: Vec<String> = cerud::receipt::read_all(&dir.path().join("log.jsonl"))
+            .expect("receipts")
+            .iter()
+            .map(|r| format!("{}:{:?}", r.verb, r.outcome))
+            .collect();
+        // The clear wrote its intent before it was queued.
+        assert_eq!(
+            stages,
+            ["hold:Denied", "estop_clear:Intent", "estop_clear:Denied"]
+        );
+    }
+
     #[test]
     fn a_clear_refuses_when_an_estop_was_called_after_it_was_requested() {
         let dir = tempfile::tempdir().expect("tempdir");
         let receipts = dir.path().join("log.jsonl");
         let (host, latch) = host("overtaken", &receipts);
-        let seen = host.engages.load(Ordering::SeqCst);
+        let seen = host.stops.engages.load(Ordering::SeqCst);
         // The estop's lock-free half lands while the clear waits.
-        host.engages.fetch_add(1, Ordering::SeqCst);
+        host.stops.engages.fetch_add(1, Ordering::SeqCst);
         latch.store(true, Ordering::SeqCst);
         std::fs::write(latch_path(&receipts), "stop\n").expect("latch file");
         let opened = host.open_latch("d", seen);
@@ -1653,8 +1930,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let receipts = dir.path().join("log.jsonl");
         let (host, latch) = host("overtaken_unwritten", &receipts);
-        let seen = host.engages.load(Ordering::SeqCst);
-        host.engages.fetch_add(1, Ordering::SeqCst);
+        let seen = host.stops.engages.load(Ordering::SeqCst);
+        host.stops.engages.fetch_add(1, Ordering::SeqCst);
         latch.store(true, Ordering::SeqCst);
         host.receipt_sink().fail_next_sync_for_test();
         let opened = host.open_latch("d", seen);
@@ -1681,12 +1958,12 @@ mod tests {
         let tap = tap(mgr, calls, stop.clone());
         // `estop` runs its lock-free close and its locked half, then pauses
         // before awaiting the graph.
-        host.engages.fetch_add(1, Ordering::SeqCst);
+        host.stops.engages.fetch_add(1, Ordering::SeqCst);
         latch.store(true, Ordering::SeqCst);
         let frame = Journal::frame(1, ESTOP_TOOL, &serde_json::json!({}));
         let estop_answer = host.engage_latch("stop", "d", 1, frame).answer;
         // A clear requested after that estop opens the latch and publishes.
-        let seen = host.engages.load(Ordering::SeqCst);
+        let seen = host.stops.engages.load(Ordering::SeqCst);
         let (_, was) = host.open_latch("d", seen).result.expect("clear");
         assert!(was);
         let frame = Journal::frame(2, ESTOP_CLEAR_TOOL, &serde_json::json!({}));
@@ -1715,7 +1992,7 @@ mod tests {
         let (host, latch) = host("reclose", &receipts);
         // `estop` has done its lock-free close; a clear takes the lock first.
         latch.store(true, Ordering::SeqCst);
-        let seen = host.engages.load(Ordering::SeqCst);
+        let seen = host.stops.engages.load(Ordering::SeqCst);
         let (_, was) = host.open_latch("d", seen).result.expect("clear");
         assert!(was);
         assert!(!host.estopped());
@@ -1779,9 +2056,137 @@ mod tests {
         super::ensure_latch_file(&r).unwrap();
         let h = host("rcp2_keep", &r).0.with_rcp(crate::Rcp::V2);
         assert!(h.rcp() == crate::Rcp::V2 && h.estopped());
-        let seen = h.engages.load(Ordering::SeqCst);
+        let seen = h.stops.engages.load(Ordering::SeqCst);
         let (_, was) = h.open_latch("d", seen).result.expect("clear");
         assert!(was && !h.estopped() && latch_path(&r).exists());
+    }
+
+    /// Hold a mutex on a dedicated OS thread so the tokio runtime never blocks
+    /// on it; dropping the guard always releases the lock and joins the thread.
+    struct HoldMutex {
+        release: Option<std::sync::mpsc::Sender<()>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl HoldMutex {
+        fn lock<T: Send + 'static>(mutex: Arc<std::sync::Mutex<T>>) -> Self {
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                let _guard = mutex.lock().expect("lock");
+                let _ = locked_tx.send(());
+                let _ = release_rx.recv();
+            });
+            locked_rx.recv().expect("helper acquired lock");
+            Self {
+                release: Some(release_tx),
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl Drop for HoldMutex {
+        fn drop(&mut self) {
+            drop(self.release.take());
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hold_and_estop_publish_before_writing_their_intent_receipt() {
+        // docs/rcp.md, Arm driver tools: `hold` and `estop` publish first and
+        // write their intent receipt right after. Holding the receipt log
+        // mutex from a helper thread proves the command reaches the transport
+        // before the receipt write runs.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (host, mgr, commands) = arm_host("publish_before_intent", dir.path());
+        let outcomes = commands.replace("/commands", "/outcomes");
+        let commands_sub = mgr.create_subscriber(&commands).expect("commands sub");
+        let mut outcomes_pub = mgr
+            .create_publisher_simple(&outcomes, cerulion_core::wire::MaxSliceLen::const_new(4096))
+            .expect("outcomes pub");
+        let log_path = dir.path().join("log.jsonl");
+
+        for (tool, latched, generation) in [("hold", false, 0u64), (ESTOP_TOOL, true, 1u64)] {
+            let before_count = cerud::receipt::read_all(&log_path)
+                .unwrap_or_default()
+                .len();
+            let held = HoldMutex::lock(host.receipts.0.clone());
+            let h = host.clone();
+            let name = tool.to_owned();
+            let call_task = tokio::spawn(async move { h.call_mcp(name, None, || false).await });
+
+            let frame = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let mut got = None;
+                    commands_sub
+                        .try_receive(|m| {
+                            let text = RosString::build_reader(m.payload())
+                                .data()
+                                .expect("utf-8")
+                                .to_owned();
+                            got = Some(serde_json::from_str::<serde_json::Value>(&text).unwrap());
+                        })
+                        .expect("receive");
+                    if let Some(frame) = got {
+                        return frame;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("command must publish while the receipt log mutex is held");
+            assert_eq!(frame["tool"], tool);
+            assert_eq!(
+                cerud::receipt::read_all(&log_path)
+                    .unwrap_or_default()
+                    .len(),
+                before_count,
+                "{tool}: intent receipt must not exist while the log mutex is held"
+            );
+
+            drop(held);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let entries = cerud::receipt::read_all(&log_path).unwrap_or_default();
+                    if entries.len() > before_count {
+                        let newest = &entries[before_count];
+                        assert_eq!(newest.verb, tool);
+                        assert_eq!(newest.outcome, cerud::receipt::ReceiptOutcome::Intent);
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("intent receipt must be written after releasing the receipt log mutex");
+
+            let outcome = serde_json::json!({
+                "call_id": frame["call_id"],
+                "outcome": "completed",
+                "observation_seq": 1,
+                "stop": {"latched": latched, "generation": generation, "motion": "stopped"},
+            })
+            .to_string();
+            let mut proxy = outcomes_pub.loan_proxy::<RosString>().expect("loan");
+            proxy.set_data(&outcome).expect("set");
+            drop(proxy);
+
+            let reply = tokio::time::timeout(Duration::from_secs(5), call_task)
+                .await
+                .expect("call completed")
+                .expect("task joined");
+            assert_ne!(reply.is_error, Some(true), "{tool}");
+            let stages: Vec<String> = cerud::receipt::read_all(&log_path)
+                .expect("receipts")
+                .into_iter()
+                .skip(before_count)
+                .map(|r| format!("{}:{:?}", r.verb, r.outcome))
+                .collect();
+            assert_eq!(stages, [format!("{tool}:Intent"), format!("{tool}:Ok")]);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1813,7 +2218,7 @@ mod tests {
         assert!(latch_path(&receipts).exists());
 
         // Stale clear for seq 1 is refused with estop_overtaken and leaves latch closed.
-        let seen = host.engages.load(Ordering::SeqCst);
+        let seen = host.stops.engages.load(Ordering::SeqCst);
         let stale_clear = estop_gen_scope(
             EstopGeneration {
                 epoch: epoch1,
@@ -1830,7 +2235,7 @@ mod tests {
         assert!(latch_path(&receipts).exists(), "latch file must stay");
 
         // Matching clear for seq 2 succeeds.
-        let seen = host.engages.load(Ordering::SeqCst);
+        let seen = host.stops.engages.load(Ordering::SeqCst);
         let ok_clear = estop_gen_scope(
             EstopGeneration {
                 epoch: epoch1,
@@ -1893,7 +2298,7 @@ mod tests {
         let epoch = 0xaaaa_bbbb_cccc_dddd_u64;
 
         // First clear generation 1 so seq 1 is superseded while seq 2 is fresh.
-        let seen = host.engages.load(Ordering::SeqCst);
+        let seen = host.stops.engages.load(Ordering::SeqCst);
         let cleared = estop_gen_scope(EstopGeneration { epoch, seq: 1 }, async {
             host.open_latch("d", seen)
         })
@@ -2261,7 +2666,7 @@ mod tests {
         });
         assert!(closed, "the estop must close the latch at once");
 
-        let seen = host.engages.load(Ordering::SeqCst);
+        let seen = host.stops.engages.load(Ordering::SeqCst);
         let generation = crate::caller::EstopGeneration { epoch: 1, seq: 1 };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -2298,6 +2703,430 @@ mod tests {
             }
             drop(clear);
             assert_eq!(tagged_refused().await, overtake);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn driver_clear_snapshots_engages_before_spawn_in_call_mcp() {
+        use std::future::Future as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (host, _, _) = arm_host("pre_spawn_seen", dir.path());
+        // Drive `call_mcp` past its synchronous pre-spawn prefix (which
+        // snapshots `seen` and spawns the worker) without letting the worker
+        // run yet on this current-thread runtime.
+        let mut clear = Box::pin(host.call_mcp(ESTOP_CLEAR_TOOL.into(), None, || false));
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        assert!(clear.as_mut().poll(&mut cx).is_pending());
+
+        // An estop admitted after `call_mcp` accepted the clear request and
+        // before the spawned worker starts must overtake the clear.
+        assert!(host.admit_estop(None));
+        host.stops
+            .driver_stops_queued
+            .fetch_add(1, Ordering::SeqCst);
+
+        let reply = clear.await;
+        assert_eq!(reply.is_error, Some(true));
+        let body: serde_json::Value =
+            serde_json::from_str(&reply.content[0].as_text().expect("text").text).expect("JSON");
+        assert_eq!(body["error"]["code"], "estop_overtaken");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn driver_estop_superseded_under_latch_io_keeps_stops_counters_balanced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (host, _, _) = arm_host("superseded_balance", dir.path());
+        let gen1 = crate::caller::EstopGeneration {
+            epoch: 0x0123_4567_89ab_cdef,
+            seq: 1,
+        };
+        assert!(host.admit_estop(Some(gen1)));
+        assert_eq!(host.stops.engages.load(Ordering::SeqCst), 1);
+        assert_eq!(host.stops.driver_stops_queued.load(Ordering::SeqCst), 0);
+
+        // Simulate a newer clear committing in the gap between `admit_estop`
+        // and `driver_estop` acquiring `latch_io`.
+        {
+            let mut state = host
+                .remote_gen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.cleared_through_seq = 1;
+            host.latch.store(false, Ordering::SeqCst);
+        }
+
+        let reply =
+            crate::caller::estop_gen_scope(gen1, host.driver_estop("late".into(), Some(gen1)))
+                .await;
+        assert_eq!(reply.is_error, Some(true));
+        let body: serde_json::Value =
+            serde_json::from_str(&reply.content[0].as_text().expect("text").text).expect("JSON");
+        assert_eq!(body["error"]["code"], "estop_superseded");
+        assert!(!host.estopped());
+        assert_eq!(
+            host.stops.driver_stops_queued.load(Ordering::SeqCst),
+            host.stops.engages.load(Ordering::SeqCst),
+            "superseded driver estop must not wedge Stops::overtake"
+        );
+        assert!(!host.stops.overtake(1, 0));
+    }
+    /// Run an already-open driver clear and call `interfere` after its first
+    /// receipt, while the clear waits for `latch_io`. Returns the error code,
+    /// if any, and the clear's receipt stages.
+    async fn interfere_with_open_clear<F, Fut>(
+        host: &Arc<ToolHost>,
+        dir: &Path,
+        generation: Option<crate::caller::EstopGeneration>,
+        cancel: Option<crate::journal::Cancel>,
+        interfere: F,
+    ) -> (Option<String>, Vec<String>)
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let log = dir.join("log.jsonl");
+        let stages = || -> Vec<String> {
+            cerud::receipt::read_all(&log)
+                .unwrap_or_default()
+                .iter()
+                .filter(|r| r.verb == ESTOP_CLEAR_TOOL)
+                .map(|r| format!("{:?}", r.outcome))
+                .collect()
+        };
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = Arc::clone(host);
+        let holder = std::thread::spawn(move || {
+            let _io = holder.latch_io.lock().expect("latch_io");
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().expect("holder acquired latch_io");
+        let h = Arc::clone(host);
+        let clear = tokio::spawn(async move {
+            let call = h.driver_clear(String::new(), "d".into(), cancel, None);
+            match generation {
+                Some(generation) => crate::caller::estop_gen_scope(generation, call).await,
+                None => call.await,
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while stages().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the clear writes a receipt before it commits");
+        interfere().await;
+        drop(release_tx);
+        holder.join().expect("holder");
+        let reply = clear.await.expect("clear task");
+        let body: serde_json::Value =
+            serde_json::from_str(&reply.content[0].as_text().expect("text").text).expect("JSON");
+        let code = body["error"]["code"].as_str().map(str::to_owned);
+        assert_eq!(reply.is_error == Some(true), code.is_some(), "{body}");
+        (code, stages())
+    }
+
+    fn open_clear_observation(seq: u64, latched: bool, generation: u64) -> String {
+        format!(
+            r#"{{"seq":{seq},"observed_at_ns":1,"motion":"stopped","operation":null,"stop":{{"latched":{latched},"generation":{generation}}},"joints":{{"shoulder":{{"position":0.25,"velocity":0,"effort":0}}}}}}"#
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_overtaken_already_open_clear_is_never_receipted_ok() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (host, mgr, commands) = arm_host("open_clear_overtaken", dir.path());
+        let mut publisher = mgr
+            .create_publisher_simple(
+                &commands.replace("/commands", "/observations"),
+                cerulion_core::wire::MaxSliceLen::const_new(4096),
+            )
+            .expect("observation publisher");
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !matches!(host.driver_observation(false), Ok(Some(_))) {
+                let mut proxy = publisher.loan_proxy::<RosString>().expect("loan");
+                proxy
+                    .set_data(&open_clear_observation(1, false, 0))
+                    .expect("set");
+                drop(proxy);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the journal saw the observation");
+        let generation = crate::caller::EstopGeneration { epoch: 7, seq: 3 };
+        let (code, stages) =
+            interfere_with_open_clear(&host, dir.path(), Some(generation), None, || {
+                let host = Arc::clone(&host);
+                async move {
+                    assert!(host.admit_estop(None));
+                }
+            })
+            .await;
+        assert_eq!(code.as_deref(), Some("estop_overtaken"));
+        assert_eq!(stages, ["Intent", "Denied"]);
+        assert_eq!(host.remote_gen.lock().unwrap().cleared_through_seq, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_already_open_clear_rereads_the_observation_before_committing() {
+        // (later stop state, or None to let the observation expire; refusal)
+        let cases = [
+            (Some((true, 0)), Some("estop_overtaken")),
+            (Some((false, 1)), Some("estop_overtaken")),
+            (None, Some("source_stale")),
+            (Some((false, 0)), None),
+        ];
+        for (case, (later, expected)) in cases.into_iter().enumerate() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (host, mgr, commands) = arm_host(&format!("open_clear_reread{case}"), dir.path());
+            host.needs_local_clear.store(1, Ordering::SeqCst);
+            let mut publisher = mgr
+                .create_publisher_simple(
+                    &commands.replace("/commands", "/observations"),
+                    cerulion_core::wire::MaxSliceLen::const_new(4096),
+                )
+                .expect("observation publisher");
+            let mut observe = async |seq: u64, latched: bool, generation: u64| {
+                tokio::time::timeout(Duration::from_secs(15), async {
+                    while !matches!(
+                        host.driver_observation(false),
+                        Ok(Some((seen, _))) if seen.seq == seq
+                    ) {
+                        let mut proxy = publisher.loan_proxy::<RosString>().expect("loan");
+                        proxy
+                            .set_data(&open_clear_observation(seq, latched, generation))
+                            .expect("set");
+                        drop(proxy);
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("the journal saw the observation");
+            };
+            observe(1, false, 0).await;
+            let (code, stages) =
+                interfere_with_open_clear(&host, dir.path(), None, None, || async {
+                    match later {
+                        Some((latched, generation)) => observe(2, latched, generation).await,
+                        None => tokio::time::sleep(crate::journal::DRIVER_FRESHNESS).await,
+                    }
+                })
+                .await;
+            assert_eq!(code.as_deref(), expected, "case {case}");
+            let held = host.needs_local_clear.load(Ordering::SeqCst);
+            if expected.is_some() {
+                assert_eq!(stages, ["Intent", "Denied"], "case {case}");
+                assert_eq!(held, 1, "case {case}");
+            } else {
+                assert_eq!(stages, ["Intent", "Ok"], "case {case}");
+                assert_eq!(held, 0, "case {case}");
+            }
+        }
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_decisions_under_the_lock_use_the_decoded_stop_state() {
+        // Overwriting the cached text shows whether a decision made under
+        // `latch_io` decodes the observation there.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (host, mgr, commands) = arm_host("decoded_stop_state", dir.path());
+        let mut publisher = mgr
+            .create_publisher_simple(
+                &commands.replace("/commands", "/observations"),
+                cerulion_core::wire::MaxSliceLen::const_new(4096),
+            )
+            .expect("observation publisher");
+        {
+            let mut proxy = publisher.loan_proxy::<RosString>().expect("loan");
+            proxy
+                .set_data(&open_clear_observation(1, false, 5))
+                .expect("set");
+        }
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !matches!(host.driver_observation(false), Ok(Some(_))) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the journal saw the observation");
+        let (code, stages) = interfere_with_open_clear(&host, dir.path(), None, None, || async {
+            host.journal.overwrite_driver_text("not an observation");
+        })
+        .await;
+        assert_eq!(code, None);
+        assert_eq!(stages, ["Intent", "Ok"]);
+
+        assert!(host.admit_estop(None));
+        let h = Arc::clone(&host);
+        let stop = tokio::spawn(async move { h.driver_estop("d".into(), None).await });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while host.stops.driver_stops_queued.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the stop was queued");
+        stop.abort();
+        assert_eq!(host.stops.stop_generation.load(Ordering::SeqCst), 6);
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_already_open_clear_cancelled_before_it_commits_changes_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (host, mgr, commands) = arm_host("open_clear_cancelled", dir.path());
+        host.needs_local_clear.store(1, Ordering::SeqCst);
+        let mut publisher = mgr
+            .create_publisher_simple(
+                &commands.replace("/commands", "/observations"),
+                cerulion_core::wire::MaxSliceLen::const_new(4096),
+            )
+            .expect("observation publisher");
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !matches!(host.driver_observation(false), Ok(Some(_))) {
+                let mut proxy = publisher.loan_proxy::<RosString>().expect("loan");
+                proxy
+                    .set_data(&open_clear_observation(1, false, 0))
+                    .expect("set");
+                drop(proxy);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the journal saw the observation");
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancelled);
+        let cancel = crate::journal::Cancel::new(move || flag.load(Ordering::SeqCst));
+        let (code, stages) =
+            interfere_with_open_clear(&host, dir.path(), None, Some(cancel), || async {
+                cancelled.store(true, Ordering::SeqCst);
+            })
+            .await;
+        assert_eq!(code.as_deref(), Some("cancelled"));
+        assert_eq!(stages, ["Intent", "Denied"]);
+        assert_eq!(host.needs_local_clear.load(Ordering::SeqCst), 1);
+    }
+    /// Wait until `done` holds.
+    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting until {what}"));
+    }
+
+    fn send_text(publisher: &mut cerulion_core::CerulionPublisher, text: &str) {
+        let mut proxy = publisher.loan_proxy::<RosString>().expect("loan");
+        proxy.set_data(text).expect("set");
+    }
+
+    /// An observation publisher for `commands` whose first frame, open at
+    /// `generation`, is decoded. The decoder is then stalled and `newer`
+    /// waits for it.
+    async fn stall_decoder_with(
+        host: &ToolHost,
+        mgr: &TransportManager,
+        commands: &str,
+        generation: u64,
+        newer: &str,
+    ) -> cerulion_core::CerulionPublisher {
+        let mut publisher = mgr
+            .create_publisher_simple(
+                &commands.replace("/commands", "/observations"),
+                cerulion_core::wire::MaxSliceLen::const_new(4096),
+            )
+            .expect("observation publisher");
+        send_text(
+            &mut publisher,
+            &open_clear_observation(1, false, generation),
+        );
+        until("the first observation is decoded", || {
+            matches!(host.driver_observation(false), Ok(Some(_)))
+        })
+        .await;
+        host.journal.stall_decoder(true);
+        send_text(&mut publisher, newer);
+        until("the newer frame waits for the decoder", || {
+            host.journal.decoder_has_waiting()
+        })
+        .await;
+        publisher
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_estop_is_published_while_an_observation_is_being_decoded() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (host, mgr, commands) = arm_host("stalled_decoder", dir.path());
+        let tap = mgr.create_subscriber(&commands).expect("tap");
+        let newer = open_clear_observation(2, true, 9);
+        let _publisher = stall_decoder_with(&host, &mgr, &commands, 5, &newer).await;
+
+        let h = Arc::clone(&host);
+        let stop = tokio::spawn(async move { h.call_mcp(ESTOP_TOOL.into(), None, || false).await });
+        let mut seen = Vec::new();
+        until("the stop is published", || {
+            seen.extend(crate::journal::drain_strings(&tap, &commands));
+            !seen.is_empty()
+        })
+        .await;
+        let frame: serde_json::Value = serde_json::from_str(&seen[0]).expect("JSON");
+        assert_eq!(frame["tool"], ESTOP_TOOL);
+        // The newest decoded generation, plus one.
+        assert_eq!(frame["args"]["stop_generation"], 6);
+        assert!(host.estopped());
+        assert!(host.journal.decoder_has_waiting());
+        stop.abort();
+
+        // Once decoded, the newer frame is what readers see.
+        host.journal.stall_decoder(false);
+        until("the decoder catches up", || {
+            matches!(
+                host.journal.driver_stop(false),
+                Ok(Some((stop, _))) if stop.latched && stop.generation == 9
+            )
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_already_open_clear_waits_for_an_observation_being_decoded() {
+        for (release, expected) in [(true, "estop_overtaken"), (false, "source_stale")] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (host, mgr, commands) = arm_host(&format!("clear_waits_{release}"), dir.path());
+            host.needs_local_clear.store(1, Ordering::SeqCst);
+            let newer = open_clear_observation(2, true, 1);
+            let _publisher = stall_decoder_with(&host, &mgr, &commands, 0, &newer).await;
+            let log = dir.path().join("log.jsonl");
+            let stages = || -> Vec<String> {
+                cerud::receipt::read_all(&log)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|r| format!("{:?}", r.outcome))
+                    .collect()
+            };
+            let h = Arc::clone(&host);
+            let clear =
+                tokio::spawn(
+                    async move { h.driver_clear(String::new(), "d".into(), None, None).await },
+                );
+            until("the clear wrote its intent", || !stages().is_empty()).await;
+            if release {
+                assert!(!clear.is_finished(), "the clear waits for the decoder");
+                host.journal.stall_decoder(false);
+            }
+            let reply = tokio::time::timeout(Duration::from_secs(10), clear)
+                .await
+                .expect("the wait is bounded")
+                .expect("clear task");
+            let body: serde_json::Value =
+                serde_json::from_str(&reply.content[0].as_text().expect("text").text)
+                    .expect("JSON");
+            assert_eq!(body["error"]["code"], expected, "{body}");
+            assert_eq!(stages(), ["Intent", "Denied"]);
+            assert_eq!(host.needs_local_clear.load(Ordering::SeqCst), 1);
         }
     }
 }

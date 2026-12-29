@@ -7,6 +7,8 @@
 //! Transport isolation is per test (`init_for_test` SHM roots, unique topics),
 //! so the tests run in parallel.
 
+#[path = "oracle/arm_vectors.rs"]
+mod arm_vectors;
 mod oracle;
 
 use std::collections::BTreeMap;

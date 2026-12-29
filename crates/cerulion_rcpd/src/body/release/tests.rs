@@ -435,16 +435,24 @@ fn every_pin_in_the_lock_must_be_a_string() {
 }
 
 #[test]
-fn so101_manifest_journals_on_the_driver_command_and_outcome_topics() {
-    // docs/rcp.md: The manifest (`journal`). An `estop` reaches the SO-101
-    // driver only on the topics its node reads and answers on.
+fn so101_manifest_drives_the_driver_command_and_outcome_topics() {
+    // docs/rcp.md: Arm driver tools. An `estop` reaches the SO-101 driver only
+    // on the topics its node reads and answers on.
     let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/rcp_so101");
-    let manifest =
-        crate::manifest::RcpManifest::parse(&fs::read_to_string(base.join(MANIFEST)).unwrap())
-            .unwrap();
+    let manifest_path = base.join(MANIFEST);
+    let text = fs::read_to_string(&manifest_path).unwrap();
+    let raw: serde_yaml::Value = serde_yaml::from_str(&text).unwrap();
+    assert!(raw.get("journal").is_none());
+    let parsed = crate::manifest::RcpManifest::parse(&text).unwrap();
+    let settings = crate::manifest::RcpManifest::load_settings(&manifest_path).unwrap();
     let (calls, results) = ("/so101/rcp/command", "/so101/rcp/outcome");
-    assert_eq!(manifest.journal.calls_topic, calls);
-    assert_eq!(manifest.journal.results_topic, results);
+    assert_eq!(parsed.journal.calls_topic, calls);
+    assert_eq!(parsed.journal.results_topic, results);
+    assert!(settings
+        .identity
+        .nodes
+        .iter()
+        .any(|n| n.node_id == "so101_driver"));
     let config =
         cerulion_core::graph::parse_graph(&fs::read_to_string(base.join(GRAPH)).unwrap()).unwrap();
     let driver = config

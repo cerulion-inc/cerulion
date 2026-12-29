@@ -333,3 +333,21 @@ fn an_eyes_section_the_eye_cannot_serve_is_refused() {
     let err = RcpManifest::parse(&collides).expect_err("collision");
     assert!(err.contains("journal or state topic"), "{err}");
 }
+
+#[test]
+fn parse_validates_driver_and_replaces_default_journal_topics() {
+    // docs/rcp.md, Arm driver tools: `driver` replaces the default `journal`
+    // topics and is validated before checking the manifest surface.
+    let err = RcpManifest::parse("driver: {}\n").expect_err("empty driver must fail");
+    assert!(err.contains("command_topic"), "{err}");
+
+    let yaml = concat!(
+        "driver: {command_topic: /cmd, outcome_topic: /out, observation_topic: /obs}\n",
+        "state:\n",
+        "  - {name: old_calls, topic: /rcp/calls}\n",
+        "  - {name: old_results, topic: /rcp/results}\n",
+    );
+    let parsed = RcpManifest::parse(yaml).expect("valid driver with default journal state topics");
+    assert_eq!(parsed.journal.calls_topic, "/cmd");
+    assert_eq!(parsed.journal.results_topic, "/out");
+}

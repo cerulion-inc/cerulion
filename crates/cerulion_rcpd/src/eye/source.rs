@@ -72,9 +72,13 @@ impl Publishers {
         self.known.get(&origin)
     }
 
-    /// Name every publisher in `listed` not named yet, as listed on `topic`.
-    /// Logs each replay and each unnamed publisher once.
-    pub fn learn(&mut self, topic: &str, listed: &[TopicPublisherNode]) {
+    /// Name every publisher in `listed` not named yet, invoking `on_new` once
+    /// for each newly named publisher.
+    pub(crate) fn learn_with(
+        &mut self,
+        listed: &[TopicPublisherNode],
+        mut on_new: impl FnMut(&Source),
+    ) {
         for publisher in listed {
             if self.known.contains_key(&publisher.publisher) {
                 continue;
@@ -83,23 +87,29 @@ impl Publishers {
                 self.known.clear();
             }
             let source = Source::of_node(publisher.node_name.as_deref());
-            match &source {
-                Source::Replay(node) => tracing::warn!(
-                    topic,
-                    node = ?node,
-                    "a replay publishes on an eye topic: its asks get no request, no answer \
-                     and no receipt, and its frames are not held"
-                ),
-                Source::Unnamed => tracing::warn!(
-                    topic,
-                    "a publisher on an eye topic runs under a node whose details cannot be \
-                     read: its asks get no request, no answer and no receipt, and its frames \
-                     are not held"
-                ),
-                Source::Live => {}
-            }
+            on_new(&source);
             self.known.insert(publisher.publisher, source);
         }
+    }
+
+    /// Name every publisher in `listed` not named yet, as listed on `topic`.
+    /// Logs each replay and each unnamed publisher once.
+    pub fn learn(&mut self, topic: &str, listed: &[TopicPublisherNode]) {
+        self.learn_with(listed, |source| match source {
+            Source::Replay(node) => tracing::warn!(
+                topic,
+                node = ?node,
+                "a replay publishes on an eye topic: its asks get no request, no answer \
+                 and no receipt, and its frames are not held"
+            ),
+            Source::Unnamed => tracing::warn!(
+                topic,
+                "a publisher on an eye topic runs under a node whose details cannot be \
+                 read: its asks get no request, no answer and no receipt, and its frames \
+                 are not held"
+            ),
+            Source::Live => {}
+        });
     }
 
     /// The source of a frame from `origin` read on `topic`: the one named

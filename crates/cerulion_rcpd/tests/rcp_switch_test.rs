@@ -1104,6 +1104,38 @@ fn body_refusal_precedes_graph_errors_and_graph_errors_precede_operator_clear() 
     assert!(!err.contains("missing-graph.yaml"), "{err}");
 }
 
+/// An invalid manifest surface or driver section comes before the operator-clear refusal.
+#[test]
+#[serial]
+fn manifest_errors_precede_the_rcp2_operator_clear_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = dir.path().join("rcp.yaml");
+    let r = dir.path().join("state/receipts.jsonl");
+    let run = |sections: &str| {
+        let yaml = format!("robot: switch_bot\nlimits:\n  estop_clear: operator\n{sections}");
+        std::fs::write(&m, yaml).unwrap();
+        let out = run_bin(&m, &r, "2");
+        assert_ne!(out.status.code(), Some(0));
+        out
+    };
+    let driver = "driver: {command_topic: /c, outcome_topic: /o, observation_topic: /s}\n";
+    let journal = "journal: {calls_topic: /c, results_topic: /o}\n";
+    for (sections, expected) in [
+        (
+            "journal: {calls_topic: /same, results_topic: /same}\n".to_string(),
+            "must differ",
+        ),
+        (format!("{driver}{journal}"), "cannot both be set"),
+    ] {
+        let out = run(&sections);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_ne!(stderr_lines(&out), vec![OP_REFUSAL]);
+        assert!(err.contains(expected), "{err}");
+    }
+    // A valid driver section without its arm Body is still the operator refusal.
+    assert_eq!(stderr_lines(&run(driver)), vec![OP_REFUSAL]);
+}
+
 /// docs/rcp.md, RCP version switch: under RCP 1, `--http` without a token refuses with the
 /// missing-token error before the manifest is read. The manifest path is a FIFO with no writer,
 /// so a read of it would block instead of returning.
