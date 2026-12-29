@@ -824,20 +824,20 @@ fn fence_binaries(config: &str, group: &str) -> BTreeSet<String> {
     out
 }
 
-/// The binaries carrying `threads-required = 'num-cpus'` in a `default`
+/// The binaries carrying `threads-required = 'num-test-threads'` in a `default`
 /// override block.
 ///
 /// Reuses [`fence_binaries`], whose `marker` is any quoted token that
-/// identifies the block — here the VALUE `'num-cpus'` rather than a group name,
+/// identifies the block, here the value `'num-test-threads'` rather than a group name,
 /// since a `threads-required` override joins no group. That is a little
 /// oblique, so the failure mode is worth stating: every drift it could produce
 /// (a numeric `threads-required = 4`, the two overrides merged into one block,
-/// `'num-cpus'` appearing in the other block) surfaces LOUDLY as a set
+/// `'num-test-threads'` appearing in the other block) surfaces LOUDLY as a set
 /// mismatch in [`the_fence_membership_equals_the_declared_inventory`], because
 /// the inventory is compared in both directions. None of them can pass
 /// silently.
 fn threads_required_binaries(config: &str) -> BTreeSet<String> {
-    fence_binaries(config, "num-cpus")
+    fence_binaries(config, "num-test-threads")
 }
 
 #[test]
@@ -852,7 +852,7 @@ test-group = 'g'
 
 [[profile.default.overrides]]
 filter = 'binary(=c)'
-threads-required = 'num-cpus'
+threads-required = 'num-test-threads'
 
 [profile.default]
 fail-fast = false
@@ -2309,7 +2309,7 @@ fn the_fence_membership_equals_the_declared_inventory() {
             FENCE_INVENTORY,
         ),
         (
-            "threads-required = num-cpus",
+            "threads-required = num-test-threads",
             threads_required_binaries(&cfg),
             TIMING_INVENTORY,
         ),

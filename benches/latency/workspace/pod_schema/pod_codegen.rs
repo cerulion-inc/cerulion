@@ -142,10 +142,10 @@ fn main() {
     // both POD channels recorded undescribable and the bag was not
     // replay-grade — live delivery was fine, which is why only the
     // recorder noticed.
-    let schema = cerulion_core::codegen::parse_rosmsg(
+    let schema = cerulion_codegen::parse_rosmsg(
         &msg, "PodPayload", Some("cer_bench_msgs"))
         .unwrap_or_else(|e| panic!("PodPayload .msg text failed to parse: {e}"));
-    let code = cerulion_core::codegen::generate_schema(&schema);
+    let code = cerulion_codegen::generate_schema(&schema);
 
     let out_dir = env::var("OUT_DIR").expect("OUT_DIR set by cargo");
     let out_path = Path::new(&out_dir).join("pod_payload.rs");

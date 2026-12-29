@@ -74,7 +74,12 @@ BYE = _frame("B", b"")
 
 class SetpointReader:
     """Reassembles `S` frames from the node: `u8 count`, then per joint
-    `u8 joint` (hello index) and `f64 position`."""
+    `u8 joint` (hello index) and `f64 position`.
+
+    A position that is NaN or infinite is a protocol error, like a bad
+    length or a joint index past the World. The node refuses such a
+    joint_target before it writes a setpoint, so a non-finite `S` frame
+    means the peer is broken."""
 
     def __init__(self, joint_count):
         self._joint_count = joint_count
@@ -98,9 +103,11 @@ class SetpointReader:
             if not body or len(body) != 1 + 9 * body[0]:
                 raise ProtocolError(f"setpoint frame of {len(body)} bytes does not match its count")
             entries = [struct.unpack_from("<Bd", body, 1 + 9 * k) for k in range(body[0])]
-            for joint, _ in entries:
+            for joint, position in entries:
                 if joint >= self._joint_count:
                     raise ProtocolError(f"setpoint for joint index {joint}, the World has {self._joint_count}")
+                if not math.isfinite(position):
+                    raise ProtocolError(f"setpoint for joint index {joint} is not finite")
             frames.append(entries)
         return frames
 

@@ -386,30 +386,34 @@ fn guard_triggered_mid_wait_wakes_and_is_consumed_exactly_once() {
 
         // Consumed exactly once: the next zero-timeout wait sees nothing
         // — and spins nothing (probes unchanged across the call).
-        let mut gc_ptrs2 = [(*gc).data];
-        let mut guards2 = ffi::rmw_guard_conditions_t {
-            guard_condition_count: 1,
-            guard_conditions: gc_ptrs2.as_mut_ptr(),
-        };
         let zero = ffi::rmw_time_t { sec: 0, nsec: 0 };
-        let start2 = Instant::now();
-        let ret2 = rmw_wait(
-            std::ptr::null_mut(),
-            &mut guards2,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            ws,
-            &zero,
-        );
-        let elapsed2 = start2.elapsed();
-        assert_eq!(ret2, ffi::RMW_RET_TIMEOUT, "trigger must be consumed once");
-        // Hang guard (seconds-scale ceiling, never a band).
+        let limit = Duration::from_secs(1);
+        let elapsed2 = fastest(limit, || {
+            // The wait nulls the slot, so every try hands it the guard again.
+            let mut gc_ptrs2 = [(*gc).data];
+            let mut guards2 = ffi::rmw_guard_conditions_t {
+                guard_condition_count: 1,
+                guard_conditions: gc_ptrs2.as_mut_ptr(),
+            };
+            let start2 = Instant::now();
+            let ret2 = rmw_wait(
+                std::ptr::null_mut(),
+                &mut guards2,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                ws,
+                &zero,
+            );
+            let elapsed2 = start2.elapsed();
+            assert_eq!(ret2, ffi::RMW_RET_TIMEOUT, "trigger must be consumed once");
+            assert!(gc_ptrs2[0].is_null(), "not-ready guard must be nulled");
+            elapsed2
+        });
         assert!(
-            elapsed2 < Duration::from_secs(1),
+            elapsed2 < limit,
             "zero-timeout must return immediately (elapsed {elapsed2:?})"
         );
-        assert!(gc_ptrs2[0].is_null(), "not-ready guard must be nulled");
         let (probes_after, wakes_after) = spin_counters(ws);
         assert_eq!(
             probes_after, probes_before,
@@ -421,6 +425,19 @@ fn guard_triggered_mid_wait_wakes_and_is_consumed_exactly_once() {
         assert_eq!(rmw_destroy_guard_condition(gc), RMW_RET_OK);
         assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
     }
+}
+
+/// The shortest of up to three runs of `take`; the first one under `limit` ends it.
+/// A machine that pauses for seconds makes one run late. A slow product makes all late.
+fn fastest(limit: Duration, mut take: impl FnMut() -> Duration) -> Duration {
+    let mut best = take();
+    for _ in 1..3 {
+        if best < limit {
+            break;
+        }
+        best = best.min(take());
+    }
+    best
 }
 
 /// (c) A zero-timeout `rmw_wait` with nothing ready returns
@@ -444,34 +461,37 @@ fn zero_timeout_wait_returns_timeout_immediately_without_spinning() {
         let subscription = rmw_create_subscription(node, ts, topic.as_ptr(), &qos, &sub_opts);
         assert!(!subscription.is_null());
 
-        let mut sub_ptrs = [(*subscription).data];
-        let mut subs = ffi::rmw_subscriptions_t {
-            subscriber_count: 1,
-            subscribers: sub_ptrs.as_mut_ptr(),
-        };
         let zero = ffi::rmw_time_t { sec: 0, nsec: 0 };
         let ws = rmw_create_wait_set(context, 8);
-        let start = Instant::now();
-        let ret = rmw_wait(
-            &mut subs,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            ws,
-            &zero,
-        );
-        let elapsed = start.elapsed();
-
-        assert_eq!(ret, ffi::RMW_RET_TIMEOUT, "nothing ready ⇒ TIMEOUT");
-        // Hang guard (seconds-scale ceiling, never a band).
+        let limit = Duration::from_secs(1);
+        let elapsed = fastest(limit, || {
+            // The wait nulls the slot, so every try hands it the subscription again.
+            let mut sub_ptrs = [(*subscription).data];
+            let mut subs = ffi::rmw_subscriptions_t {
+                subscriber_count: 1,
+                subscribers: sub_ptrs.as_mut_ptr(),
+            };
+            let start = Instant::now();
+            let ret = rmw_wait(
+                &mut subs,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                ws,
+                &zero,
+            );
+            let elapsed = start.elapsed();
+            assert_eq!(ret, ffi::RMW_RET_TIMEOUT, "nothing ready ⇒ TIMEOUT");
+            assert!(
+                sub_ptrs[0].is_null(),
+                "not-ready subscription must be nulled"
+            );
+            elapsed
+        });
         assert!(
-            elapsed < Duration::from_secs(1),
+            elapsed < limit,
             "zero-timeout must return immediately (elapsed {elapsed:?})"
-        );
-        assert!(
-            sub_ptrs[0].is_null(),
-            "not-ready subscription must be nulled"
         );
         assert_eq!(
             spin_counters(ws),

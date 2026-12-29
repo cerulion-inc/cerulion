@@ -112,8 +112,7 @@ use std::collections::BTreeMap;
 use super::element_codec::{CanonicalBodyBuilder, ElementBodyError};
 use super::layout::{LayoutResolver, WireLayout};
 use super::nested_index::NestedIndex;
-use super::resolve::resolve_fixed_nested;
-use super::schema::{FieldType, MessageSchema};
+use super::{resolve_fixed_nested, FieldType, MessageSchema};
 use crate::shm_runtime::read_offset_entry;
 use crate::wire::WireHeader;
 
@@ -1703,7 +1702,7 @@ impl<'a> ComplexReader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codegen::schema::{FieldDef, FieldType, MessageSchema};
+    use crate::codegen::{FieldDef, FieldType, MessageSchema};
     use crate::codegen::{FrameValueKind, FrameWalker};
 
     // ---- schema fixtures --------------------------------------------------

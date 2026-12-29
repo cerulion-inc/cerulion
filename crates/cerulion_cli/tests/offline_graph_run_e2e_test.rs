@@ -235,6 +235,7 @@ fn account_verb_refuses_and_names_account_service_without_sign_in() {
             .current_dir(cwd.path())
             .env("CERULION_HOME", home.path())
             .env_remove("CERULION_LOGIN_GATE")
+            .env_remove("CERULION_TOKEN")
             .env_remove("CERULION_ACCOUNT_SERVICE")
             .stdin(Stdio::null());
         if let Some(url) = override_url {
@@ -250,7 +251,7 @@ fn account_verb_refuses_and_names_account_service_without_sign_in() {
         );
         assert!(stdout.is_empty(), "stdout={stdout}");
         let expected = format!(
-            "Error: This command requires the Cerulion account service ({expected_service}), and this machine has never signed in.\nRun `cerulion login` once in a terminal, or for automation point CERULION_HOME at a directory holding the state of a machine that did."
+            "Error: This command requires the Cerulion account service ({expected_service}), and this machine has never signed in.\nRun `cerulion login` once in a terminal, or for automation set CERULION_TOKEN (or point CERULION_HOME at a signed-in config directory)."
         );
         assert!(
             stderr.contains(&expected),

@@ -7,9 +7,7 @@
 // `schema_hash` the generated types STAMP matches the hash the replayer EXPECTS.
 // A hardcoded schema here could silently drift and surface as a replay
 // schema-drift refusal (exit 2). One yaml, one hash.
-use cerulion_core::codegen::{
-    generate_schema, resolve_fixed_nested, FieldDef, FieldType, MessageSchema,
-};
+use cerulion_codegen::{generate_schema, resolve_fixed_nested, FieldDef, FieldType, MessageSchema};
 use std::path::Path;
 
 fn main() {

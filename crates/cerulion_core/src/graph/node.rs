@@ -1795,6 +1795,11 @@ impl NodeContext {
         Arc::clone(&self.env_snapshot)
     }
 
+    /// Share the frozen run environment snapshot without holding a borrow on the context.
+    pub fn env_snapshot(&self) -> Arc<std::collections::HashMap<String, String>> {
+        Arc::clone(&self.env_snapshot)
+    }
+
     /// Create a context with explicit clock + signal + env snapshot.
     ///
     /// This is the canonical production

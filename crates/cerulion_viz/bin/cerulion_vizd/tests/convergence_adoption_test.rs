@@ -2198,7 +2198,7 @@ fn the_runs_handler_takes_no_state_lock_and_never_waits() {
          `DaemonState`, and both of its arms gather, so any acquisition here is held \
          across a gather the poll thread is waiting behind:\n{body}"
     );
-    for forbidden in ["loop", "while ", "ConvergenceWait"] {
+    for forbidden in ["loop", "while ", "ConvergenceWait", "sleep"] {
         assert!(
             !body.contains(forbidden),
             "`runs` contains `{forbidden}` — this handler gathers ONCE per arm and \
@@ -2207,25 +2207,6 @@ fn the_runs_handler_takes_no_state_lock_and_never_waits() {
              and let the client decide.\n\nbody:\n{body}"
         );
     }
-    // `sleep` is handled apart, and NOT dropped: this handler carries exactly one,
-    // the test-only local-arm delay, whose production value is `0`. So
-    // the guard is the STRONGER claim rather than an exemption — every `sleep` in
-    // the body must be GOVERNED by that injected span being non-zero, which a real
-    // wait (unconditional, or conditioned on anything else) cannot satisfy.
-    let sleeps = body.matches("sleep").count();
-    assert_eq!(
-        sleeps, 1,
-        "`runs` must carry exactly ONE `sleep` — the test-only injected local-arm \
-         delay. A second one is a wait, and a wait here is unreachable through \
-         viz_client's 5 s reply deadline:\n{body}"
-    );
-    let gate = governing_condition(body, "sleep");
-    assert!(
-        gate.contains("injected"),
-        "…and that `sleep` must be governed by the INJECTED delay (`0` in \
-         production — nothing in the daemon writes it), not by any other \
-         condition. Its gate reads `{gate}`:\n{body}"
-    );
     // ANTI-TAUTOLOGY: it really does run both arms (a body that did nothing would
     // satisfy every negative above).
     assert!(

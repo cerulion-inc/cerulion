@@ -67,7 +67,9 @@ cerulion graph validate sim
 
 `tools/fetch_assets.py` downloads each file that `assets.lock` names from its
 upstream repository at the pinned commit and keeps it only when its sha256
-matches. On a mismatch it deletes the file at that path and exits 1. It then
+matches. It validates the whole lock before changing anything. After that validation, a
+pinned file that does not match its digest is removed, and if its replacement
+cannot be fetched, verified or written the run exits 1. It then
 copies the URDF to `body/robot.urdf` and each mesh the URDF names to
 `body/assets/`, so a URDF loader opens `body/robot.urdf` as it is.
 
