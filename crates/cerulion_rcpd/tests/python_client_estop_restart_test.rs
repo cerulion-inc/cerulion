@@ -298,8 +298,14 @@ impl Graph {
 
 /// The reply reports success, and the only call the graph received is this
 /// estop: its reason and the `call_id` in the reply. A latch that was already
-/// closed cannot produce either.
-fn assert_this_estop_arrived(reply: &Value, calls: &[Value], reason: &str) {
+/// closed cannot produce either. Under RCP 2 the estop also carries the
+/// generation of the daemon's first stop.
+fn assert_this_estop_arrived(
+    reply: &Value,
+    calls: &[Value],
+    reason: &str,
+    stop_generation: Option<u64>,
+) {
     let answer = &reply["ok"];
     assert_eq!(answer["estopped"], true, "{reply}");
     assert_eq!(answer["graph_acknowledged"], true, "{reply}");
@@ -307,7 +313,11 @@ fn assert_this_estop_arrived(reply: &Value, calls: &[Value], reason: &str) {
         panic!("expected one call, got {calls:?}");
     };
     assert_eq!(call["tool"], ESTOP_TOOL);
-    assert_eq!(call["args"], json!({ "reason": reason }));
+    let mut args = json!({ "reason": reason });
+    if let Some(generation) = stop_generation {
+        args["stop_generation"] = json!(generation);
+    }
+    assert_eq!(call["args"], args);
     assert!(call["call_id"].is_u64());
     assert_eq!(call["call_id"], answer["call_id"]);
 }
@@ -330,7 +340,7 @@ fn estop_once_after_a_restart(path: &str, rcp: Option<&'static str>) {
     let reason = format!("halt through {path}");
     let (reply, calls) = graph.calls_during(|| client.send(json!({"do": path, "reason": reason})));
 
-    assert_this_estop_arrived(&reply, &calls, &reason);
+    assert_this_estop_arrived(&reply, &calls, &reason, starts_latched.then_some(1));
     assert!(reply["session"].is_string());
     assert_ne!(reply["session"], client.session, "a new session");
     if starts_latched {
@@ -375,7 +385,7 @@ fn a_python_estop_with_a_lease_the_daemon_rejects_latches_and_reaches_the_graph(
         let (reply, calls) =
             graph.calls_during(|| client.send(json!({"do": path, "reason": reason})));
 
-        assert_this_estop_arrived(&reply, &calls, &reason);
+        assert_this_estop_arrived(&reply, &calls, &reason, None);
         assert_eq!(read(&setup.latch_file()), format!("{reason}\n"));
         client.send(json!({"do": "clear_lease"}));
         assert_latched(&mut client);
