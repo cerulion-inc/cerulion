@@ -189,6 +189,60 @@ pub fn loaned_take_serves_copy(held_loans: usize, ceiling: usize) -> bool {
     held_loans.saturating_add(1) >= ceiling
 }
 
+/// The ROS 2 environment variable that opts a process into subscription
+/// loaned messages (`ROS_DISABLE_LOANED_MESSAGES=0`).
+///
+/// Subscription loans are offered ONLY when this variable is explicitly set to
+/// `"0"`, on every distro. Earlier ROS 2 distros (Foxy, Galactic, Humble with
+/// rcl < 5.3.6, Iron with rcl < 6.0.4) either lack this variable or default to
+/// taking loans even though their `rclcpp` returns each loan right after the
+/// callback (reusing kept messages under the node). Gating on an explicit `"0"`
+/// inside `rmw_cerulion` ensures no subscriber ever receives loaned takes it
+/// did not opt into.
+pub const ROS_DISABLE_LOANED_MESSAGES_ENV: &str = "ROS_DISABLE_LOANED_MESSAGES";
+
+/// Pure decision: has the user explicitly opted into subscription loans via
+/// `ROS_DISABLE_LOANED_MESSAGES=0`?
+///
+/// Returns `true` ONLY when `env_value` is `Some("0")`. Unset, empty, `"1"`,
+/// any other string, or non-UTF-8 bytes all return `false` (copying take).
+pub fn subscription_loans_opted_in(env_value: Option<&std::ffi::OsStr>) -> bool {
+    matches!(env_value.and_then(|v| v.to_str()), Some("0"))
+}
+
+/// Past this many loaned takes handed out on a subscription with ZERO returns
+/// ever observed, the subscription stops offering loans and switches to the
+/// copying take.
+///
+/// A node compiled against an `rclcpp` release before the loan-return fix
+/// (Jazzy < 28.1.23, Kilted < 29.5.12, Lyrical < 32.0.4, Rolling < 33.2.0) and
+/// run after a ROS update to a fixed release gets neither the old executor
+/// return nor the new compiled-in `shared_ptr` deleter return, so it never
+/// calls `rmw_return_loaned_message_from_subscription`.
+///
+/// Set to 128, above common `message_filters` caches and latest-N buffers
+/// (typically 10-100), so a correctly built retaining node always returns at
+/// least one loan before reaching this bound.
+pub const RMW_UNRETURNED_LOAN_DISABLE_THRESHOLD: usize = 128;
+
+/// Pure decision: should this subscription disable loaned takes because it has
+/// handed out more than [`RMW_UNRETURNED_LOAN_DISABLE_THRESHOLD`] loans with
+/// zero returns ever observed?
+///
+/// Once at least one return has been observed (`loans_returned > 0`), the node
+/// is proven to return loans and this detector never trips. Once already
+/// disabled (`already_disabled == true`), returns `false` so the transition
+/// and warning happen exactly once.
+pub fn should_disable_unreturned_loans(
+    loans_handed_out: usize,
+    loans_returned: usize,
+    already_disabled: bool,
+) -> bool {
+    !already_disabled
+        && loans_returned == 0
+        && loans_handed_out > RMW_UNRETURNED_LOAN_DISABLE_THRESHOLD
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -479,6 +533,83 @@ mod tests {
                 loaned_take_serves_copy(held, ceiling),
                 want,
                 "held={held} ceiling={ceiling}: {why}"
+            );
+        }
+    }
+
+    #[test]
+    fn subscription_loans_require_explicit_zero_env() {
+        use std::ffi::OsStr;
+        let oracle: &[(Option<&str>, bool, &str)] = &[
+            (None, false, "unset defaults to copying take"),
+            (Some(""), false, "empty string does not opt in"),
+            (Some("1"), false, "1 disables loans"),
+            (Some("0"), true, "exact 0 opts in"),
+            (Some("00"), false, "00 is not exact 0"),
+            (Some(" 0"), false, "leading whitespace is not exact 0"),
+            (Some("0 "), false, "trailing whitespace is not exact 0"),
+            (Some("false"), false, "false is not exact 0"),
+            (Some("true"), false, "true does not opt in"),
+        ];
+        for &(raw, want, why) in oracle {
+            assert_eq!(
+                subscription_loans_opted_in(raw.map(OsStr::new)),
+                want,
+                "raw={raw:?}: {why}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let non_utf8 = OsStr::from_bytes(&[0x30, 0xFF]);
+            assert!(
+                !subscription_loans_opted_in(Some(non_utf8)),
+                "non-UTF-8 bytes must not opt in"
+            );
+        }
+    }
+
+    #[test]
+    fn unreturned_loan_detector_trips_only_past_threshold_with_zero_returns() {
+        let bound = RMW_UNRETURNED_LOAN_DISABLE_THRESHOLD;
+        let oracle: &[(usize, usize, bool, bool, &str)] = &[
+            (0, 0, false, false, "no loans handed out"),
+            (1, 0, false, false, "one unreturned loan"),
+            (bound, 0, false, false, "exactly at bound is still allowed"),
+            (
+                bound + 1,
+                0,
+                false,
+                true,
+                "first loan past bound with zero returns trips",
+            ),
+            (
+                bound + 1,
+                0,
+                true,
+                false,
+                "already disabled does not trip a second time",
+            ),
+            (
+                bound + 1,
+                1,
+                false,
+                false,
+                "one observed return proves the node returns loans",
+            ),
+            (
+                usize::MAX,
+                1,
+                false,
+                false,
+                "many loans with at least one return never trips",
+            ),
+        ];
+        for &(handed, returned, disabled, want, why) in oracle {
+            assert_eq!(
+                should_disable_unreturned_loans(handed, returned, disabled),
+                want,
+                "handed={handed} returned={returned} disabled={disabled}: {why}"
             );
         }
     }

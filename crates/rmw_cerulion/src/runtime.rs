@@ -9,86 +9,16 @@
 //! (Principle #7: introspection output is reproducible).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-use cerulion_core::transport::rmw_graph_registry::RmwGraphWriter;
+use cerulion_core::transport::failure_regime_latch::{
+    lock_regime_latch, FailureRegimeLatch, RegimeDecision,
+};
+use cerulion_core::transport::rmw_graph_registry::{RmwGraphChangeWatcher, RmwGraphWriter};
 use cerulion_core::transport::{TransportConfig, TransportManager};
 
-/// A compact snapshot of an endpoint's QoS: what the caller REQUESTED,
-/// plus the queue depth Cerulion actually PROVISIONED for it.
-///
-/// The record carries BOTH depths, under names a call site cannot mix up
-/// by accident, because they are not the same number and reporting the
-/// wrong one is the defect this exists to close.
-/// A `TRANSIENT_LOCAL` publisher's depth is clamped
-/// and its subscriber queue ceiling raised; an rmw SUBSCRIPTION's
-/// requested depth is not applied to its queue at all. Echoing the
-/// REQUEST back through `rmw_get_{publishers,subscriptions}_info_by_topic`
-/// would report a number no transport ever provisioned, so that surface
-/// serves [`Self::provisioned_depth`] and a create whose request differs
-/// from what it got says so LOUDLY at create time, naming both numbers.
-///
-/// The other three axes are the values the caller REQUESTED —
-/// the six `*_get_actual_qos` getters (and with them the
-/// actual durability / reliability / history story) do not serve provisioned
-/// values; this record carries a provisioned value for the depth axis only.
-///
-/// Plain `u32`/`usize` (not the ffi `rmw_qos_*_policy_t` aliases) keep
-/// this module decoupled from the C bindings; the aliases are `c_uint`,
-/// so the values map through without a cast at the fill site.
-#[derive(Clone)]
-pub struct QosSnapshot {
-    /// `rmw_qos_reliability_policy_t` value, as REQUESTED.
-    pub reliability: u32,
-    /// `rmw_qos_durability_policy_t` value, as REQUESTED.
-    pub durability: u32,
-    /// `rmw_qos_history_policy_t` value, as REQUESTED.
-    pub history: u32,
-    /// The queue depth the caller ASKED for.
-    ///
-    /// NEVER served to a ROS query — it is kept so the create-time warn
-    /// can name both numbers.
-    pub requested_depth: usize,
-    /// The queue depth Cerulion actually PROVISIONED for this endpoint —
-    /// its RETENTION, the frames it really keeps:
-    ///
-    ///
-    /// - PUBLISHER: the clamped history. `TRANSIENT_LOCAL` (and
-    ///   BEST_AVAILABLE, which a publisher resolves to it) depth 1000 ⇒ 16,
-    ///   depth 5 ⇒ 5, and VOLATILE ⇒ 0 (it asks for no history of its
-    ///   own). NOT the topic's `subscriber_max_buffer_size` ceiling,
-    ///   which is a subscriber-SLOT budget rather than a depth anything
-    ///   retains — reporting it would make a depth-5 publisher claim 16.
-    /// - SUBSCRIPTION: the transport's default subscriber buffer, which IS
-    ///   that endpoint's own queue depth (an rmw subscription's requested
-    ///   depth is not applied).
-    ///
-    /// This is what `rmw_get_{publishers,subscriptions}_info_by_topic`
-    /// reports. `*_get_actual_qos` does not report it: that getter
-    /// answers a constant, not the `depth = history` rule.
-    pub provisioned_depth: usize,
-}
-
-/// One publisher or subscription endpoint on a topic, backing
-/// `rmw_get_{publishers,subscriptions}_info_by_topic`.
-///
-/// Process-LOCAL: only endpoints created in THIS process are recorded —
-/// cross-process endpoint discovery is not implemented
-/// (same limitation as the `nodes` map).
-#[derive(Clone)]
-pub struct EndpointRecord {
-    /// Owning node's name.
-    pub node_name: String,
-    /// Owning node's namespace.
-    pub node_namespace: String,
-    /// The topic's ROS graph type name ("pkg/msg/Name").
-    pub type_name: String,
-    /// Entity gid (== `rmw_get_gid_for_publisher` for a publisher).
-    pub endpoint_gid: [u8; 16],
-    /// QoS the endpoint was created with.
-    pub qos: QosSnapshot,
-}
+pub use cerulion_core::transport::rmw_graph_registry::{EndpointRecord, QosSnapshot};
 
 /// Entity registries for graph introspection. Keyed by Cerulion topic
 /// name; values carry the ROS-visible metadata.
@@ -201,6 +131,12 @@ pub struct Runtime {
     /// `None` in a replayed process, which answers from its own endpoints
     /// only. No port opens until the first `add` or `remove`.
     pub graph_registry: Option<RmwGraphWriter>,
+    /// Process-wide watcher on `/__cerulion/rmw_graph/change`: triggers every
+    /// local node's graph guard condition when a remote process adds or removes
+    /// an rmw endpoint. Started lazily on the first `rmw_create_node` when
+    /// cross-process graph access is allowed (`graph_registry.is_some()`);
+    /// remains `None` in replay mode.
+    pub graph_watcher: Mutex<Option<RmwGraphChangeWatcher>>,
 }
 
 /// Raw pointer to a live `PublisherData`.
@@ -349,6 +285,19 @@ pub fn notify_graph_change() {
     }
 }
 
+/// Retire this process's cross-process graph registry writer on final context
+/// shutdown: drops the writer's publisher port and notifies remote watchers so
+/// already-blocked listeners wake immediately even if endpoints were not
+/// individually destroyed before `rmw_shutdown`. Safe across subsequent
+/// `rmw_init` calls (the writer lazily re-opens on the next endpoint create).
+pub fn retire_graph_registry() {
+    if let Some(rt) = RUNTIME.get() {
+        if let Some(writer) = &rt.graph_registry {
+            writer.retire();
+        }
+    }
+}
+
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
 /// Install the crate's stderr tracing subscriber (idempotent).
@@ -409,6 +358,58 @@ impl Runtime {
         self.claim_scope(topic, self.topic_scope.excludes_input(topic))
     }
 
+    /// Start the cross-process graph-change watcher if this process allows
+    /// cross-process graph discovery and no watcher is running yet.
+    ///
+    /// Best-effort: a shared-memory open failure is flood-latched and retried
+    /// on the next node creation rather than failing `rmw_create_node`.
+    pub fn ensure_graph_watcher(&self) {
+        if self.graph_registry.is_none() {
+            return;
+        }
+        let mut slot = self.graph_watcher.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
+            return;
+        }
+        static WATCHER_FAILURES: Mutex<FailureRegimeLatch> = Mutex::new(FailureRegimeLatch::new());
+        match self.transport.watch_rmw_graph_changes(notify_graph_change) {
+            Ok(watcher) => {
+                *slot = Some(watcher);
+                if let Some(suppressed) = lock_regime_latch(&WATCHER_FAILURES).on_success() {
+                    tracing::info!(
+                        service = cerulion_core::transport::rmw_graph_registry::RMW_GRAPH_CHANGE_SERVICE_NAME,
+                        suppressed,
+                        "rmw graph change watcher recovered"
+                    );
+                }
+            }
+            Err(error) => {
+                let mut latch = lock_regime_latch(&WATCHER_FAILURES);
+                match latch.on_failure() {
+                    RegimeDecision::Loud => tracing::warn!(
+                        service = cerulion_core::transport::rmw_graph_registry::RMW_GRAPH_CHANGE_SERVICE_NAME,
+                        error = %error,
+                        "rmw graph change watcher failed to start; remote graph changes will \
+                         not wake blocked graph guard conditions until it recovers"
+                    ),
+                    RegimeDecision::StillFailing { total, suppressed } => tracing::warn!(
+                        service = cerulion_core::transport::rmw_graph_registry::RMW_GRAPH_CHANGE_SERVICE_NAME,
+                        error = %error,
+                        total_failures = total,
+                        suppressed,
+                        "rmw graph change watcher still failing to start"
+                    ),
+                    RegimeDecision::Suppressed { suppressed } => tracing::debug!(
+                        service = cerulion_core::transport::rmw_graph_registry::RMW_GRAPH_CHANGE_SERVICE_NAME,
+                        error = %error,
+                        suppressed,
+                        "rmw graph change watcher failed to start (suppressed repeat)"
+                    ),
+                }
+            }
+        }
+    }
+
     // hot-path-alloc-ok-fn: cold endpoint creation, never publish or take.
     fn claim_scope(&self, topic: &str, excluded: bool) -> cerulion_core::TransportResult<()> {
         if !excluded {
@@ -438,13 +439,6 @@ pub fn runtime() -> Result<&'static Runtime, String> {
     // the transport constructor below keeps that ceiling.
     #[cfg(unix)]
     cerulion_core::fd_limit::raise_open_file_limit_for_embedding_host();
-    let transport = TransportManager::init(TransportConfig {
-        node_name: format!("rmw_cerulion_{}", std::process::id()),
-        ..Default::default()
-    })
-    .or_else(|_| TransportManager::get())
-    .map_err(|e| format!("transport init failed: {e}"))?;
-
     let topic_scope = cerulion_core::transport::egress_scope::RunTopicScope::from_values(
         std::env::var("CERULION_NETWORK").ok().as_deref(),
         std::env::var(cerulion_core::transport::egress_scope::RUN_SCOPE_ENV)
@@ -452,6 +446,26 @@ pub fn runtime() -> Result<&'static Runtime, String> {
             .as_deref(),
     )
     .map_err(|error| error.to_string())?;
+    let transport_config = TransportConfig {
+        node_name: format!("rmw_cerulion_{}", std::process::id()),
+        ..Default::default()
+    };
+    let transport = if crate::replay::is_replay() {
+        let (transport, slot) =
+            cerulion_core::resim_slots::init_process_resim_transport(transport_config)
+                .map_err(|e| format!("replay transport init failed: {e}"))?;
+        let prefix = transport.iox_config().global.prefix.to_string();
+        tracing::info!(
+            slot,
+            prefix = %prefix,
+            "rmw_cerulion replay running on private shared-memory namespace"
+        );
+        transport
+    } else {
+        TransportManager::init(transport_config)
+            .or_else(|_| TransportManager::get())
+            .map_err(|e| format!("transport init failed: {e}"))?
+    };
     let graph_registry =
         crate::replay::cross_process_graph_allowed().then(|| transport.open_rmw_graph_writer());
     let rt = Runtime {
@@ -465,6 +479,7 @@ pub fn runtime() -> Result<&'static Runtime, String> {
         last_pump_ms: AtomicU64::new(0),
         started: std::time::Instant::now(),
         graph_registry,
+        graph_watcher: Mutex::new(None),
     };
     // Two threads racing rmw_init: first one wins; both get the same
     // singleton (TransportManager::init is itself OnceLock-backed).
@@ -555,6 +570,18 @@ impl std::error::Error for RosNameError {}
 /// for a name not starting with `/`; [`RosNameError::EmptySegment`] for a
 /// lone `/`, a trailing `/`, or a `//` inside.
 pub fn ros_topic_to_cerulion(ros_name: &str) -> Result<String, RosNameError> {
+    validate_ros_topic(ros_name).map(str::to_string)
+}
+
+/// Validate a fully-qualified ROS topic or service name without allocating.
+/// See [`ros_topic_to_cerulion`] for the full naming contract.
+///
+/// # Errors
+///
+/// [`RosNameError::Empty`] for an empty name; [`RosNameError::NoLeadingSlash`]
+/// for a name not starting with `/`; [`RosNameError::EmptySegment`] for a
+/// lone `/`, a trailing `/`, or a `//` inside.
+pub fn validate_ros_topic(ros_name: &str) -> Result<&str, RosNameError> {
     if ros_name.is_empty() {
         return Err(RosNameError::Empty);
     }
@@ -566,55 +593,168 @@ pub fn ros_topic_to_cerulion(ros_name: &str) -> Result<String, RosNameError> {
     if segments.split('/').any(str::is_empty) {
         return Err(RosNameError::EmptySegment);
     }
-    Ok(ros_name.to_string())
+    Ok(ros_name)
 }
 
 /// Guard condition state: a flag the waitset probes, set by
-/// `rmw_trigger_guard_condition` from any thread — plus
-/// an fd doorbell so a trigger can WAKE a waiter parked in the
-/// event-driven `rmw_wait` (Linux: eventfd; other unix: pipe).
+/// `rmw_trigger_guard_condition` from any thread, plus the list of wait
+/// sets currently blocked on it.
 ///
-/// The FLAG is the truth; the doorbell is only WHEN to look. `trigger`
-/// stores the flag BEFORE ringing, so a waiter that drains the ring and
-/// then probes the flag never loses a trigger (drain-then-probe is
-/// race-free by that ordering), and a doorbell-less guard (creation
-/// failure — warned loudly, never fatal) still works: a parked waiter
-/// notices the flag at its ≤`PUMP_INTERVAL_MS` (20ms) block cap instead
-/// of instantly.
+/// The FLAG is the truth; a wake is only WHEN to look. A wait set owns ONE
+/// wake channel (Linux: eventfd; other unix: pipe), created on its first
+/// blocking wait that has a guard condition. Before it blocks, the wait
+/// registers that channel on every attached guard, then reads every flag
+/// again; when the call ends it unregisters. `trigger` stores the flag
+/// BEFORE it locks the list, and a wait registers under the same lock
+/// BEFORE it reads the flag, so either the wait sees the flag or the
+/// trigger sees the wait and rings its channel.
+///
+/// A wait set whose channel could not be created (fd exhaustion, warned
+/// once per wait set, never fatal) still works: its blocked wait notices
+/// the flag at its <=`PUMP_INTERVAL_MS` (20ms) block cap instead of
+/// instantly.
 pub struct GuardConditionState {
+    /// The flag and the waiter list, in one `Arc`. A wait that registers
+    /// keeps its own clone, so registering, reading the flag for the
+    /// recheck and the missed-wake counter, and leaving the list go
+    /// through that clone. The readiness probe still reads the guard
+    /// through the raw pointer in the wait's guard array, as on main.
+    /// Poison is
+    /// recovered with `into_inner`: the list holds plain `Arc`s and is never
+    /// left half-updated.
+    pub(crate) shared: Arc<GuardShared>,
+}
+
+/// One guard condition's flag and the wait sets blocked on it.
+pub struct GuardShared {
     pub triggered: AtomicBool,
-    /// `None` only when doorbell creation failed at guard creation
-    /// (fd exhaustion) — the degrade documented above.
-    pub doorbell: Option<cerulion_core::wake::Doorbell>,
+    pub(crate) pending_rings: AtomicUsize,
+    pub(crate) waiters: Mutex<Vec<GuardWaiter>>,
+}
+
+impl GuardShared {
+    /// Wait-set registrations currently on this guard (test builds only).
+    #[cfg(feature = "test-seams")]
+    pub fn waiter_count(&self) -> usize {
+        self.waiters.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+impl std::ops::Deref for GuardConditionState {
+    type Target = GuardShared;
+
+    fn deref(&self) -> &GuardShared {
+        &self.shared
+    }
+}
+
+/// One registration: the blocked wait set's wake channel, tagged with the
+/// registration's unique id so a wait removes exactly its own entries.
+#[derive(Clone)]
+pub(crate) struct GuardWaiter {
+    pub(crate) id: u64,
+    pub(crate) wake: Arc<cerulion_core::wake::Doorbell>,
+}
+
+static NEXT_GUARD_WAITER_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_guard_waiter_id() -> u64 {
+    NEXT_GUARD_WAITER_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Waits whose block ran out the full 20 ms cap and whose attached guards
+/// then held a triggered flag: a wake that was missed. Expected 0.
+pub(crate) static GUARD_WAKE_CAP_MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// Record one missed wake (see [`GUARD_WAKE_CAP_MISSES`]).
+pub(crate) fn note_guard_wake_cap_miss() {
+    GUARD_WAKE_CAP_MISSES.fetch_add(1, Ordering::Relaxed);
 }
 
 impl GuardConditionState {
+    /// Clone of this guard's shared flag (`test-seams` builds only), so a
+    /// test seam can set the flag without dereferencing a raw pointer.
+    #[cfg(feature = "test-seams")]
+    pub fn shared_clone(&self) -> Arc<GuardShared> {
+        Arc::clone(&self.shared)
+    }
+
     pub fn new() -> Self {
-        let doorbell = match cerulion_core::wake::Doorbell::new() {
-            Ok(d) => Some(d),
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "guard-condition doorbell creation failed — triggers on this \
-                     guard will wake a blocked rmw_wait at its 20ms pump cap \
-                     instead of immediately (check the process fd limit)"
-                );
-                None
-            }
-        };
         Self {
-            triggered: AtomicBool::new(false),
-            doorbell,
+            shared: Arc::new(GuardShared {
+                triggered: AtomicBool::new(false),
+                pending_rings: AtomicUsize::new(0),
+                waiters: Mutex::new(Vec::new()),
+            }),
         }
     }
 
-    /// Trigger the guard: flag first (the truth), then ring (the wake) —
-    /// see the type docs for why that order is load-bearing.
+    /// Trigger the guard: flag first (the truth), then ring every wait set
+    /// registered on it, ringing under the list lock so a channel that a
+    /// wait set closed or whose fd number was reused is never rung (a wait
+    /// unregisters under the same lock before its channel can close). The
+    /// lock is always taken, even when the list looks empty.
+    ///
+    /// Not safe to call from a raw signal handler: it takes a mutex and,
+    /// on the first allocation of the list, the allocator lock. rclcpp and
+    /// rclpy on Humble and Jazzy trigger guards from a deferred thread,
+    /// not from the signal handler itself.
     pub fn trigger(&self) {
-        self.triggered.store(true, Ordering::Release);
-        if let Some(d) = &self.doorbell {
-            d.ring();
+        struct PendingRingGuard<'a>(&'a AtomicUsize);
+        impl Drop for PendingRingGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Release);
+            }
         }
+        self.pending_rings.fetch_add(1, Ordering::AcqRel);
+        let _pending = PendingRingGuard(&self.pending_rings);
+        self.triggered.store(true, Ordering::Release);
+        #[cfg(test)]
+        maybe_pause_guard_trigger_before_ring();
+        {
+            let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            for w in waiters.iter() {
+                w.wake.ring();
+            }
+        }
+        drop(_pending);
+        crate::replay::on_guard_trigger();
+    }
+}
+
+#[cfg(test)]
+static GUARD_TRIGGER_BEFORE_RING_HOOK: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) struct GuardTriggerBeforeRingGuard;
+
+#[cfg(test)]
+impl GuardTriggerBeforeRingGuard {
+    pub(crate) fn arm(hook: impl FnOnce() + Send + 'static) -> Self {
+        *GUARD_TRIGGER_BEFORE_RING_HOOK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for GuardTriggerBeforeRingGuard {
+    fn drop(&mut self) {
+        *GUARD_TRIGGER_BEFORE_RING_HOOK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+#[cfg(test)]
+fn maybe_pause_guard_trigger_before_ring() {
+    let hook = GUARD_TRIGGER_BEFORE_RING_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(hook) = hook {
+        hook();
     }
 }
 
@@ -750,12 +890,19 @@ pub struct OrphanedLoan {
 pub struct PublisherData {
     pub topic: String,
     pub type_name: String,
+    /// Resolved concrete reliability policy (`RELIABLE` or `BEST_EFFORT`),
+    /// shared by `rmw_publisher_get_actual_qos`, endpoint introspection, and
+    /// `rmw_publisher_wait_for_all_acked`.
+    pub reliability: u32,
     pub bridge: Arc<crate::bridge::AnyBridge>,
     pub inner: Mutex<PublisherInner>,
     /// Publisher gid: the iceoryx2 port id, which every sample the port
     /// sends carries as its origin ([`crate::gid::publisher_gid`]).
     pub gid: [u8; 16],
     pub sequence: AtomicU64,
+    /// Writer retirement epoch in which this publisher was registered on the
+    /// cross-process graph registry (`0` when not registered or in replay).
+    pub graph_registry_epoch: AtomicU64,
     /// Flood-suppressed loudness + an unconditional counter for
     /// serialized frames REJECTED by `rmw_publish_serialized_message`
     /// because their buffer cannot hold a wire header.
@@ -790,6 +937,12 @@ pub struct PublisherData {
     /// [`Self::borrow_degrade_count`]. Recovered by the owner thread's
     /// self-heal sweep.
     pub wrong_thread_returns:
+        Mutex<cerulion_core::transport::failure_regime_latch::FailureRegimeLatch>,
+    /// Publishes refused because the frame is larger than this publisher's
+    /// slice ceiling, plain and serialized alike: flood-suppressed loudness
+    /// plus an unconditional counter. Never closed by a success, because
+    /// the limit is fixed for the publisher's life.
+    pub over_ceiling_refusals:
         Mutex<cerulion_core::transport::failure_regime_latch::FailureRegimeLatch>,
     /// Windowed publishes whose every forgeable member
     /// adopted (fully zero-copy). Principle #3 — with
@@ -943,6 +1096,16 @@ pub struct SubscriptionInner {
     /// adopted take — the all-or-nothing rollback ledger (see
     /// `adopt_ranges`).
     pub adopt_registered: Vec<(usize, usize)>,
+    /// Total loaned takes handed out on this subscription (zero-copy and
+    /// copied takes alike), used to detect a node built against an older
+    /// `rclcpp` whose deleter never returns loans.
+    pub loans_handed_out: usize,
+    /// Total loaned takes returned via
+    /// `rmw_return_loaned_message_from_subscription` on this subscription.
+    pub loans_returned: usize,
+    /// True once the unreturned-loan detector has disabled subscription loans
+    /// (`can_loan_messages = false`) and emitted its one warning.
+    pub loans_disabled_unreturned: bool,
 }
 
 /// One outstanding loaned take.
@@ -1031,6 +1194,14 @@ pub struct TakeShadow {
     /// recycled — the next forge would otherwise overwrite the header and
     /// leak the buffer.
     tainted: bool,
+    /// `(start_addr, tagged_cookie)` pairs currently registered with the heap
+    /// hook for this shadow's forged sequences. Pre-reserved to the type's
+    /// forgeable-member count at shadow build so steady-state loaned takes do
+    /// zero heap allocations, and withdrawn unconditionally in `unforge` and
+    /// `Drop` before the SHM sample is released.
+    registered_ranges: Vec<(usize, usize)>,
+    /// The heap-hook API used to register `registered_ranges`, if any.
+    hook_api: Option<crate::heaphook::HookApi>,
 }
 
 // SAFETY: the shadow's bytes are reached only under the subscription's
@@ -1053,6 +1224,8 @@ impl TakeShadow {
             bridge: Arc::clone(bridge),
             forged: 0,
             tainted: false,
+            registered_ranges: Vec::with_capacity(bridge.forged_sequence_count()),
+            hook_api: None,
         })
     }
 
@@ -1069,9 +1242,42 @@ impl TakeShadow {
         self.tainted |= outcome.below_floor > 0;
     }
 
+    /// Record one heap-hook segment registration owned by this shadow.
+    pub(crate) fn record_registered_range(
+        &mut self,
+        api: crate::heaphook::HookApi,
+        start: usize,
+        cookie: usize,
+    ) {
+        self.hook_api = Some(api);
+        self.registered_ranges.push((start, cookie));
+    }
+
+    /// Withdraw every heap-hook segment registration owned by this shadow
+    /// (idempotent). Reclaims the tagged `Arc<LoanedRangeTag>` cookie for each
+    /// registration that `unregister_segment` successfully removed.
+    pub(crate) fn withdraw_registered_ranges(&mut self) {
+        let Some(api) = self.hook_api.take() else {
+            self.registered_ranges.clear();
+            return;
+        };
+        for (start, cookie) in self.registered_ranges.drain(..) {
+            // SAFETY: `start` was registered with `api.register_segment` for
+            // this shadow and has not yet been withdrawn.
+            let rc = unsafe { (api.unregister_segment)(start as *mut std::os::raw::c_void) };
+            if rc == crate::heaphook::RC_OK {
+                // SAFETY: `unregister_segment` removed the range without firing
+                // the callback, so this side still owns the cookie's Arc clone.
+                unsafe { crate::adopt_take::reclaim_loaned_range_cookie(cookie) };
+            }
+        }
+    }
+
     /// Re-point every currently-forged member at nothing (idempotent; the
-    /// mask is cleared so a second call is a no-op).
+    /// mask is cleared so a second call is a no-op). Withdraws any heap-hook
+    /// range registrations first.
     pub(crate) fn unforge(&mut self) {
+        self.withdraw_registered_ranges();
         // SAFETY: `ptr` came from this bridge's `new_shadow`.
         unsafe { self.bridge.unforge(self.ptr.as_ptr(), self.forged) }
         self.forged = 0;
@@ -1086,6 +1292,7 @@ impl TakeShadow {
 
 impl Drop for TakeShadow {
     fn drop(&mut self) {
+        self.withdraw_registered_ranges();
         // SAFETY: `ptr` came from this bridge's `new_shadow` and is not used
         // after this. `destroy_shadow` un-forges the mask before `fini`, so
         // the destructor frees copies only, never a shared-memory address.
@@ -1171,12 +1378,16 @@ impl TakeShadowPool {
 pub struct SubscriptionData {
     pub topic: String,
     pub type_name: String,
+    pub provisioned_depth: usize,
     pub bridge: Arc<crate::bridge::AnyBridge>,
     pub inner: Mutex<SubscriptionInner>,
     /// Entity gid ([`crate::gid`]): the endpoint id reported by
     /// `rmw_get_subscriptions_info_by_topic` and the key the graph
     /// registry deregisters by on destroy.
     pub gid: [u8; 16],
+    /// Writer retirement epoch in which this subscription was registered on the
+    /// cross-process graph registry (`0` when not registered or in replay).
+    pub graph_registry_epoch: AtomicU64,
     /// Flood-suppressed loudness for a frame that passes the
     /// schema-hash gate but that the bridge cannot DECODE. Without the latch
     /// such a frame would drop silently (no log, no counter),
@@ -1214,12 +1425,26 @@ pub struct SubscriptionData {
     /// refusal regime, and it recovers on the first take served zero-copy
     /// with no copy outstanding.
     pub loan_copies: Mutex<cerulion_core::transport::failure_regime_latch::FailureRegimeLatch>,
+    /// Forged loaned take: flood-suppressed loudness + an unconditional counter
+    /// for forged loaned takes that fell back to a private copy because heap
+    /// hook registration failed or the release callback could not be installed
+    /// (`loan_refusal_latch::report_loan_hook_fallback`).
+    pub loan_hook_fallbacks:
+        Mutex<cerulion_core::transport::failure_regime_latch::FailureRegimeLatch>,
     /// Adopt-take (`--adopt-take`): `Some` iff the env gate
     /// was armed at CREATE, the heap-hook grant was constructible, AND the
     /// type carries at least one forgeable sequence — the witness plus the
     /// `Arc`-shared counters and the adopt borrow budget. `None` keeps the
     /// plain copying take in place (see `crate::adopt_take`).
     pub adopt: Option<crate::adopt_take::AdoptTakeState>,
+    /// Pre-formatted topic tag carried by loaned-take forged range cookies so
+    /// a `free()` inside a loaned range can report the topic and abort with
+    /// zero allocations.
+    pub loaned_topic_tag: Arc<crate::adopt_take::LoanedRangeTag>,
+    /// Whether `rmw_create_subscription` initially offered subscription loans
+    /// (`can_loan_messages = true`). Used when restoring `can_loan_messages`
+    /// after a large-cache consumer returns its first loan past the threshold.
+    pub loans_offered_at_create: bool,
 }
 
 impl SubscriptionData {
@@ -1237,6 +1462,14 @@ impl SubscriptionData {
     /// [`PublisherData::malformed_header_reject_count`]).
     pub fn loan_refusal_count(&self) -> u64 {
         cerulion_core::transport::failure_regime_latch::lock_regime_latch(&self.loan_refusals)
+            .total_failures()
+    }
+
+    /// Unconditional running total of forged loaned takes that fell back to a
+    /// private copy due to heap-hook registration or callback-install failure
+    /// (independent of log level, never reset by recovery).
+    pub fn loan_hook_fallback_count(&self) -> u64 {
+        cerulion_core::transport::failure_regime_latch::lock_regime_latch(&self.loan_hook_fallbacks)
             .total_failures()
     }
 

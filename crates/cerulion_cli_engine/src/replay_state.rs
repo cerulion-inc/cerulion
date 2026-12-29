@@ -19,19 +19,9 @@
 //!
 //! Two shapes cannot be read and are named instead of worked around:
 //!
-//! - **`rings_declared > 1`.** From state record format version 1 a state
-//!   record carries its producer's RANK, and the coverage manifest carries the
-//!   ring to rank join, so a bag of that format does say which ring a record
-//!   came from. What is still rankless is this READER: its
-//!   index table is keyed by `node_idx` alone, and [`StateAssembler`] groups
-//!   parts by `(run_id, step, node_idx)`, which carries no rank either. Every
-//!   ring numbers its own nodes from 0, so with two declared rings two
-//!   producers' `node_idx = 0` records would collide inside the assembler
-//!   before the manifest's join could be consulted at all. Refusing is an OVER
-//!   refusal and never a wrong answer; guessing would apply one node's recorded
-//!   state to a DIFFERENT node and then report a confident divergence about it.
-//!   Teaching the reader to carry the rank through is a read side change of its
-//!   own, so the remedy today is a recording of a single rank.
+//! - **Ambiguous rank mapping.** Multi-ring inspection needs a unique rank
+//!   per ring. Each rank has an independent assembler and node index table.
+//!   The execution planner still accepts only single-ring checkpoints.
 //! - **Several runs' anchors at the resume step.** A machine-wide recording
 //!   legitimately carries more than one run, and picking one is picking which
 //!   execution the verdict is about. `plan_restore` takes the run as an INPUT
@@ -59,6 +49,8 @@ use cerulion_core::state_ring::{StateAnchorEvent, StateAssembler};
 /// and is what every existing bag produces.
 #[derive(Debug, Default)]
 pub struct BagAnchors {
+    /// Worker that owns each indexed node in the coverage manifest.
+    pub node_ranks: BTreeMap<String, u32>,
     /// One fact per (run, step, node) the bag's state records describe.
     pub facts: Vec<AnchorFact>,
     /// The reassembled anchor payloads, keyed `(run_id, step)` then node id.
@@ -149,7 +141,7 @@ const fn manifest_roster(from_a_capture: bool) -> RankRoster {
 /// the vocabulary for it.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AnchorReadRefusal {
-    /// The bag declares more than one state ring, so `node_idx` is ambiguous.
+    /// The ring join is ambiguous or the caller requires a single checkpoint stream.
     ///
     /// The rank clause is a property of the FORMAT, and the version in it is a
     /// literal 1 rather than `STATE_RECORD_FORMAT_VERSION`: rank arrived on the
@@ -174,12 +166,8 @@ pub enum AnchorReadRefusal {
         "this {} drained {rings} state rings{}. From state record format version 1 a state \
          record carries its producer's rank and the coverage manifest carries the ring to rank \
          join, so a bag of that format does say which ring each record came from; {}. \
-         What is rankless in either case is this READER: its index table is keyed by node index \
-         alone, and its assembler groups parts by run, step and node index, and neither of those \
-         keys carries a rank. Every ring numbers its own nodes from 0, so two producers' first \
-         nodes would collide before any join could be consulted, and applying one node's recorded \
-         state to another would produce a confident divergence report about an execution that \
-         never happened. {}",
+         Inspection needs a unique rank for each ring and a unique node for each rank and \
+         index. Replay cannot resume several checkpoint streams. {}",
         bag_noun(*from_a_capture),
         render_rank_hole(ranks_missing, manifest_roster(*from_a_capture)),
         match state_record_format {
@@ -194,7 +182,7 @@ pub enum AnchorReadRefusal {
             ),
         },
         if *from_a_capture {
-            "Fix: capture a single-process run to get a resimmable bag"
+            cerulion_core::flashback::resim::MULTI_RING_ADVICE
         } else {
             "Fix: replay a recording of a single rank (`cerulion graph run --record \
              --single-process`)"
@@ -234,6 +222,13 @@ pub enum AnchorReadRefusal {
         /// none. It is also where the authoritative sentence lives, so the
         /// clause can send an operator to a file this very bag holds.
         from_a_capture: bool,
+    },
+
+    /// The trace cannot corroborate the state manifest's ownership claims.
+    #[error("cannot verify checkpoint ownership: {detail}. Use a bag with consistent state and trace manifests")]
+    TraceOwnership {
+        /// The unreadable manifest or conflicting worker and node.
+        detail: String,
     },
 
     /// The anchors at the resume step belong to more than one run.
@@ -354,10 +349,8 @@ pub enum AnchorReadRefusal {
 /// assumption — is that every field a newer manifest could change the meaning
 /// of lands on a REFUSAL rather than a confident restore:
 ///
-/// - `rings_declared` gates [`AnchorReadRefusal::MultiRingAmbiguous`]. A v2 that
-///   RELAXES multi-ring (by keying this reader on the rank its records already
-///   carry, which is the residual that refusal itself names) makes this build
-///   refuse a bag a newer one could read. Over-refusal, never a wrong answer.
+/// - Every indexed ring must resolve to a unique producer for multi-ring inspection.
+///   The resume planner still rejects more than one state ring.
 /// - `attached_mid_run` selects the assembler mode, and BOTH readings of it
 ///   refuse: armed-on-a-from-start eats the head and reports the node uncovered,
 ///   passthrough-on-a-mid-run reports the headless tail `Torn`. The discriminator
@@ -519,20 +512,86 @@ pub fn read_state_arm(reader: &BagReader) -> Option<cerulion_bagd::StateArmCover
     coverage.and_then(|c| c.armed)
 }
 
-/// The `node_idx → node id` table the manifest states, and how many rings it
-/// was drawn from.
-///
-/// A node whose `node_idx` the manifest does not carry (a writer that predates
-/// the field) simply has no entry, which makes its records unattributable — the
-/// correct reading, since the index really is absent rather than zero.
-fn index_table(coverage: &StateCoverage) -> BTreeMap<u32, String> {
+fn index_table(coverage: &StateCoverage) -> Option<BTreeMap<(u32, u32), String>> {
+    let ranks = &coverage.ring_ranks;
+    // A capture with an armed state plane but no retained checkpoint has
+    // no contributing rings, even when several were declared.
+    if ranks.is_empty() && coverage.records == 0 && coverage.nodes.is_empty() {
+        return Some(BTreeMap::new());
+    }
+    let legacy = ranks.is_empty() && coverage.rings_declared <= 1;
+    // The declared count excludes discovered rings. Check the join itself.
+    if ranks.values().collect::<BTreeSet<_>>().len() != ranks.len() {
+        return None;
+    }
     let mut table = BTreeMap::new();
     for (node_id, node) in &coverage.nodes {
         if let Some(idx) = node.node_idx {
-            table.insert(idx, node_id.clone());
+            let rank = if legacy { 0 } else { *ranks.get(&node.ring)? };
+            if table.insert((rank, idx), node_id.clone()).is_some() {
+                return None;
+            }
         }
     }
-    table
+    Some(table)
+}
+
+/// Trace manifests can contradict the state join, never supply a missing one.
+/// With an explicit ring mapping the worker shares one ordered list between
+/// both rings. A legacy single ring has its own state indices.
+fn check_trace_owners(
+    reader: &BagReader,
+    table: &BTreeMap<(u32, u32), String>,
+    mapped: bool,
+) -> Result<(), AnchorReadRefusal> {
+    use crate::replay_cmd::{
+        TraceManifest, DEPARTURE_RING_RANK, TRACE_MANIFEST_PREFIX, TRACE_MANIFEST_SUFFIX,
+    };
+    let refusal = |detail| AnchorReadRefusal::TraceOwnership { detail };
+    let mut trace_lengths = BTreeMap::new();
+    let mut owners = BTreeMap::new();
+    for a in reader.attachments().map_err(|e| refusal(e.to_string()))? {
+        let Some(id) = a
+            .name
+            .strip_prefix(TRACE_MANIFEST_PREFIX)
+            .and_then(|name| name.strip_suffix(TRACE_MANIFEST_SUFFIX))
+        else {
+            continue;
+        };
+        let rank = id
+            .parse::<u32>()
+            .map_err(|_| refusal(format!("invalid worker rank in {}", a.name)))?;
+        if rank == DEPARTURE_RING_RANK {
+            continue;
+        }
+        let trace: TraceManifest = serde_json::from_slice(&a.data)
+            .map_err(|e| refusal(format!("invalid trace manifest for rank {rank}: {e}")))?;
+        if trace_lengths.insert(rank, trace.node_ids.len()).is_some() {
+            return Err(refusal(format!("duplicate trace manifest for rank {rank}")));
+        }
+        for (index, node) in trace.node_ids.into_iter().enumerate() {
+            if owners.insert(node, (rank, index)).is_some() {
+                return Err(refusal(format!(
+                    "duplicate trace node at rank {rank} index {index}"
+                )));
+            }
+        }
+    }
+    for (&(rank, index), node) in table {
+        let index = index as usize;
+        let conflict = match owners.get(node) {
+            Some(&(worker, slot)) => worker != rank || (mapped && slot != index),
+            // An extra checkpoint (for example, a stopped node absent from
+            // the graph) is unused unless the trace assigns its slot elsewhere.
+            None => mapped && trace_lengths.get(&rank).is_some_and(|&len| index < len),
+        };
+        if conflict {
+            return Err(refusal(format!(
+                "the trace disagrees with state node `{node}` at rank {rank} index {index}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The `__cerulion/flashback.json` attachment a Flashback CAPTURE carries.
@@ -577,7 +636,7 @@ const FLASHBACK_MANIFEST_ATTACHMENT: &str = "__cerulion/flashback.json";
 /// reader already answers this way for the same reason: its
 /// `FlashbackReading::IndexUnreadable` is documented as "NOT evidence that
 /// none exists".
-fn is_flashback_capture(reader: &BagReader) -> bool {
+pub(crate) fn is_flashback_capture(reader: &BagReader) -> bool {
     !matches!(reader.attachment(FLASHBACK_MANIFEST_ATTACHMENT), Ok(None))
 }
 
@@ -633,14 +692,22 @@ fn mixed_capture_identities(reader: &BagReader) -> Option<Vec<(u64, Vec<u32>)>> 
     Some(by_capture.into_iter().collect())
 }
 
-/// Read every anchor a bag carries.
-///
-/// The record stream is the bag's `__cerulion/state` channel in file order —
-/// which is the ring order the recorder wrote, so it is exactly what
-/// [`StateAssembler`] expects. Records from several nodes interleave (the bag
-/// merges every worker rank's), and the assembler keys by
-/// `(run_id, step, node_idx)`, so they reassemble independently.
+/// Read every attributable anchor without authorizing a resume.
 pub fn read_bag_anchors(reader: &BagReader) -> Result<BagAnchors, AnchorReadRefusal> {
+    read_anchors(reader, AnchorUse::Inspect)
+}
+
+pub(crate) fn read_resume_anchors(reader: &BagReader) -> Result<BagAnchors, AnchorReadRefusal> {
+    read_anchors(reader, AnchorUse::Resume)
+}
+
+#[derive(Clone, Copy)]
+enum AnchorUse {
+    Inspect,
+    Resume,
+}
+
+fn read_anchors(reader: &BagReader, purpose: AnchorUse) -> Result<BagAnchors, AnchorReadRefusal> {
     let Some(coverage) = read_state_coverage(reader) else {
         // No manifest: either a pre-anchor bag (the overwhelming majority) or
         // one whose manifest could not be read (already warned above). Either
@@ -649,26 +716,17 @@ pub fn read_bag_anchors(reader: &BagReader) -> Result<BagAnchors, AnchorReadRefu
         // ordinary bag into a noisy no-op.
         return Ok(BagAnchors::default());
     };
-    // The ambiguity refusal comes FIRST: it is a property of the manifest, so
-    // it must not depend on whether this particular bag happened to hold any
-    // records at the resume step (a recording that declares two rings is
-    // unreadable whether or not the walk finds anything).
-    if coverage.rings_declared > 1 {
-        return Err(AnchorReadRefusal::MultiRingAmbiguous {
-            rings: coverage.rings_declared,
-            state_record_format: coverage.state_record_format_version,
-            // Read off the SAME manifest the ring count is, which is what
-            // bounds the claim: this refusal can only ever name the hole THIS
-            // BAG witnessed. A capture witnessed none, because
-            // `StateCoverage::for_capture` walks no rank space and writes the
-            // roster empty, so the flag beside it carries that fact into the
-            // sentence rather than leaving an empty roster to read as "no
-            // hole". The recorder's own sweep is the authority there, and a
-            // capture stores it as `resimmable_reason`.
-            ranks_missing: coverage.ranks_missing.clone(),
-            from_a_capture: is_flashback_capture(reader),
-        });
+    let streams = coverage.rings_declared.max(coverage.ring_ranks.len());
+    let ambiguous = || AnchorReadRefusal::MultiRingAmbiguous {
+        rings: streams,
+        state_record_format: coverage.state_record_format_version,
+        ranks_missing: coverage.ranks_missing.clone(),
+        from_a_capture: is_flashback_capture(reader),
+    };
+    if matches!(purpose, AnchorUse::Resume) && streams > 1 {
+        return Err(ambiguous());
     }
+    let table = index_table(&coverage).ok_or_else(ambiguous)?;
     // The version gate, BOTH WAYS, and it lives HERE rather than in the parse.
     //
     // A state record carries no version of its own before format version 1 and
@@ -690,7 +748,7 @@ pub fn read_bag_anchors(reader: &BagReader) -> Result<BagAnchors, AnchorReadRefu
     // this build. That is the same misdiagnosis the too-old arm exists to
     // prevent, arriving from the other side, so it gets the same treatment: a
     // refusal that NAMES both versions and says which build to reach for. It
-    // fires before the index table is built and before the assembler exists, so
+    // fires before the assembler exists, so
     // no record of a future format is ever assembled or counted.
     //
     // It is in `read_bag_anchors` and NOT in `read_state_coverage`, which
@@ -705,7 +763,7 @@ pub fn read_bag_anchors(reader: &BagReader) -> Result<BagAnchors, AnchorReadRefu
         }
         carried => return Err(AnchorReadRefusal::StateRecordFormatTooOld { carried, known }),
     }
-    // THE MIXED IDENTITY REFUSAL, third and last, so the two refusals above keep
+    // Check capture identity before ownership so the two refusals above keep
     // their precedence exactly. A bag that is multi-ring ambiguous or written
     // under an older record format is still refused for THAT, which is the
     // stronger fact: those two say the records cannot be read at all, while this
@@ -713,18 +771,33 @@ pub fn read_bag_anchors(reader: &BagReader) -> Result<BagAnchors, AnchorReadRefu
     if let Some(captures) = mixed_capture_identities(reader) {
         return Err(AnchorReadRefusal::MixedCaptureIdentity { captures });
     }
-    let table = index_table(&coverage);
+
+    if !table.is_empty() {
+        check_trace_owners(reader, &table, !coverage.ring_ranks.is_empty())?;
+    }
 
     let mut out = BagAnchors {
+        node_ranks: table
+            .iter()
+            .map(|(&(rank, _), id)| (id.clone(), rank))
+            .collect(),
         coverage_present: true,
         ..BagAnchors::default()
     };
-    // The mode is READ from the manifest, never inferred (see the module docs).
-    let mut assembler = if coverage.attached_mid_run {
-        StateAssembler::armed()
-    } else {
-        StateAssembler::passthrough()
+    let new_assembler = || {
+        if coverage.attached_mid_run {
+            StateAssembler::armed()
+        } else {
+            StateAssembler::passthrough()
+        }
     };
+    let mut assemblers = BTreeMap::new();
+    for &rank in coverage.ring_ranks.values() {
+        assemblers.insert(rank, new_assembler());
+    }
+    if assemblers.is_empty() {
+        assemblers.insert(0, new_assembler());
+    }
 
     // STREAMED, and filtered to the state channel INSIDE the reader — never
     // `recover_messages`, which collects every message in the bag into a
@@ -751,8 +824,8 @@ pub fn read_bag_anchors(reader: &BagReader) -> Result<BagAnchors, AnchorReadRefu
         }
     };
 
-    let resolve = |node_idx: u32, out: &mut BagAnchors| -> Option<String> {
-        match table.get(&node_idx) {
+    let resolve = |rank, node_idx: u32, out: &mut BagAnchors| -> Option<String> {
+        match table.get(&(rank, node_idx)) {
             Some(id) => Some(id.clone()),
             None => {
                 out.unattributable_records += 1;
@@ -780,6 +853,16 @@ pub fn read_bag_anchors(reader: &BagReader) -> Result<BagAnchors, AnchorReadRefu
                 break;
             }
         };
+        use cerulion_core::state_ring::{StateRecordHeader, STATE_RECORD_HEADER_SIZE};
+        let Some(header) = message.data.first_chunk::<STATE_RECORD_HEADER_SIZE>() else {
+            out.malformed_records += 1;
+            continue;
+        };
+        let rank = StateRecordHeader::from_bytes(header).rank;
+        let Some(assembler) = assemblers.get_mut(&rank) else {
+            out.unattributable_records += 1;
+            continue;
+        };
         let Some(event) = assembler.feed(&message.data) else {
             continue;
         };
@@ -791,7 +874,7 @@ pub fn read_bag_anchors(reader: &BagReader) -> Result<BagAnchors, AnchorReadRefu
                 bytes,
                 ..
             } => {
-                let Some(node) = resolve(node_idx, &mut out) else {
+                let Some(node) = resolve(rank, node_idx, &mut out) else {
                     continue;
                 };
                 out.facts.push(AnchorFact {
@@ -811,7 +894,7 @@ pub fn read_bag_anchors(reader: &BagReader) -> Result<BagAnchors, AnchorReadRefu
                 node_idx,
                 ..
             } => {
-                let Some(node) = resolve(node_idx, &mut out) else {
+                let Some(node) = resolve(rank, node_idx, &mut out) else {
                     continue;
                 };
                 out.facts.push(AnchorFact {
@@ -836,7 +919,7 @@ pub fn read_bag_anchors(reader: &BagReader) -> Result<BagAnchors, AnchorReadRefu
                 cause,
                 ..
             } => {
-                let node = resolve(node_idx, &mut out).unwrap_or_default();
+                let node = resolve(rank, node_idx, &mut out).unwrap_or_default();
                 tracing::warn!(
                     run_id,
                     step,
@@ -856,7 +939,7 @@ pub fn read_bag_anchors(reader: &BagReader) -> Result<BagAnchors, AnchorReadRefu
                 cause,
                 ..
             } => {
-                let Some(node) = resolve(node_idx, &mut out) else {
+                let Some(node) = resolve(rank, node_idx, &mut out) else {
                     continue;
                 };
                 out.facts.push(AnchorFact {
@@ -877,26 +960,28 @@ pub fn read_bag_anchors(reader: &BagReader) -> Result<BagAnchors, AnchorReadRefu
     }
     // Anything still open when the stream ends is TORN, not short — the same
     // rule the recorder's own ledger applies at finish.
-    for event in assembler.finish() {
-        if let StateAnchorEvent::Torn {
-            run_id,
-            step,
-            node_idx,
-            ..
-        } = event
-        {
-            let Some(node) = resolve(node_idx, &mut out) else {
-                continue;
-            };
-            out.facts.push(AnchorFact {
+    for (rank, mut assembler) in assemblers {
+        for event in assembler.finish() {
+            if let StateAnchorEvent::Torn {
                 run_id,
                 step,
-                node,
-                outcome: AnchorOutcome::Torn,
-            });
+                node_idx,
+                ..
+            } = event
+            {
+                let Some(node) = resolve(rank, node_idx, &mut out) else {
+                    continue;
+                };
+                out.facts.push(AnchorFact {
+                    run_id,
+                    step,
+                    node,
+                    outcome: AnchorOutcome::Torn,
+                });
+            }
         }
+        out.head_records_discarded += assembler.discarded();
     }
-    out.head_records_discarded = assembler.discarded();
 
     if out.unattributable_records > 0 {
         tracing::warn!(
@@ -908,6 +993,790 @@ pub fn read_bag_anchors(reader: &BagReader) -> Result<BagAnchors, AnchorReadRefu
         );
     }
     Ok(out)
+}
+
+/// Maximum number of per-frame or per-record items `bag info --json` retains
+/// in any single bounded list during mid-run inspection (tie-band sequences per
+/// topic, pre-anchor external sequences per topic, open anchors at the target
+/// resume step, or anchor facts at the target resume step). Bags exceeding this
+/// bound report mid-run resume as `unknown` rather than growing memory with bag
+/// length or silently truncating.
+pub(crate) const INSPECT_ITEM_BOUND: usize = 65_536;
+
+/// Upper bound on total retained target-step checkpoint payload bytes during
+/// `bag info --json` inspection: the sum of every open target-step payload
+/// buffer across all rank assemblers plus every completed blob retained in
+/// `BagAnchors::blobs`.
+///
+/// One full state-record part carries 472 payload bytes, so 256 MiB holds
+/// roughly 570,000 full parts (far above ordinary node checkpoints) while
+/// staying well below the 2 GiB legacy arena materialization cap.
+pub(crate) const INSPECT_PAYLOAD_BYTE_BOUND: usize = 256 * 1024 * 1024;
+
+/// Bounds enforced by the inspection-only resume anchor reader.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct InspectAnchorBounds {
+    pub(crate) item_bound: usize,
+    pub(crate) payload_byte_bound: usize,
+}
+
+impl InspectAnchorBounds {
+    pub(crate) const PRODUCTION: Self = Self {
+        item_bound: INSPECT_ITEM_BOUND,
+        payload_byte_bound: INSPECT_PAYLOAD_BYTE_BOUND,
+    };
+}
+
+/// Shared accounting across all rank assemblers during one inspection pass so
+/// rank count cannot multiply any bound.
+///
+/// `open_live`, `later_steps_live`, and `retained_payload_bytes` track live
+/// retained entries and payload bytes across all rank assemblers;
+/// `completed_inserted` tracks distinct `(run_id, node_idx)` keys in
+/// `completed` (which never removes entries).
+#[derive(Debug)]
+struct InspectAnchorBudget {
+    bounds: InspectAnchorBounds,
+    open_live: usize,
+    later_steps_live: usize,
+    completed_inserted: usize,
+    retained_payload_bytes: usize,
+}
+
+impl InspectAnchorBudget {
+    fn new(bounds: InspectAnchorBounds) -> Self {
+        Self {
+            bounds,
+            open_live: 0,
+            later_steps_live: 0,
+            completed_inserted: 0,
+            retained_payload_bytes: 0,
+        }
+    }
+
+    fn try_insert_open(&mut self, target_step: u64) -> Result<(), String> {
+        if self.open_live >= self.bounds.item_bound {
+            return Err(format!(
+                "Open checkpoint anchors at resume step {target_step} exceed the inspection bound of {} items; run `cerulion bag play --resim all` to evaluate mid-run resume.",
+                self.bounds.item_bound
+            ));
+        }
+        self.open_live += 1;
+        Ok(())
+    }
+
+    fn release_open(&mut self, payload_bytes: usize) {
+        self.open_live = self.open_live.saturating_sub(1);
+        self.retained_payload_bytes = self.retained_payload_bytes.saturating_sub(payload_bytes);
+    }
+
+    fn try_insert_later_step(&mut self, target_step: u64) -> Result<(), String> {
+        if self.later_steps_live >= self.bounds.item_bound {
+            return Err(format!(
+                "Checkpoint `later_steps` entries above resume step {target_step} exceed the inspection bound of {} items; run `cerulion bag play --resim all` to evaluate mid-run resume.",
+                self.bounds.item_bound
+            ));
+        }
+        self.later_steps_live += 1;
+        Ok(())
+    }
+
+    fn release_later_step(&mut self) {
+        self.later_steps_live = self.later_steps_live.saturating_sub(1);
+    }
+
+    fn try_insert_completed(&mut self, target_step: u64) -> Result<(), String> {
+        if self.completed_inserted >= self.bounds.item_bound {
+            return Err(format!(
+                "Checkpoint `completed` anchor entries while inspecting resume step {target_step} exceed the inspection bound of {} items; run `cerulion bag play --resim all` to evaluate mid-run resume.",
+                self.bounds.item_bound
+            ));
+        }
+        self.completed_inserted += 1;
+        Ok(())
+    }
+
+    fn try_reserve_payload(&mut self, target_step: u64, extra_bytes: usize) -> Result<(), String> {
+        let next = self.retained_payload_bytes.saturating_add(extra_bytes);
+        if next > self.bounds.payload_byte_bound {
+            return Err(format!(
+                "Retained checkpoint payload bytes at resume step {target_step} exceed the inspection bound of {} bytes; run `cerulion bag play --resim all` to evaluate mid-run resume.",
+                self.bounds.payload_byte_bound
+            ));
+        }
+        self.retained_payload_bytes = next;
+        Ok(())
+    }
+
+    fn release_payload(&mut self, bytes: usize) {
+        self.retained_payload_bytes = self.retained_payload_bytes.saturating_sub(bytes);
+    }
+}
+
+/// Error returned by the inspection-only resume anchor read.
+#[derive(Debug)]
+pub(crate) enum InspectAnchorError {
+    /// Same authorization refusal `read_resume_anchors` returns.
+    Refused(AnchorReadRefusal),
+    /// Bag exceeded an inspection bound ([`INSPECT_ITEM_BOUND`] or
+    /// [`INSPECT_PAYLOAD_BYTE_BOUND`]) while inspecting anchors; callers
+    /// report mid-run resume as `unknown`.
+    BoundExceeded(String),
+}
+
+impl From<AnchorReadRefusal> for InspectAnchorError {
+    fn from(r: AnchorReadRefusal) -> Self {
+        Self::Refused(r)
+    }
+}
+
+/// Inspection-only resume anchor read: enforces every resume authorization
+/// check of [`read_resume_anchors`] while deciding from each record's header
+/// whether it belongs to `target_step` (`first_recorded_step - 1`) before
+/// copying or buffering any payload, and bounding every retained collection
+/// (`open`, `later_steps`, `completed`, `facts`, and total retained payload
+/// bytes) across all rank assemblers by [`INSPECT_ITEM_BOUND`] and
+/// [`INSPECT_PAYLOAD_BYTE_BOUND`].
+pub(crate) fn read_resume_anchors_for_step(
+    reader: &BagReader,
+    target_step: u64,
+) -> Result<BagAnchors, InspectAnchorError> {
+    read_resume_anchors_for_step_with_bounds(reader, target_step, InspectAnchorBounds::PRODUCTION)
+        .map(|(anchors, _)| anchors)
+}
+
+#[cfg(test)]
+fn read_resume_anchors_for_step_with_stats(
+    reader: &BagReader,
+    target_step: u64,
+) -> Result<(BagAnchors, usize), InspectAnchorError> {
+    read_resume_anchors_for_step_with_bounds(reader, target_step, InspectAnchorBounds::PRODUCTION)
+}
+
+fn read_resume_anchors_for_step_with_bounds(
+    reader: &BagReader,
+    target_step: u64,
+    bounds: InspectAnchorBounds,
+) -> Result<(BagAnchors, usize), InspectAnchorError> {
+    let Some(coverage) = read_state_coverage(reader) else {
+        return Ok((BagAnchors::default(), 0));
+    };
+    let streams = coverage.rings_declared.max(coverage.ring_ranks.len());
+    let ambiguous = || AnchorReadRefusal::MultiRingAmbiguous {
+        rings: streams,
+        state_record_format: coverage.state_record_format_version,
+        ranks_missing: coverage.ranks_missing.clone(),
+        from_a_capture: is_flashback_capture(reader),
+    };
+    if streams > 1 {
+        return Err(ambiguous().into());
+    }
+    let table = index_table(&coverage).ok_or_else(ambiguous)?;
+    let known = cerulion_core::state_ring::STATE_RECORD_FORMAT_VERSION;
+    match coverage.state_record_format_version {
+        Some(v) if v == known => {}
+        Some(v) if v > known => {
+            return Err(AnchorReadRefusal::StateRecordFormatTooNew { carried: v, known }.into());
+        }
+        carried => {
+            return Err(AnchorReadRefusal::StateRecordFormatTooOld { carried, known }.into());
+        }
+    }
+    if let Some(captures) = mixed_capture_identities(reader) {
+        return Err(AnchorReadRefusal::MixedCaptureIdentity { captures }.into());
+    }
+    if !table.is_empty() {
+        check_trace_owners(reader, &table, !coverage.ring_ranks.is_empty())?;
+    }
+
+    let mut out = BagAnchors {
+        node_ranks: table
+            .iter()
+            .map(|(&(rank, _), id)| (id.clone(), rank))
+            .collect(),
+        coverage_present: true,
+        ..BagAnchors::default()
+    };
+    let mut assemblers = BTreeMap::new();
+    for &rank in coverage.ring_ranks.values() {
+        assemblers.insert(
+            rank,
+            TargetStepAssembler::new(target_step, coverage.attached_mid_run),
+        );
+    }
+    if assemblers.is_empty() {
+        assemblers.insert(
+            0,
+            TargetStepAssembler::new(target_step, coverage.attached_mid_run),
+        );
+    }
+
+    let messages = match reader.recover_messages_on_topic(STATE_TOPIC) {
+        Ok(messages) => messages,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "replay: could not walk this bag's messages to collect its checkpoint anchors"
+            );
+            return Ok((out, 0));
+        }
+    };
+
+    let resolve = |rank, node_idx: u32, out: &mut BagAnchors| -> Option<String> {
+        match table.get(&(rank, node_idx)) {
+            Some(id) => Some(id.clone()),
+            None => {
+                out.unattributable_records += 1;
+                None
+            }
+        }
+    };
+
+    let mut peak_open = 0usize;
+    let mut budget = InspectAnchorBudget::new(bounds);
+    for message in messages {
+        let message = match message {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "replay: this bag's message stream is torn while reading checkpoint anchors"
+                );
+                break;
+            }
+        };
+        use cerulion_core::state_ring::{StateRecordHeader, STATE_RECORD_HEADER_SIZE};
+        let Some(header_bytes) = message.data.first_chunk::<STATE_RECORD_HEADER_SIZE>() else {
+            out.malformed_records += 1;
+            continue;
+        };
+        let header = StateRecordHeader::from_bytes(header_bytes);
+        let rank = header.rank;
+        let Some(assembler) = assemblers.get_mut(&rank) else {
+            out.unattributable_records += 1;
+            continue;
+        };
+        let attributable = table.contains_key(&(rank, header.node_idx));
+        let event = match assembler.feed(&message.data, attributable, &mut budget) {
+            Ok(ev) => ev,
+            Err(msg) => return Err(InspectAnchorError::BoundExceeded(msg)),
+        };
+        let open_now = budget.open_live;
+        if open_now > peak_open {
+            peak_open = open_now;
+        }
+        let Some(event) = event else {
+            continue;
+        };
+        match event {
+            StateAnchorEvent::Complete {
+                run_id,
+                step,
+                node_idx,
+                bytes,
+                ..
+            } => {
+                let Some(node) = resolve(rank, node_idx, &mut out) else {
+                    budget.release_payload(bytes.len());
+                    continue;
+                };
+                if out.facts.len() >= bounds.item_bound {
+                    return Err(InspectAnchorError::BoundExceeded(format!(
+                        "Checkpoint anchor records at resume step {target_step} exceed the inspection bound of {} items; run `cerulion bag play --resim all` to evaluate mid-run resume.",
+                        bounds.item_bound
+                    )));
+                }
+                out.facts.push(AnchorFact {
+                    run_id,
+                    step,
+                    node: node.clone(),
+                    outcome: AnchorOutcome::Complete,
+                });
+                if let Some(old) = out
+                    .blobs
+                    .entry((run_id, step))
+                    .or_default()
+                    .insert(node, bytes)
+                {
+                    budget.release_payload(old.len());
+                }
+            }
+            StateAnchorEvent::Torn {
+                run_id,
+                step,
+                node_idx,
+                ..
+            } => {
+                let Some(node) = resolve(rank, node_idx, &mut out) else {
+                    continue;
+                };
+                if out.facts.len() >= bounds.item_bound {
+                    return Err(InspectAnchorError::BoundExceeded(format!(
+                        "Checkpoint anchor records at resume step {target_step} exceed the inspection bound of {} items; run `cerulion bag play --resim all` to evaluate mid-run resume.",
+                        bounds.item_bound
+                    )));
+                }
+                out.facts.push(AnchorFact {
+                    run_id,
+                    step,
+                    node,
+                    outcome: AnchorOutcome::Torn,
+                });
+            }
+            StateAnchorEvent::SkipAfterComplete {
+                run_id,
+                step,
+                node_idx,
+                cause,
+                ..
+            } => {
+                let node = resolve(rank, node_idx, &mut out).unwrap_or_default();
+                tracing::warn!(
+                    run_id,
+                    step,
+                    node = %node,
+                    cause = ?cause,
+                    "replay: complete anchor and post-mortem skip both present at target step"
+                );
+            }
+            StateAnchorEvent::Skipped {
+                run_id,
+                step,
+                node_idx,
+                cause,
+                ..
+            } => {
+                let Some(node) = resolve(rank, node_idx, &mut out) else {
+                    continue;
+                };
+                if out.facts.len() >= bounds.item_bound {
+                    return Err(InspectAnchorError::BoundExceeded(format!(
+                        "Checkpoint anchor records at resume step {target_step} exceed the inspection bound of {} items; run `cerulion bag play --resim all` to evaluate mid-run resume.",
+                        bounds.item_bound
+                    )));
+                }
+                out.facts.push(AnchorFact {
+                    run_id,
+                    step,
+                    node,
+                    outcome: AnchorOutcome::Skipped(cause),
+                });
+            }
+            StateAnchorEvent::Malformed { reason } => {
+                out.malformed_records += 1;
+                tracing::debug!(
+                    reason = %reason,
+                    "replay: a state record could not be keyed; it contributes to no anchor"
+                );
+            }
+        }
+    }
+
+    for (rank, mut assembler) in assemblers {
+        for event in assembler.finish() {
+            if let StateAnchorEvent::Torn {
+                run_id,
+                step,
+                node_idx,
+                ..
+            } = event
+            {
+                let Some(node) = resolve(rank, node_idx, &mut out) else {
+                    continue;
+                };
+                if out.facts.len() >= bounds.item_bound {
+                    return Err(InspectAnchorError::BoundExceeded(format!(
+                        "Checkpoint anchor records at resume step {target_step} exceed the inspection bound of {} items; run `cerulion bag play --resim all` to evaluate mid-run resume.",
+                        bounds.item_bound
+                    )));
+                }
+                out.facts.push(AnchorFact {
+                    run_id,
+                    step,
+                    node,
+                    outcome: AnchorOutcome::Torn,
+                });
+            }
+        }
+        out.head_records_discarded += assembler.discarded();
+    }
+
+    Ok((out, peak_open))
+}
+
+#[derive(Debug)]
+enum LaterStepState {
+    Open { next_part: u32 },
+    Voided,
+}
+
+enum TargetAnchorState {
+    Open { next_part: u32, buf: Vec<u8> },
+    Voided,
+}
+
+impl TargetAnchorState {
+    fn payload_len(&self) -> usize {
+        match self {
+            Self::Open { buf, .. } => buf.len(),
+            Self::Voided => 0,
+        }
+    }
+}
+
+/// Target-step state assembler for inspection: enforces the exact head gate
+/// (`armed`) and completion precedence (`SkipAfterComplete`) of
+/// [`StateAssembler`] without copying or buffering payloads for non-target
+/// steps or unattributable nodes, and bounds open anchors at `target_step` by
+/// [`INSPECT_ITEM_BOUND`].
+struct TargetStepAssembler {
+    target_step: u64,
+    armed: bool,
+    discarded: u64,
+    open: BTreeMap<(u64, u32), TargetAnchorState>,
+    completed: BTreeMap<(u64, u32), u64>,
+    /// Part sequence of each anchor above `target_step`, keyed like
+    /// `StateAssembler::open` by `(run_id, step, node_idx)`. No payloads.
+    later_steps: BTreeMap<(u64, u64, u32), LaterStepState>,
+}
+
+impl TargetStepAssembler {
+    fn new(target_step: u64, armed: bool) -> Self {
+        Self {
+            target_step,
+            armed,
+            discarded: 0,
+            open: BTreeMap::new(),
+            completed: BTreeMap::new(),
+            later_steps: BTreeMap::new(),
+        }
+    }
+
+    fn discarded(&self) -> u64 {
+        self.discarded
+    }
+
+    fn note_completed(
+        &mut self,
+        run_id: u64,
+        step: u64,
+        node_idx: u32,
+        budget: &mut InspectAnchorBudget,
+    ) -> Result<(), String> {
+        if let Some(slot) = self.completed.get_mut(&(run_id, node_idx)) {
+            *slot = (*slot).max(step);
+            return Ok(());
+        }
+        budget.try_insert_completed(self.target_step)?;
+        self.completed.insert((run_id, node_idx), step);
+        Ok(())
+    }
+
+    /// Mirror `StateAssembler::feed` for a record above `target_step`, keeping
+    /// only its part sequence, and note the anchor when it completes.
+    fn track_later_step(
+        &mut self,
+        header: &cerulion_core::state_ring::StateRecordHeader,
+        node_key: (u64, u32),
+        budget: &mut InspectAnchorBudget,
+    ) -> Result<(), String> {
+        use cerulion_core::state_ring::{
+            RECORD_KIND_FINAL_V2, RECORD_KIND_SKIP_V2, STATE_RECORD_PAYLOAD,
+        };
+        let key = (header.run_id, header.step, header.node_idx);
+        if header.kind == RECORD_KIND_SKIP_V2 {
+            if self.later_steps.remove(&key).is_some() {
+                budget.release_later_step();
+            }
+            return Ok(());
+        }
+        let is_final = header.kind == RECORD_KIND_FINAL_V2;
+        let full_chunk = header.len as usize == STATE_RECORD_PAYLOAD;
+        match self.later_steps.get(&key) {
+            None => {
+                if header.part != 0 || (!is_final && !full_chunk) {
+                    if !is_final {
+                        budget.try_insert_later_step(self.target_step)?;
+                        self.later_steps.insert(key, LaterStepState::Voided);
+                    }
+                } else if is_final {
+                    self.note_completed(header.run_id, header.step, node_key.1, budget)?;
+                } else {
+                    budget.try_insert_later_step(self.target_step)?;
+                    self.later_steps
+                        .insert(key, LaterStepState::Open { next_part: 1 });
+                }
+            }
+            Some(LaterStepState::Voided) => {
+                if is_final && self.later_steps.remove(&key).is_some() {
+                    budget.release_later_step();
+                }
+            }
+            Some(&LaterStepState::Open { next_part }) => {
+                if header.part != next_part {
+                    if is_final {
+                        if self.later_steps.remove(&key).is_some() {
+                            budget.release_later_step();
+                        }
+                    } else {
+                        self.later_steps.insert(key, LaterStepState::Voided);
+                    }
+                } else if !is_final && !full_chunk {
+                    self.later_steps.insert(key, LaterStepState::Voided);
+                } else if is_final {
+                    if self.later_steps.remove(&key).is_some() {
+                        budget.release_later_step();
+                    }
+                    self.note_completed(header.run_id, header.step, node_key.1, budget)?;
+                } else {
+                    self.later_steps.insert(
+                        key,
+                        LaterStepState::Open {
+                            next_part: next_part + 1,
+                        },
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn feed(
+        &mut self,
+        record: &[u8],
+        attributable: bool,
+        budget: &mut InspectAnchorBudget,
+    ) -> Result<Option<StateAnchorEvent>, String> {
+        use cerulion_core::state_ring::{
+            StateRecordHeader, TornCause, RECORD_KIND_FINAL_V2, RECORD_KIND_SKIP_V2,
+            STATE_RECORD_HEADER_SIZE, STATE_RECORD_PAYLOAD, STATE_RECORD_SIZE,
+        };
+        if record.len() < STATE_RECORD_SIZE as usize {
+            return Ok(Some(StateAnchorEvent::Malformed {
+                reason: format!(
+                    "record is {} bytes, short of the {STATE_RECORD_SIZE}-byte record size",
+                    record.len()
+                ),
+            }));
+        }
+        let mut hb = [0u8; STATE_RECORD_HEADER_SIZE];
+        hb.copy_from_slice(&record[..STATE_RECORD_HEADER_SIZE]);
+        let header = StateRecordHeader::from_bytes(&hb);
+        if let Err(reason) = header.validate() {
+            return Ok(Some(StateAnchorEvent::Malformed { reason }));
+        }
+        // Head gate: identical to `StateAssembler` across all steps.
+        if self.armed {
+            if header.part != 0 {
+                self.discarded += 1;
+                return Ok(None);
+            }
+            self.armed = false;
+        }
+        let payload =
+            &record[STATE_RECORD_HEADER_SIZE..STATE_RECORD_HEADER_SIZE + header.len as usize];
+        let key = (header.run_id, header.node_idx);
+
+        // Non-target steps: never copy or buffer payloads and never grow `open`.
+        // Their records still drive completion precedence exactly as in
+        // `StateAssembler`: only a step above `target_step` can make the newest
+        // completed step differ from `target_step`, so track each such anchor's
+        // part sequence (without its payload) and note it when it completes.
+        if header.step != self.target_step {
+            if header.step > self.target_step {
+                self.track_later_step(&header, key, budget)?;
+            }
+            return Ok(None);
+        }
+
+        if header.kind == RECORD_KIND_SKIP_V2 {
+            if let Some(prev) = self.open.remove(&key) {
+                budget.release_open(prev.payload_len());
+            }
+            let (cause, detail) = if payload.len() < 4 {
+                (
+                    cerulion_core::state_ring::SkipCause::Unrecognized(0),
+                    String::new(),
+                )
+            } else {
+                let raw = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                (
+                    cerulion_core::state_ring::SkipCause::from_wire(raw),
+                    String::from_utf8_lossy(&payload[4..]).into_owned(),
+                )
+            };
+            if self.completed.get(&key) == Some(&header.step) {
+                return Ok(Some(StateAnchorEvent::SkipAfterComplete {
+                    run_id: header.run_id,
+                    step: header.step,
+                    node_idx: header.node_idx,
+                    cause,
+                    detail,
+                }));
+            }
+            return Ok(Some(StateAnchorEvent::Skipped {
+                run_id: header.run_id,
+                step: header.step,
+                node_idx: header.node_idx,
+                cause,
+                detail,
+            }));
+        }
+
+        let is_final = header.kind == RECORD_KIND_FINAL_V2;
+        match self.open.get_mut(&key) {
+            None => {
+                if header.part != 0 {
+                    if !is_final && attributable {
+                        budget.try_insert_open(self.target_step)?;
+                        self.open.insert(key, TargetAnchorState::Voided);
+                    }
+                    return Ok(Some(StateAnchorEvent::Torn {
+                        run_id: header.run_id,
+                        step: header.step,
+                        node_idx: header.node_idx,
+                        cause: TornCause::PartOutOfOrder {
+                            expected: 0,
+                            got: header.part,
+                        },
+                    }));
+                }
+                if !is_final && header.len as usize != STATE_RECORD_PAYLOAD {
+                    if attributable {
+                        budget.try_insert_open(self.target_step)?;
+                        self.open.insert(key, TargetAnchorState::Voided);
+                    }
+                    return Ok(Some(StateAnchorEvent::Torn {
+                        run_id: header.run_id,
+                        step: header.step,
+                        node_idx: header.node_idx,
+                        cause: TornCause::ShortChunk {
+                            part: header.part,
+                            len: header.len,
+                        },
+                    }));
+                }
+                if is_final {
+                    if attributable {
+                        budget.try_reserve_payload(self.target_step, payload.len())?;
+                    }
+                    self.note_completed(header.run_id, header.step, header.node_idx, budget)?;
+                    return Ok(Some(StateAnchorEvent::Complete {
+                        run_id: header.run_id,
+                        step: header.step,
+                        node_idx: header.node_idx,
+                        parts: 1,
+                        bytes: if attributable {
+                            payload.to_vec()
+                        } else {
+                            Vec::new()
+                        },
+                    }));
+                }
+                budget.try_insert_open(self.target_step)?;
+                if attributable {
+                    budget.try_reserve_payload(self.target_step, payload.len())?;
+                }
+                self.open.insert(
+                    key,
+                    TargetAnchorState::Open {
+                        next_part: 1,
+                        buf: if attributable {
+                            payload.to_vec()
+                        } else {
+                            Vec::new()
+                        },
+                    },
+                );
+                Ok(None)
+            }
+            Some(TargetAnchorState::Voided) => {
+                if is_final {
+                    if let Some(prev) = self.open.remove(&key) {
+                        budget.release_open(prev.payload_len());
+                    }
+                }
+                Ok(None)
+            }
+            Some(TargetAnchorState::Open { next_part, buf }) => {
+                if header.part != *next_part {
+                    let cause = TornCause::PartOutOfOrder {
+                        expected: *next_part,
+                        got: header.part,
+                    };
+                    if is_final {
+                        if let Some(prev) = self.open.remove(&key) {
+                            budget.release_open(prev.payload_len());
+                        }
+                    } else {
+                        let old_len = buf.len();
+                        budget.release_payload(old_len);
+                        self.open.insert(key, TargetAnchorState::Voided);
+                    }
+                    return Ok(Some(StateAnchorEvent::Torn {
+                        run_id: header.run_id,
+                        step: header.step,
+                        node_idx: header.node_idx,
+                        cause,
+                    }));
+                }
+                if !is_final && header.len as usize != STATE_RECORD_PAYLOAD {
+                    let cause = TornCause::ShortChunk {
+                        part: header.part,
+                        len: header.len,
+                    };
+                    let old_len = buf.len();
+                    budget.release_payload(old_len);
+                    self.open.insert(key, TargetAnchorState::Voided);
+                    return Ok(Some(StateAnchorEvent::Torn {
+                        run_id: header.run_id,
+                        step: header.step,
+                        node_idx: header.node_idx,
+                        cause,
+                    }));
+                }
+                if attributable {
+                    budget.try_reserve_payload(self.target_step, payload.len())?;
+                    buf.extend_from_slice(payload);
+                }
+                if is_final {
+                    let parts = *next_part + 1;
+                    self.note_completed(header.run_id, header.step, header.node_idx, budget)?;
+                    let bytes = match self.open.remove(&key) {
+                        Some(TargetAnchorState::Open { buf, .. }) => buf,
+                        _ => Vec::new(),
+                    };
+                    budget.open_live = budget.open_live.saturating_sub(1);
+                    return Ok(Some(StateAnchorEvent::Complete {
+                        run_id: header.run_id,
+                        step: header.step,
+                        node_idx: header.node_idx,
+                        parts,
+                        bytes,
+                    }));
+                }
+                *next_part += 1;
+                Ok(None)
+            }
+        }
+    }
+
+    fn finish(&mut self) -> Vec<StateAnchorEvent> {
+        let mut out = Vec::new();
+        for ((run_id, node_idx), state) in std::mem::take(&mut self.open) {
+            if let TargetAnchorState::Open { next_part, .. } = state {
+                out.push(StateAnchorEvent::Torn {
+                    run_id,
+                    step: self.target_step,
+                    node_idx,
+                    cause: cerulion_core::state_ring::TornCause::Truncated {
+                        parts_seen: next_part,
+                    },
+                });
+            }
+        }
+        out
+    }
 }
 
 /// Pick the one run whose anchor at `step` a resume may use.
@@ -970,9 +1839,9 @@ mod tests {
         // other node's anchor to it, which is the one outcome worse than
         // reporting no anchor at all.
         let cov = coverage(&[("alpha", Some(0)), ("beta", None), ("gamma", Some(2))], 1);
-        let table = index_table(&cov);
-        assert_eq!(table.get(&0).map(String::as_str), Some("alpha"));
-        assert_eq!(table.get(&2).map(String::as_str), Some("gamma"));
+        let table = index_table(&cov).unwrap();
+        assert_eq!(table.get(&(0, 0)).map(String::as_str), Some("alpha"));
+        assert_eq!(table.get(&(0, 2)).map(String::as_str), Some("gamma"));
         assert_eq!(
             table.len(),
             2,
@@ -981,19 +1850,14 @@ mod tests {
     }
 
     #[test]
-    fn a_two_ring_manifest_is_refused_by_name_rather_than_read() {
-        let cov = coverage(&[("alpha", Some(0))], 2);
-        // The refusal is a property of the manifest alone, so it is asserted on
-        // the classifier the reader consults rather than through a crafted bag.
-        assert!(cov.rings_declared > 1);
-        let refusal = AnchorReadRefusal::MultiRingAmbiguous {
-            rings: cov.rings_declared,
-            state_record_format: cov.state_record_format_version,
-            ranks_missing: cov.ranks_missing.clone(),
-            // A hand manifest, not a capture: the empty-roster silence here
-            // really is the claim that no rank published nothing.
-            from_a_capture: false,
-        };
+    fn a_multi_ring_manifest_needs_a_rank_join_only_for_indexed_state() {
+        let empty = serde_json::to_string(&coverage(&[], 2)).unwrap();
+        let inspected = craft_and_read(&empty, &[]).unwrap();
+        assert!(inspected.coverage_present && inspected.facts.is_empty());
+
+        let manifest = serde_json::to_string(&coverage(&[("alpha", Some(0))], 2)).unwrap();
+        let refusal = craft_and_read(&manifest, &[this_format_record(0)])
+            .expect_err("there is no ring to rank mapping");
         let text = refusal.to_string();
         assert!(text.contains("2 state rings"), "{text}");
         assert!(text.contains("--single-process"), "names the fix: {text}");
@@ -1303,8 +2167,17 @@ mod tests {
         // never contains the words "this recording", so the remedy is pinned
         // positively here and the recording's remedy is pinned in the control.
         assert!(
-            refusal.contains("a single-process run to get a resimmable bag"),
-            "a capture is told how to get a resimmable capture: {refusal}"
+            refusal.contains(cerulion_core::flashback::resim::MULTI_RING_ADVICE),
+            "a capture is told what actually works: {refusal}"
+        );
+        assert!(
+            refusal.contains("record it from its first step with `cerulion graph run --record`"),
+            "advice that re-executes the run from its first step: {refusal}"
+        );
+        assert!(
+            !refusal.contains("to get a resimmable bag"),
+            "and never the old advice to capture a single-process run, which yields a capture \
+             with no scheduler trace: {refusal}"
         );
         assert!(
             !refusal.contains("replay a recording of a single rank"),
@@ -1332,7 +2205,7 @@ mod tests {
         let opening = "this capture drained 2 state rings";
         assert!(stored.starts_with(opening), "{stored}");
         assert!(
-            stored.contains("a single-process run to get a resimmable bag"),
+            stored.contains(cerulion_core::flashback::resim::MULTI_RING_ADVICE),
             "and the same remedy, so the journey carries one: {stored}"
         );
 
@@ -1562,6 +2435,14 @@ mod tests {
         manifest: &str,
         records: &[Vec<u8>],
     ) -> Result<BagAnchors, AnchorReadRefusal> {
+        craft_with_workers(manifest, records, &[])
+    }
+
+    fn craft_with_workers(
+        manifest: &str,
+        records: &[Vec<u8>],
+        workers: &[(u32, &[&str])],
+    ) -> Result<BagAnchors, AnchorReadRefusal> {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("crafted.mcap");
         {
@@ -1579,10 +2460,21 @@ mod tests {
                 manifest.as_bytes(),
             )
             .expect("write the manifest");
+            for (rank, nodes) in workers {
+                let trace = serde_json::json!({"rank": rank, "node_ids": nodes});
+                w.write_attachment(
+                    &format!("__cerulion/trace_manifest_rank{rank}.json"),
+                    "application/json",
+                    0,
+                    0,
+                    &serde_json::to_vec(&trace).unwrap(),
+                )
+                .unwrap();
+            }
             let state_id = w.state_channel_id();
             w.write_chunk(|c| {
                 for (i, r) in records.iter().enumerate() {
-                    c.write_message(state_id, i as u32, 1_000 + i as u64, 1_000 + i as u64, &[r])?;
+                    c.write_message(state_id, i as u32, 1_000, 1_000, &[r])?;
                 }
                 Ok(())
             })
@@ -1591,6 +2483,172 @@ mod tests {
         }
         let reader = BagReader::open(&path).expect("open the crafted bag");
         read_bag_anchors(&reader)
+    }
+
+    #[test]
+    fn interleaved_workers_keep_their_own_node_zero() {
+        use cerulion_core::state_ring::{
+            encode_record, StateRecordHeader, RECORD_KIND_CHUNK_V2, RECORD_KIND_FINAL_V2,
+            STATE_RECORD_FORMAT_VERSION,
+        };
+        let mut cov = coverage(&[("alpha", Some(0)), ("beta", Some(0))], 2);
+        cov.ring_ranks = BTreeMap::from([("r0".into(), 0), ("r1".into(), 1)]);
+        cov.nodes.get_mut("beta").unwrap().ring = "r1".into();
+        let part = |rank, part, kind, byte| {
+            let len = if part == 0 {
+                cerulion_core::state_ring::STATE_RECORD_PAYLOAD
+            } else {
+                1
+            };
+            encode_record(
+                &StateRecordHeader {
+                    run_id: 7,
+                    step: 4,
+                    node_idx: 0,
+                    part,
+                    kind,
+                    len: len as u32,
+                    rank,
+                    format_version: STATE_RECORD_FORMAT_VERSION,
+                },
+                &vec![byte; len],
+            )
+            .to_vec()
+        };
+        let records = [
+            part(0, 0, RECORD_KIND_CHUNK_V2, 10),
+            part(1, 0, RECORD_KIND_CHUNK_V2, 20),
+            part(1, 1, RECORD_KIND_FINAL_V2, 21),
+            part(0, 1, RECORD_KIND_FINAL_V2, 11),
+        ];
+        let read = |cov: &StateCoverage| {
+            craft_with_workers(
+                &serde_json::to_string(cov).unwrap(),
+                &records,
+                &[(0, &["alpha"]), (1, &["beta"])],
+            )
+        };
+        let anchors = read(&cov).unwrap();
+        assert_eq!(
+            anchors.node_ranks,
+            BTreeMap::from([("alpha".into(), 0), ("beta".into(), 1)])
+        );
+        assert_eq!(
+            anchors.blobs_at(7, 4),
+            BTreeMap::from([
+                (
+                    "alpha".into(),
+                    [
+                        vec![10; cerulion_core::state_ring::STATE_RECORD_PAYLOAD],
+                        vec![11]
+                    ]
+                    .concat()
+                ),
+                (
+                    "beta".into(),
+                    [
+                        vec![20; cerulion_core::state_ring::STATE_RECORD_PAYLOAD],
+                        vec![21]
+                    ]
+                    .concat()
+                )
+            ])
+        );
+        let manifest = serde_json::to_string(&cov).unwrap();
+        let torn = craft_and_read(
+            &manifest,
+            &[records[0].clone(), records[1].clone(), records[3].clone()],
+        )
+        .unwrap();
+        assert_eq!(torn.facts.len(), 2);
+        assert!(torn
+            .facts
+            .iter()
+            .any(|f| f.node == "beta" && f.outcome == AnchorOutcome::Torn));
+        assert!(!torn.blobs_at(7, 4).contains_key("beta"));
+        let foreign = craft_and_read(&manifest, &[part(2, 1, RECORD_KIND_FINAL_V2, 99)]).unwrap();
+        assert_eq!(foreign.unattributable_records, 1);
+        assert!(foreign.facts.is_empty());
+        assert!(matches!(
+            craft_with_flashback(
+                &manifest,
+                Some(&flashback_json(&[(0, 7), (1, 9)])),
+                &records
+            ),
+            Err(AnchorReadRefusal::MixedCaptureIdentity { .. })
+        ));
+        let mut swapped = cov.clone();
+        swapped.ring_ranks = BTreeMap::from([("r0".into(), 1), ("r1".into(), 0)]);
+        assert!(matches!(
+            read(&swapped),
+            Err(AnchorReadRefusal::TraceOwnership { .. })
+        ));
+        let swapped = serde_json::to_string(&swapped).unwrap();
+        assert!(matches!(
+            craft_with_workers(&swapped, &records, &[(0, &["alpha"])]),
+            Err(AnchorReadRefusal::TraceOwnership { .. })
+        ));
+        assert!(matches!(
+            craft_with_workers(&manifest, &records, &[(0, &["other", "alpha"])]),
+            Err(AnchorReadRefusal::TraceOwnership { .. })
+        ));
+        cov.ring_ranks.clear();
+        assert!(matches!(
+            read(&cov),
+            Err(AnchorReadRefusal::MultiRingAmbiguous { .. })
+        ));
+        cov.ring_ranks.insert("r0".into(), 0);
+        cov.ring_ranks.insert("r1".into(), 0);
+        assert!(matches!(
+            read(&cov),
+            Err(AnchorReadRefusal::MultiRingAmbiguous { .. })
+        ));
+    }
+
+    #[test]
+    fn a_legacy_single_ring_accepts_only_consistent_trace_owners() {
+        let manifest = serde_json::to_string(&coverage(&[("alpha", Some(0))], 1)).unwrap();
+        let read = |workers: &[(u32, &[&str])]| {
+            craft_with_workers(&manifest, &[this_format_record(0)], workers)
+        };
+        let alpha: &[&str] = &["alpha"];
+        let expected = [1, 2, 3, 4];
+        assert_eq!(read(&[]).unwrap().blobs_at(7, 41)["alpha"], expected);
+        let with_supervisor = read(&[(0, alpha), (u32::MAX, &[])]).unwrap();
+        assert_eq!(with_supervisor.blobs_at(7, 41)["alpha"], expected);
+        let reordered = read(&[(0, &["other", "alpha"])]).unwrap();
+        assert_eq!(reordered.blobs_at(7, 41)["alpha"], expected);
+        assert!(matches!(
+            read(&[(1, alpha)]),
+            Err(AnchorReadRefusal::TraceOwnership { .. })
+        ));
+        assert!(matches!(
+            read(&[(0, alpha), (0, &["other"])]),
+            Err(AnchorReadRefusal::TraceOwnership { .. })
+        ));
+        assert!(matches!(
+            read(&[(0, alpha), (1, alpha)]),
+            Err(AnchorReadRefusal::TraceOwnership { .. })
+        ));
+    }
+
+    #[test]
+    fn a_mapped_state_slot_may_be_absent_but_not_claimed_by_another_node() {
+        let mut cov = coverage(&[("extra", Some(1))], 1);
+        cov.ring_ranks.insert("r0".into(), 0);
+        let manifest = serde_json::to_string(&cov).unwrap();
+        let read =
+            |nodes: &[&str]| craft_with_workers(&manifest, &[this_format_record(1)], &[(0, nodes)]);
+        let anchors = read(&["alpha"]).unwrap();
+        assert_eq!(anchors.blobs_at(7, 41)["extra"], [1, 2, 3, 4]);
+        assert!(matches!(
+            read(&["alpha", "beta"]),
+            Err(AnchorReadRefusal::TraceOwnership { .. })
+        ));
+        assert!(matches!(
+            read(&["extra"]),
+            Err(AnchorReadRefusal::TraceOwnership { .. })
+        ));
     }
 
     /// One record in the layout this build MINTS, for the control arm.
@@ -1913,7 +2971,7 @@ mod tests {
             Some(&flashback_json(&[(0, 7), (1, 9)])),
             &[this_format_record(0)],
         )
-        .expect_err("two rings is still two rings");
+        .expect_err("two rings without a rank mapping");
         // The refusal carries the manifest's own state record format key, which
         // this fixture names as version 1, so the expected value names it too.
         assert_eq!(
@@ -2385,5 +3443,847 @@ mod tests {
         assert_eq!(arm.tag, "run-1");
         assert_eq!(arm.cadence_steps, 30_000);
         assert_eq!(arm.first_anchor_step, 7);
+    }
+
+    #[test]
+    fn r6_read_resume_anchors_for_step_retains_only_target_step() {
+        use cerulion_core::state_ring::{
+            encode_record, StateRecordHeader, RECORD_KIND_FINAL_V2, STATE_RECORD_FORMAT_VERSION,
+        };
+        let mut cov = coverage(&[("alpha", Some(0))], 1);
+        cov.ring_ranks = BTreeMap::from([("r0".into(), 0)]);
+        let records: Vec<Vec<u8>> = (0u64..10)
+            .map(|step| {
+                let payload = vec![step as u8; 64];
+                encode_record(
+                    &StateRecordHeader {
+                        run_id: 7,
+                        step,
+                        node_idx: 0,
+                        part: 0,
+                        kind: RECORD_KIND_FINAL_V2,
+                        len: payload.len() as u32,
+                        rank: 0,
+                        format_version: STATE_RECORD_FORMAT_VERSION,
+                    },
+                    &payload,
+                )
+                .to_vec()
+            })
+            .collect();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("r6_many_checkpoints.mcap");
+        {
+            let mut w = cerulion_bag::BagWriter::create(
+                &path,
+                cerulion_bag::BagWriterConfig::default(),
+                &[],
+            )
+            .expect("create bag");
+            w.write_attachment(
+                STATE_COVERAGE_ATTACHMENT,
+                "application/json",
+                0,
+                0,
+                serde_json::to_string(&cov)
+                    .expect("serialize coverage")
+                    .as_bytes(),
+            )
+            .expect("write coverage");
+            w.write_attachment(
+                "__cerulion/trace_manifest_rank0.json",
+                "application/json",
+                0,
+                0,
+                &serde_json::to_vec(&serde_json::json!({"rank": 0, "node_ids": ["alpha"]}))
+                    .expect("serialize rank0"),
+            )
+            .expect("write rank0");
+            let state_id = w.state_channel_id();
+            w.write_chunk(|c| {
+                for (i, r) in records.iter().enumerate() {
+                    c.write_message(state_id, i as u32, 1_000, 1_000, &[r])?;
+                }
+                Ok(())
+            })
+            .expect("write records");
+            w.finalize().expect("finalize");
+        }
+        let reader = BagReader::open(&path).expect("open");
+
+        let full = read_resume_anchors(&reader).expect("full resume read");
+        assert_eq!(full.blobs.len(), 10, "replay path keeps all 10 steps");
+        assert_eq!(full.facts.len(), 10);
+
+        let bounded = read_resume_anchors_for_step(&reader, 9).expect("step-filtered inspect read");
+        assert_eq!(
+            bounded.blobs.len(),
+            1,
+            "inspection path must retain only the target resume step"
+        );
+        assert_eq!(bounded.facts.len(), 1);
+        assert_eq!(bounded.blobs_at(7, 9).get("alpha"), Some(&vec![9u8; 64]));
+        assert!(bounded.blobs_at(7, 0).is_empty());
+    }
+
+    #[test]
+    fn r7_incomplete_non_target_anchors_are_not_kept_open_during_inspect() {
+        use cerulion_core::state_ring::{
+            encode_record, StateRecordHeader, RECORD_KIND_CHUNK_V2, RECORD_KIND_FINAL_V2,
+            STATE_RECORD_FORMAT_VERSION, STATE_RECORD_PAYLOAD,
+        };
+        let mut cov = coverage(&[("alpha", Some(0))], 1);
+        cov.ring_ranks = BTreeMap::from([("r0".into(), 0)]);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("r7_incomplete_non_target.mcap");
+        {
+            let mut w = cerulion_bag::BagWriter::create(
+                &path,
+                cerulion_bag::BagWriterConfig::default(),
+                &[],
+            )
+            .expect("create bag");
+            w.write_attachment(
+                STATE_COVERAGE_ATTACHMENT,
+                "application/json",
+                0,
+                0,
+                serde_json::to_string(&cov)
+                    .expect("serialize coverage")
+                    .as_bytes(),
+            )
+            .expect("write coverage");
+            w.write_attachment(
+                "__cerulion/trace_manifest_rank0.json",
+                "application/json",
+                0,
+                0,
+                &serde_json::to_vec(&serde_json::json!({"rank": 0, "node_ids": ["alpha"]}))
+                    .expect("serialize rank0"),
+            )
+            .expect("write rank0");
+            let state_id = w.state_channel_id();
+            let full_chunk = vec![0xABu8; STATE_RECORD_PAYLOAD];
+            let target_payload = vec![0x42u8; 32];
+            w.write_chunk(|c| {
+                for step in 1u64..=2_000 {
+                    let rec = encode_record(
+                        &StateRecordHeader {
+                            run_id: 7,
+                            step,
+                            node_idx: 0,
+                            part: 0,
+                            kind: RECORD_KIND_CHUNK_V2,
+                            len: full_chunk.len() as u32,
+                            rank: 0,
+                            format_version: STATE_RECORD_FORMAT_VERSION,
+                        },
+                        &full_chunk,
+                    );
+                    c.write_message(state_id, step as u32, 1_000, 1_000, &[&rec])?;
+                }
+                let target_rec = encode_record(
+                    &StateRecordHeader {
+                        run_id: 7,
+                        step: 2_001,
+                        node_idx: 0,
+                        part: 0,
+                        kind: RECORD_KIND_FINAL_V2,
+                        len: target_payload.len() as u32,
+                        rank: 0,
+                        format_version: STATE_RECORD_FORMAT_VERSION,
+                    },
+                    &target_payload,
+                );
+                c.write_message(state_id, 2_001, 2_000, 2_000, &[&target_rec])?;
+                Ok(())
+            })
+            .expect("write records");
+            w.finalize().expect("finalize");
+        }
+        let reader = BagReader::open(&path).expect("open");
+        let (anchors, peak_open) =
+            read_resume_anchors_for_step_with_stats(&reader, 2_001).expect("inspect read");
+        assert_eq!(
+            peak_open, 0,
+            "incomplete non-target anchors must never be kept open during inspection"
+        );
+        assert_eq!(anchors.facts.len(), 1);
+        assert_eq!(
+            anchors.blobs_at(7, 2_001).get("alpha"),
+            Some(&vec![0x42u8; 32])
+        );
+    }
+
+    #[test]
+    fn r7_repeated_target_step_anchors_above_bound_return_bound_exceeded() {
+        use cerulion_core::state_ring::{
+            encode_record, StateRecordHeader, RECORD_KIND_FINAL_V2, STATE_RECORD_FORMAT_VERSION,
+        };
+        let mut cov = coverage(&[("alpha", Some(0))], 1);
+        cov.ring_ranks = BTreeMap::from([("r0".into(), 0)]);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("r7_repeated_target_anchors.mcap");
+        {
+            let mut w = cerulion_bag::BagWriter::create(
+                &path,
+                cerulion_bag::BagWriterConfig::default(),
+                &[],
+            )
+            .expect("create bag");
+            w.write_attachment(
+                STATE_COVERAGE_ATTACHMENT,
+                "application/json",
+                0,
+                0,
+                serde_json::to_string(&cov)
+                    .expect("serialize coverage")
+                    .as_bytes(),
+            )
+            .expect("write coverage");
+            w.write_attachment(
+                "__cerulion/trace_manifest_rank0.json",
+                "application/json",
+                0,
+                0,
+                &serde_json::to_vec(&serde_json::json!({"rank": 0, "node_ids": ["alpha"]}))
+                    .expect("serialize rank0"),
+            )
+            .expect("write rank0");
+            let state_id = w.state_channel_id();
+            let rec = encode_record(
+                &StateRecordHeader {
+                    run_id: 7,
+                    step: 750,
+                    node_idx: 0,
+                    part: 0,
+                    kind: RECORD_KIND_FINAL_V2,
+                    len: 4,
+                    rank: 0,
+                    format_version: STATE_RECORD_FORMAT_VERSION,
+                },
+                &[1, 2, 3, 4],
+            );
+            let total = INSPECT_ITEM_BOUND + 1;
+            let chunk_size = 4_096;
+            let mut seq = 0u32;
+            while (seq as usize) < total {
+                let end = ((seq as usize) + chunk_size).min(total);
+                w.write_chunk(|c| {
+                    while (seq as usize) < end {
+                        c.write_message(state_id, seq, 1_000, 1_000, &[&rec])?;
+                        seq += 1;
+                    }
+                    Ok(())
+                })
+                .expect("write chunk");
+            }
+            w.finalize().expect("finalize");
+        }
+        let reader = BagReader::open(&path).expect("open");
+        let err = read_resume_anchors_for_step(&reader, 750).expect_err(
+            "repeated target-step anchors above INSPECT_ITEM_BOUND must return BoundExceeded",
+        );
+        match err {
+            InspectAnchorError::BoundExceeded(msg) => {
+                assert!(
+                    msg.contains(&INSPECT_ITEM_BOUND.to_string()),
+                    "BoundExceeded message must name the bound: {msg}"
+                );
+            }
+            InspectAnchorError::Refused(r) => {
+                panic!("expected BoundExceeded, got Refused({r})");
+            }
+        }
+    }
+    #[test]
+    fn r8_inspect_anchor_facts_match_replay_for_reordered_checkpoints() {
+        use cerulion_core::state_ring::{
+            encode_record, StateRecordHeader, RECORD_KIND_CHUNK_V2, RECORD_KIND_FINAL_V2,
+            RECORD_KIND_SKIP_V2, STATE_RECORD_FORMAT_VERSION, STATE_RECORD_PAYLOAD,
+        };
+        // (step, part, kind, payload len)
+        type Rec = (u64, u32, u32, usize);
+        let chunk = RECORD_KIND_CHUNK_V2;
+        let fin = RECORD_KIND_FINAL_V2;
+        let skip = RECORD_KIND_SKIP_V2;
+        let full = STATE_RECORD_PAYLOAD;
+        let cases: Vec<(&str, Vec<Rec>)> = vec![
+            (
+                "later,target,skip",
+                vec![(751, 0, fin, 8), (750, 0, fin, 8), (750, 0, skip, 4)],
+            ),
+            (
+                "target,later,skip",
+                vec![(750, 0, fin, 8), (751, 0, fin, 8), (750, 0, skip, 4)],
+            ),
+            ("target,skip", vec![(750, 0, fin, 8), (750, 0, skip, 4)]),
+            ("later,skip", vec![(751, 0, fin, 8), (750, 0, skip, 4)]),
+            (
+                "skip,target,later",
+                vec![(750, 0, skip, 4), (750, 0, fin, 8), (751, 0, fin, 8)],
+            ),
+            (
+                "later multipart started before target,target,skip",
+                vec![
+                    (751, 0, chunk, full),
+                    (750, 0, fin, 8),
+                    (751, 1, fin, 8),
+                    (750, 0, skip, 4),
+                ],
+            ),
+            (
+                "two later steps interleaved before target,target,skip",
+                vec![
+                    (751, 0, chunk, full),
+                    (752, 0, chunk, full),
+                    (750, 0, fin, 8),
+                    (752, 1, fin, 8),
+                    (751, 1, fin, 8),
+                    (750, 0, skip, 4),
+                ],
+            ),
+            (
+                "later torn before target,target,skip",
+                vec![
+                    (751, 0, chunk, full),
+                    (751, 5, chunk, full),
+                    (750, 0, fin, 8),
+                    (751, 6, fin, 8),
+                    (750, 0, skip, 4),
+                ],
+            ),
+            (
+                "later skipped before target,target,skip",
+                vec![
+                    (751, 0, chunk, full),
+                    (751, 0, skip, 4),
+                    (750, 0, fin, 8),
+                    (751, 1, fin, 8),
+                    (750, 0, skip, 4),
+                ],
+            ),
+            (
+                "earlier,later,target,skip",
+                vec![
+                    (749, 0, fin, 8),
+                    (751, 0, fin, 8),
+                    (750, 0, fin, 8),
+                    (750, 0, skip, 4),
+                ],
+            ),
+        ];
+        let mut mismatches = Vec::new();
+        for (name, records) in cases {
+            let mut cov = coverage(&[("alpha", Some(0))], 1);
+            cov.ring_ranks = BTreeMap::from([("r0".into(), 0)]);
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("r8_reorder.mcap");
+            {
+                let mut w = cerulion_bag::BagWriter::create(
+                    &path,
+                    cerulion_bag::BagWriterConfig::default(),
+                    &[],
+                )
+                .expect("create bag");
+                w.write_attachment(
+                    STATE_COVERAGE_ATTACHMENT,
+                    "application/json",
+                    0,
+                    0,
+                    serde_json::to_string(&cov)
+                        .expect("serialize coverage")
+                        .as_bytes(),
+                )
+                .expect("write coverage");
+                w.write_attachment(
+                    "__cerulion/trace_manifest_rank0.json",
+                    "application/json",
+                    0,
+                    0,
+                    &serde_json::to_vec(&serde_json::json!({"rank": 0, "node_ids": ["alpha"]}))
+                        .expect("serialize rank0"),
+                )
+                .expect("write rank0");
+                let state_id = w.state_channel_id();
+                w.write_chunk(|c| {
+                    for (i, &(step, part, kind, len)) in records.iter().enumerate() {
+                        let payload: Vec<u8> = if kind == skip {
+                            vec![1, 0, 0, 0]
+                        } else {
+                            vec![step as u8; len]
+                        };
+                        let rec = encode_record(
+                            &StateRecordHeader {
+                                run_id: 7,
+                                step,
+                                node_idx: 0,
+                                part,
+                                kind,
+                                len: payload.len() as u32,
+                                rank: 0,
+                                format_version: STATE_RECORD_FORMAT_VERSION,
+                            },
+                            &payload,
+                        );
+                        c.write_message(state_id, i as u32, 1_000, 1_000, &[&rec])?;
+                    }
+                    Ok(())
+                })
+                .expect("write records");
+                w.finalize().expect("finalize");
+            }
+            let reader = BagReader::open(&path).expect("open");
+            let replay = read_resume_anchors(&reader).expect("replay read");
+            let replay_facts: Vec<String> = replay
+                .facts
+                .iter()
+                .filter(|f| f.step == 750)
+                .map(|f| format!("{:?}", f.outcome))
+                .collect();
+            let inspect = read_resume_anchors_for_step(&reader, 750).expect("inspect read");
+            let inspect_facts: Vec<String> = inspect
+                .facts
+                .iter()
+                .map(|f| format!("{:?}", f.outcome))
+                .collect();
+            println!("R8 {name}: replay {replay_facts:?} inspect {inspect_facts:?}");
+            if replay_facts != inspect_facts
+                || inspect.facts.iter().any(|f| f.step != 750)
+                || replay.blobs_at(7, 750) != inspect.blobs_at(7, 750)
+            {
+                mismatches.push(format!(
+                    "{name}: replay {replay_facts:?} inspect {inspect_facts:?}"
+                ));
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "inspection facts must match replay facts at the target step: {mismatches:#?}"
+        );
+    }
+
+    #[test]
+    fn r8_later_steps_above_bound_returns_bound_exceeded() {
+        use cerulion_core::state_ring::{
+            encode_record, StateRecordHeader, RECORD_KIND_CHUNK_V2, STATE_RECORD_FORMAT_VERSION,
+            STATE_RECORD_PAYLOAD,
+        };
+        let mut cov = coverage(&[("alpha", Some(0))], 1);
+        cov.ring_ranks = BTreeMap::from([("r0".into(), 0)]);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("r8_later_steps.mcap");
+        {
+            let mut w = cerulion_bag::BagWriter::create(
+                &path,
+                cerulion_bag::BagWriterConfig::default(),
+                &[],
+            )
+            .expect("create bag");
+            w.write_attachment(
+                STATE_COVERAGE_ATTACHMENT,
+                "application/json",
+                0,
+                0,
+                serde_json::to_string(&cov).expect("ser cov").as_bytes(),
+            )
+            .expect("write cov");
+            w.write_attachment(
+                "__cerulion/trace_manifest_rank0.json",
+                "application/json",
+                0,
+                0,
+                &serde_json::to_vec(&serde_json::json!({"rank": 0, "node_ids": ["alpha"]}))
+                    .expect("serialize rank0"),
+            )
+            .expect("write rank0");
+            let state_id = w.state_channel_id();
+            let payload = vec![0xAAu8; STATE_RECORD_PAYLOAD];
+            let count = INSPECT_ITEM_BOUND + 2;
+            w.write_chunk(|c| {
+                for i in 0..count {
+                    let rec = encode_record(
+                        &StateRecordHeader {
+                            run_id: 7,
+                            step: 751 + i as u64,
+                            node_idx: 0,
+                            part: 0,
+                            kind: RECORD_KIND_CHUNK_V2,
+                            len: payload.len() as u32,
+                            rank: 0,
+                            format_version: STATE_RECORD_FORMAT_VERSION,
+                        },
+                        &payload,
+                    );
+                    c.write_message(state_id, i as u32, 1_000, 1_000, &[&rec])?;
+                }
+                Ok(())
+            })
+            .expect("write records");
+            w.finalize().expect("finalize");
+        }
+        let reader = BagReader::open(&path).expect("open");
+        let err = read_resume_anchors_for_step(&reader, 750)
+            .expect_err("later_steps above bound must return BoundExceeded");
+        match err {
+            InspectAnchorError::BoundExceeded(msg) => {
+                assert!(
+                    msg.contains("later_steps"),
+                    "error message must name later_steps: {msg}"
+                );
+            }
+            other => panic!("expected BoundExceeded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn r8_completed_above_bound_returns_bound_exceeded() {
+        use cerulion_core::state_ring::{
+            encode_record, StateRecordHeader, RECORD_KIND_FINAL_V2, STATE_RECORD_FORMAT_VERSION,
+        };
+        let mut cov = coverage(&[("alpha", Some(0))], 1);
+        cov.ring_ranks = BTreeMap::from([("r0".into(), 0)]);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("r8_completed.mcap");
+        {
+            let mut w = cerulion_bag::BagWriter::create(
+                &path,
+                cerulion_bag::BagWriterConfig::default(),
+                &[],
+            )
+            .expect("create bag");
+            w.write_attachment(
+                STATE_COVERAGE_ATTACHMENT,
+                "application/json",
+                0,
+                0,
+                serde_json::to_string(&cov).expect("ser cov").as_bytes(),
+            )
+            .expect("write cov");
+            w.write_attachment(
+                "__cerulion/trace_manifest_rank0.json",
+                "application/json",
+                0,
+                0,
+                &serde_json::to_vec(&serde_json::json!({"rank": 0, "node_ids": ["alpha"]}))
+                    .expect("serialize rank0"),
+            )
+            .expect("write rank0");
+            let state_id = w.state_channel_id();
+            let payload = [0x11u8; 8];
+            let count = INSPECT_ITEM_BOUND + 2;
+            w.write_chunk(|c| {
+                for i in 0..count {
+                    // Use unattributable node_idx values at step > target_step so
+                    // `completed` grows without adding `out.facts`.
+                    let rec = encode_record(
+                        &StateRecordHeader {
+                            run_id: 7,
+                            step: 751,
+                            node_idx: 10 + i as u32,
+                            part: 0,
+                            kind: RECORD_KIND_FINAL_V2,
+                            len: payload.len() as u32,
+                            rank: 0,
+                            format_version: STATE_RECORD_FORMAT_VERSION,
+                        },
+                        &payload,
+                    );
+                    c.write_message(state_id, i as u32, 1_000, 1_000, &[&rec])?;
+                }
+                Ok(())
+            })
+            .expect("write records");
+            w.finalize().expect("finalize");
+        }
+        let reader = BagReader::open(&path).expect("open");
+        let err = read_resume_anchors_for_step(&reader, 750)
+            .expect_err("completed above bound must return BoundExceeded");
+        match err {
+            InspectAnchorError::BoundExceeded(msg) => {
+                assert!(
+                    msg.contains("completed"),
+                    "error message must name completed: {msg}"
+                );
+            }
+            other => panic!("expected BoundExceeded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn r8_payload_bytes_above_bound_returns_bound_exceeded() {
+        use cerulion_core::state_ring::{
+            encode_record, StateRecordHeader, RECORD_KIND_CHUNK_V2, RECORD_KIND_FINAL_V2,
+            STATE_RECORD_FORMAT_VERSION, STATE_RECORD_PAYLOAD,
+        };
+        let mut cov = coverage(&[("alpha", Some(0)), ("beta", Some(1))], 1);
+        cov.ring_ranks = BTreeMap::from([("r0".into(), 0)]);
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Case 1: open multi-part buffer exceeds payload_byte_bound.
+        let open_path = dir.path().join("r8_open_payload.mcap");
+        {
+            let mut w = cerulion_bag::BagWriter::create(
+                &open_path,
+                cerulion_bag::BagWriterConfig::default(),
+                &[],
+            )
+            .expect("create bag");
+            w.write_attachment(
+                STATE_COVERAGE_ATTACHMENT,
+                "application/json",
+                0,
+                0,
+                serde_json::to_string(&cov).expect("ser cov").as_bytes(),
+            )
+            .expect("write cov");
+            w.write_attachment(
+                "__cerulion/trace_manifest_rank0.json",
+                "application/json",
+                0,
+                0,
+                &serde_json::to_vec(&serde_json::json!({"rank": 0, "node_ids": ["alpha", "beta"]}))
+                    .expect("serialize rank0"),
+            )
+            .expect("write rank0");
+            let state_id = w.state_channel_id();
+            let payload = vec![0xBBu8; STATE_RECORD_PAYLOAD];
+            w.write_chunk(|c| {
+                for part in 0..3u32 {
+                    let rec = encode_record(
+                        &StateRecordHeader {
+                            run_id: 7,
+                            step: 750,
+                            node_idx: 0,
+                            part,
+                            kind: RECORD_KIND_CHUNK_V2,
+                            len: payload.len() as u32,
+                            rank: 0,
+                            format_version: STATE_RECORD_FORMAT_VERSION,
+                        },
+                        &payload,
+                    );
+                    c.write_message(state_id, part, 1_000, 1_000, &[&rec])?;
+                }
+                Ok(())
+            })
+            .expect("write records");
+            w.finalize().expect("finalize");
+        }
+        let open_reader = BagReader::open(&open_path).expect("open");
+        let tight = InspectAnchorBounds {
+            item_bound: INSPECT_ITEM_BOUND,
+            payload_byte_bound: STATE_RECORD_PAYLOAD * 2,
+        };
+        let err = read_resume_anchors_for_step_with_bounds(&open_reader, 750, tight)
+            .expect_err("open payload above byte bound must return BoundExceeded");
+        match err {
+            InspectAnchorError::BoundExceeded(msg) => {
+                assert!(
+                    msg.contains("payload bytes"),
+                    "error must name payload bytes: {msg}"
+                );
+            }
+            other => panic!("expected BoundExceeded, got {other:?}"),
+        }
+
+        // Case 2: completed blobs in `out.blobs` exceed payload_byte_bound,
+        // while repeated replacement of one node's blob releases old bytes and
+        // stays under the bound.
+        let blobs_path = dir.path().join("r8_blobs_payload.mcap");
+        {
+            let mut w = cerulion_bag::BagWriter::create(
+                &blobs_path,
+                cerulion_bag::BagWriterConfig::default(),
+                &[],
+            )
+            .expect("create bag");
+            w.write_attachment(
+                STATE_COVERAGE_ATTACHMENT,
+                "application/json",
+                0,
+                0,
+                serde_json::to_string(&cov).expect("ser cov").as_bytes(),
+            )
+            .expect("write cov");
+            w.write_attachment(
+                "__cerulion/trace_manifest_rank0.json",
+                "application/json",
+                0,
+                0,
+                &serde_json::to_vec(&serde_json::json!({"rank": 0, "node_ids": ["alpha", "beta"]}))
+                    .expect("serialize rank0"),
+            )
+            .expect("write rank0");
+            let state_id = w.state_channel_id();
+            let payload = vec![0xCCu8; 100];
+            w.write_chunk(|c| {
+                // 5 replacements of node 0 (each 100 bytes; peak simultaneous
+                // during replacement is 200 bytes) then 100 bytes for node 1
+                // (total retained 200 bytes).
+                for i in 0..5u32 {
+                    let rec = encode_record(
+                        &StateRecordHeader {
+                            run_id: 7,
+                            step: 750,
+                            node_idx: 0,
+                            part: 0,
+                            kind: RECORD_KIND_FINAL_V2,
+                            len: payload.len() as u32,
+                            rank: 0,
+                            format_version: STATE_RECORD_FORMAT_VERSION,
+                        },
+                        &payload,
+                    );
+                    c.write_message(state_id, i, 1_000, 1_000, &[&rec])?;
+                }
+                let rec = encode_record(
+                    &StateRecordHeader {
+                        run_id: 7,
+                        step: 750,
+                        node_idx: 1,
+                        part: 0,
+                        kind: RECORD_KIND_FINAL_V2,
+                        len: payload.len() as u32,
+                        rank: 0,
+                        format_version: STATE_RECORD_FORMAT_VERSION,
+                    },
+                    &payload,
+                );
+                c.write_message(state_id, 5, 1_000, 1_000, &[&rec])?;
+                Ok(())
+            })
+            .expect("write records");
+            w.finalize().expect("finalize");
+        }
+        let blobs_reader = BagReader::open(&blobs_path).expect("open");
+        // Under a 250-byte bound, 5 replacements of 100 bytes + node 1's 100
+        // bytes succeed because each replacement releases the prior 100 bytes.
+        let ok_bounds = InspectAnchorBounds {
+            item_bound: INSPECT_ITEM_BOUND,
+            payload_byte_bound: 250,
+        };
+        let (anchors, _) = read_resume_anchors_for_step_with_bounds(&blobs_reader, 750, ok_bounds)
+            .expect("replacements releasing old bytes must stay under 250-byte bound");
+        assert_eq!(anchors.blobs_at(7, 750).len(), 2);
+
+        // Under a 150-byte bound, retaining both blobs (or replacing a 100-byte
+        // blob with a second 100-byte blob) exceeds the bound.
+        let too_tight = InspectAnchorBounds {
+            item_bound: INSPECT_ITEM_BOUND,
+            payload_byte_bound: 150,
+        };
+        let err = read_resume_anchors_for_step_with_bounds(&blobs_reader, 750, too_tight)
+            .expect_err("completed blobs above byte bound must return BoundExceeded");
+        match err {
+            InspectAnchorError::BoundExceeded(msg) => {
+                assert!(
+                    msg.contains("payload bytes"),
+                    "error must name payload bytes: {msg}"
+                );
+            }
+            other => panic!("expected BoundExceeded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn r8_completed_multipart_later_steps_do_not_trigger_bound_exceeded() {
+        use cerulion_core::state_ring::{
+            encode_record, StateRecordHeader, RECORD_KIND_CHUNK_V2, RECORD_KIND_FINAL_V2,
+            STATE_RECORD_FORMAT_VERSION, STATE_RECORD_PAYLOAD,
+        };
+        let mut cov = coverage(&[("alpha", Some(0))], 1);
+        cov.ring_ranks = BTreeMap::from([("r0".into(), 0)]);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("r8_completed_multipart_later.mcap");
+        {
+            let mut w = cerulion_bag::BagWriter::create(
+                &path,
+                cerulion_bag::BagWriterConfig::default(),
+                &[],
+            )
+            .expect("create bag");
+            w.write_attachment(
+                STATE_COVERAGE_ATTACHMENT,
+                "application/json",
+                0,
+                0,
+                serde_json::to_string(&cov).expect("ser cov").as_bytes(),
+            )
+            .expect("write cov");
+            w.write_attachment(
+                "__cerulion/trace_manifest_rank0.json",
+                "application/json",
+                0,
+                0,
+                &serde_json::to_vec(&serde_json::json!({"rank": 0, "node_ids": ["alpha"]}))
+                    .expect("serialize rank0"),
+            )
+            .expect("write rank0");
+            let state_id = w.state_channel_id();
+            let full_chunk = vec![0xAAu8; STATE_RECORD_PAYLOAD];
+            let tail = vec![0xBBu8; 32];
+            w.write_chunk(|c| {
+                // Target step 750 completes cleanly.
+                let target_rec = encode_record(
+                    &StateRecordHeader {
+                        run_id: 7,
+                        step: 750,
+                        node_idx: 0,
+                        part: 0,
+                        kind: RECORD_KIND_FINAL_V2,
+                        len: tail.len() as u32,
+                        rank: 0,
+                        format_version: STATE_RECORD_FORMAT_VERSION,
+                    },
+                    &tail,
+                );
+                c.write_message(state_id, 0, 1_000, 1_000, &[&target_rec])?;
+                // 20 completed 2-part checkpoints after target_step, well above
+                // the injected item_bound of 4, while live later_steps never exceeds 1.
+                for i in 0..20u64 {
+                    let p0 = encode_record(
+                        &StateRecordHeader {
+                            run_id: 7,
+                            step: 751 + i,
+                            node_idx: 0,
+                            part: 0,
+                            kind: RECORD_KIND_CHUNK_V2,
+                            len: full_chunk.len() as u32,
+                            rank: 0,
+                            format_version: STATE_RECORD_FORMAT_VERSION,
+                        },
+                        &full_chunk,
+                    );
+                    let p1 = encode_record(
+                        &StateRecordHeader {
+                            run_id: 7,
+                            step: 751 + i,
+                            node_idx: 0,
+                            part: 1,
+                            kind: RECORD_KIND_FINAL_V2,
+                            len: tail.len() as u32,
+                            rank: 0,
+                            format_version: STATE_RECORD_FORMAT_VERSION,
+                        },
+                        &tail,
+                    );
+                    c.write_message(state_id, (1 + i * 2) as u32, 1_000, 1_000, &[&p0])?;
+                    c.write_message(state_id, (2 + i * 2) as u32, 1_000, 1_000, &[&p1])?;
+                }
+                Ok(())
+            })
+            .expect("write records");
+            w.finalize().expect("finalize");
+        }
+        let reader = BagReader::open(&path).expect("open");
+        let tight = InspectAnchorBounds {
+            item_bound: 4,
+            payload_byte_bound: INSPECT_PAYLOAD_BYTE_BOUND,
+        };
+        let (anchors, _) = read_resume_anchors_for_step_with_bounds(&reader, 750, tight)
+            .expect("completed multi-part later steps must release live budget and succeed");
+        assert_eq!(anchors.facts.len(), 1);
+        assert_eq!(anchors.facts[0].outcome, AnchorOutcome::Complete);
     }
 }

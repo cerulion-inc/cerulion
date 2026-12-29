@@ -108,6 +108,9 @@ const REGION: &[Scanned] = &[
         path: "crates/cerulion_bagd/src/lib.rs",
         allowed: &[
             "\"\\\"partial\\\"\",",
+            // Assertions about the two resim verdicts themselves.
+            r#"starts_with("PARTIAL RECONSTRUCTED")"#,
+            r#"starts_with("PARTIAL UNVERIFIED")"#,
             "PARTIAL STEP heading the trace. A mid-run attach",
             "PARTIAL: some live-topic scans failed, so the untapped list",
             "Partial, and warning on that would train the operator",
@@ -300,7 +303,7 @@ fn every_allow_entry_matches_a_line_and_the_region_is_not_empty() {
 /// A LITERAL, and the only number in this file. It moves only when a person has
 /// read the sentence that moved it, which is what makes it a control rather
 /// than a second copy of the list's length.
-const ALLOW_LIST_ENTRIES: usize = 87;
+const ALLOW_LIST_ENTRIES: usize = 89;
 
 /// The SHARED clause the six operator-facing sentences carry, word for word.
 ///

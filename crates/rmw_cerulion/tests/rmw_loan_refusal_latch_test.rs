@@ -260,6 +260,16 @@ fn default_qos() -> ffi::rmw_qos_profile_t {
     }
 }
 
+fn ensure_refusal_test_env_and_hook() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        std::env::set_var("ROS_DISABLE_LOANED_MESSAGES", "0");
+        std::mem::forget(rmw_cerulion::heaphook::TestHookGuard::install(
+            rmw_cerulion::heaphook::HookApi::inert(),
+        ));
+    });
+}
+
 unsafe fn setup_pair(
     ts: *const ffi::rosidl_message_type_support_t,
     tag: &str,
@@ -270,6 +280,7 @@ unsafe fn setup_pair(
     *mut ffi::rmw_subscription_t,
     String,
 ) {
+    ensure_refusal_test_env_and_hook();
     let node = setup_node(&format!("{tag}_node_{suffix}"));
     let ros_topic = format!("/rmw_refusal/{tag}/{suffix}");
     let topic = CString::new(ros_topic.clone()).expect("topic");
@@ -1224,6 +1235,7 @@ unsafe fn setup_pair_on_ceiling(
 ) {
     // The node first: it brings up the runtime whose transport mints the
     // foreign service.
+    ensure_refusal_test_env_and_hook();
     let node = setup_node(&format!("{tag}_node_{suffix}"));
     let rt = rmw_cerulion::runtime::runtime().expect("runtime");
     let ros_topic = format!("/rmw_refusal/{tag}/{suffix}");

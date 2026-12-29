@@ -104,7 +104,7 @@ fn command_frame_variants_round_trip_exact_oracle_bytes() {
     };
     let clear = Command::EstopClear {
         reason: "workspace clear".into(),
-        stop_generation: 8,
+        stop_generation: Some(8),
     };
     let cases = [
         (
@@ -128,8 +128,18 @@ fn command_frame_variants_round_trip_exact_oracle_bytes() {
             cmd(46, clear),
         ),
         (
-            r#"{"call_id":18446744073709551615,"tool":"move_joints","args":{"targets":{"j1":{"position":0.0,"speed":2.2250738585072014e-308}},"stop_generation":18446744073709551615}}"#,
-            move_cmd(u64::MAX, max_t, u64::MAX),
+            r#"{"call_id":47,"tool":"estop_clear","args":{"reason":"ok"}}"#,
+            cmd(
+                47,
+                Command::EstopClear {
+                    reason: "ok".into(),
+                    stop_generation: None,
+                },
+            ),
+        ),
+        (
+            r#"{"call_id":9007199254740991,"tool":"move_joints","args":{"targets":{"j1":{"position":0.0,"speed":2.2250738585072014e-308}},"stop_generation":18446744073709551615}}"#,
+            move_cmd((1u64 << 53) - 1, max_t, u64::MAX),
         ),
     ];
     for (oracle, expected) in cases {
@@ -173,8 +183,15 @@ fn outcome_variants_round_trip_exact_oracle_bytes() {
             out(3, Rejected, Some("latched"), 12, None, (true, 1, Stopped)),
         ),
         (
-            r#"{"call_id":4,"outcome":"unknown","reason":"timeout","observation_seq":13,"stop":{"latched":true,"generation":2,"motion":"moving"}}"#,
-            out(4, Unknown, Some("timeout"), 13, None, (true, 2, Moving)),
+            r#"{"call_id":9007199254740991,"outcome":"unknown","reason":"timeout","observation_seq":13,"stop":{"latched":true,"generation":2,"motion":"moving"}}"#,
+            out(
+                (1u64 << 53) - 1,
+                Unknown,
+                Some("timeout"),
+                13,
+                None,
+                (true, 2, Moving),
+            ),
         ),
     ];
     for (oracle, expected) in cases {
@@ -291,7 +308,7 @@ fn invalid_frames_are_refused_across_all_three_parsers() {
             r#"{"call_id":1,"tool":"move_joints","args":{"stop_generation":0}}"#,
             r#"{"call_id":1,"tool":"move_joints","args":{"targets":{"j1":{"position":0.0}},"stop_generation":0}}"#,
             r#"{"call_id":1,"tool":"estop","args":{"stop_generation":1}}"#,
-            r#"{"call_id":1,"tool":"estop_clear","args":{"reason":"ok"}}"#,
+            r#"{"call_id":1,"tool":"estop_clear","args":{"stop_generation":1}}"#,
             // Wrong type, negative/fractional/overflow integers, non-finite JSON, truncated, trailing.
             "[]",
             r#"{"call_id":1,"tool":"hold","args":[]}"#,
@@ -343,6 +360,41 @@ fn invalid_frames_are_refused_across_all_three_parsers() {
         ],
         Observation::parse,
     );
+}
+
+#[test]
+fn call_ids_at_the_json_limit_are_refused_on_read_and_write() {
+    let command = r#"{"call_id":9007199254740992,"tool":"hold","args":{"stop_generation":0}}"#;
+    let outcome = r#"{"call_id":9007199254740992,"outcome":"completed","observation_seq":1,"stop":{"latched":false,"generation":0,"motion":"stopped"}}"#;
+    assert!(CommandFrame::parse(command)
+        .unwrap_err()
+        .to_string()
+        .contains("call_id"));
+    assert!(Outcome::parse(outcome)
+        .unwrap_err()
+        .to_string()
+        .contains("call_id"));
+    assert!(serde_json::from_str::<Outcome>(outcome).is_err());
+
+    for call_id in [1u64 << 53, u64::MAX] {
+        let cmd = CommandFrame {
+            call_id,
+            command: Command::Hold { stop_generation: 0 },
+        };
+        let result = out(
+            call_id,
+            OutcomeKind::Completed,
+            None,
+            1,
+            None,
+            (false, 0, StopMotion::Stopped),
+        );
+        let want = FrameError::Json(format!("call_id {call_id} must be below 2^53"));
+        assert_bad(cmd.validate(), cmd.to_json(), want.clone());
+        assert_bad(result.validate(), result.to_json(), want);
+        assert!(serde_json::to_string(&cmd).is_err());
+        assert!(serde_json::to_string(&result).is_err());
+    }
 }
 
 #[test]
@@ -437,11 +489,11 @@ fn every_frame_error_variant_formats_meaningful_message() {
     ];
     for err in errors {
         let token = match &err {
-            FrameError::Json(_) => "invalid frame JSON",
-            FrameError::UnknownTool(_) => "unknown command tool",
+            FrameError::Json(_) => "invalid frame JSON: unexpected eof",
+            FrameError::UnknownTool(_) => "unknown command tool `bogus`",
             FrameError::EmptyTargets => "at least one joint",
-            FrameError::NonPositiveSpeed { .. } => "speed must be positive",
-            FrameError::NonFinite { .. } => "non-finite number",
+            FrameError::NonPositiveSpeed { .. } => "joint `j1` speed must be positive",
+            FrameError::NonFinite { .. } => "non-finite number in `targets.j1.position`",
         };
         assert!(err.to_string().contains(token), "got: {err}");
     }

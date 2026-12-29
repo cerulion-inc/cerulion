@@ -17,6 +17,7 @@ on:
       - 'crates/cerulion_cli/**'
       - 'crates/cerulion_cli_engine/**'
       - 'crates/cerulion_cli_tui/**'
+      - 'crates/cerulion_codegen/**'
       - 'crates/cerulion_connectd/**'
       - 'crates/cerulion_core/**'
       - 'crates/cerulion_dds/**'
@@ -41,6 +42,9 @@ on:
       - 'Cargo.lock'
       - 'tools/scripts/android_e2e_probe_verdict.sh'
       - 'tools/scripts/android_emulator_e2e.sh'
+      - 'tools/ci/rust_stable.txt'
+      - 'tools/ci/read_rust_stable.sh'
+      - '.github/actions/setup-rust/action.yml'
       - '.github/workflows/android-e2e.yml'
   pull_request:
     paths:
@@ -52,6 +56,7 @@ on:
       - 'crates/cerulion_cli/**'
       - 'crates/cerulion_cli_engine/**'
       - 'crates/cerulion_cli_tui/**'
+      - 'crates/cerulion_codegen/**'
       - 'crates/cerulion_connectd/**'
       - 'crates/cerulion_core/**'
       - 'crates/cerulion_dds/**'
@@ -76,6 +81,9 @@ on:
       - 'Cargo.lock'
       - 'tools/scripts/android_e2e_probe_verdict.sh'
       - 'tools/scripts/android_emulator_e2e.sh'
+      - 'tools/ci/rust_stable.txt'
+      - 'tools/ci/read_rust_stable.sh'
+      - '.github/actions/setup-rust/action.yml'
       - '.github/workflows/android-e2e.yml'
   # A `merge_group` run is treated like a `pull_request` run. The queue's
   # required contexts must appear with the same names, so this trigger is
@@ -89,7 +97,7 @@ permissions:
   contents: read
 
 env:
-  CACHE_SAVE_NAMESPACES: ${{ vars.CACHE_SAVE_NAMESPACES || 'macOS Linux' }}
+  CACHE_SAVE_NAMESPACES: ${{ vars.CACHE_SAVE_NAMESPACES || 'macOS Linux py-macOS py-Linux macOS-shard1 macOS-shard2' }}
   CACHE_SAVE_ON_PULL_REQUEST: ${{ vars.CACHE_SAVE_ON_PULL_REQUEST }}
   CERULION_LOGIN_GATE: "off"
 
@@ -129,9 +137,8 @@ jobs:
           df -h /
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        uses: ./.github/actions/setup-rust
         with:
-          toolchain: stable
           targets: x86_64-linux-android
 
       - name: Install Android NDK

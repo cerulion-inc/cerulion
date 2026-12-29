@@ -108,7 +108,11 @@ random id is replaced, so later anonymous events are never joined to the
 previous account.
 
 These commands record no event at all: `cerulion telemetry`, `cerulion
-completions`, `cerulion bagd` (the recorder daemon), and the internal
+completions`, `cerulion fleet check`, `cerulion fleet diff`, `cerulion fleet test`,
+`cerulion fleet fingerprint`, `cerulion fleet prepare`, `cerulion fleet seal`,
+`cerulion fleet receive`,
+`cerulion fleet verify`, `cerulion fleet collector-id`,
+`cerulion bagd` (the recorder daemon), and the internal
 subprocesses a command starts for itself.
 
 No CLI command sends a usage event, or shows the notice below, while the

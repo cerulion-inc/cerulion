@@ -1,12 +1,13 @@
 import re
-
-import numpy as np
-import pytest
+import subprocess
 
 import cerulion
-
+import numpy as np
+import pytest
+from cerulion.msgs.geometry_msgs import PoseArray
+from cerulion.msgs.sensor_msgs import Image, JointState
+from cerulion.msgs.tf2_msgs import TFMessage
 from conftest import finish_proc, spawn_fixture, unique_topic, wait_ready
-
 
 VECTOR3_MSG = "float64 x\nfloat64 y\nfloat64 z\n"
 TIME_MSG = "int32 sec\nuint32 nanosec\n"
@@ -56,64 +57,93 @@ def output_frame_hex(output):
     return match.group(1)
 
 
-def test_rust_vector3_decodes_as_typed_message(session, fixture_bin):
-    schemas = ros_schemas()
-    topic = unique_topic("interop-rust-vector3")
-    proc = spawn_fixture(
+def start_typed_publisher(fixture_bin, topic, schema):
+    """Start `publish-typed` held on stdin: it publishes its one frame on the
+    request line, after the subscriber exists, and lives until stdin closes
+    (`finish_proc` closes it), so a stopped test machine cannot make it
+    publish early or exit before the subscriber maps its segment."""
+    return spawn_fixture(
         fixture_bin,
         [
             "publish-typed",
             "--topic",
             topic,
             "--schema",
-            "geometry_msgs/Vector3",
+            schema,
             "--count",
             "1",
+            "--hold-stdin",
+            "yes",
         ],
+        stdin=subprocess.PIPE,
     )
-    wait_ready(proc)
-    sub = session.subscriber(topic, schema="geometry_msgs/Vector3", schemas=schemas)
-    frame = sub.receive(5000)
-    assert frame is not None
-    message = frame.view()
-    assert (message.x, message.y, message.z) == (1.5, -2.25, 1e-3)
-    finish_proc(proc)
+
+
+def request_publish(proc):
+    proc.stdin.write("publish\n")
+    proc.stdin.flush()
+
+
+def _abort_proc(proc):
+    if proc.stdin is not None:
+        proc.stdin.close()
+    if proc.poll() is None:
+        proc.kill()
+    proc.wait()
+
+
+def test_rust_vector3_decodes_as_typed_message(session, fixture_bin):
+    schemas = ros_schemas()
+    topic = unique_topic("interop-rust-vector3")
+    proc = start_typed_publisher(fixture_bin, topic, "geometry_msgs/Vector3")
+    frame = None
+    try:
+        wait_ready(proc)
+        sub = session.subscriber(topic, schema="geometry_msgs/Vector3", schemas=schemas)
+        request_publish(proc)
+        frame = sub.receive(30000)
+        assert frame is not None
+        message = frame.view()
+        assert (message.x, message.y, message.z) == (1.5, -2.25, 1e-3)
+    except BaseException:
+        if frame is not None:
+            frame.release()
+        _abort_proc(proc)
+        raise
     frame.release()
+    finish_proc(proc)
 
 
 def test_rust_laserscan_decodes_as_typed_message(session, fixture_bin):
     schemas = ros_schemas()
     topic = unique_topic("interop-rust-laserscan")
-    proc = spawn_fixture(
-        fixture_bin,
-        [
-            "publish-typed",
-            "--topic",
-            topic,
-            "--schema",
-            "sensor_msgs/LaserScan",
-            "--count",
-            "1",
-        ],
-    )
-    wait_ready(proc)
-    sub = session.subscriber(topic, schema="sensor_msgs/LaserScan", schemas=schemas)
-    frame = sub.receive(5000)
-    assert frame is not None
-    message = frame.view()
-    assert message.angle_min == pytest.approx(-1.5)
-    assert message.angle_max == pytest.approx(1.5)
-    assert message.angle_increment == pytest.approx(0.25)
-    assert message.time_increment == pytest.approx(0.001)
-    assert message.scan_time == pytest.approx(0.1)
-    assert message.range_min == pytest.approx(0.2)
-    assert message.range_max == pytest.approx(30.0)
-    np.testing.assert_allclose(message.ranges, [1.5, 2.25, 3.0, 0.5])
-    np.testing.assert_allclose(message.intensities, [10.0, 20.0, 30.0, 40.0])
-    assert message.header.stamp.sec == 7
-    assert message.header.frame_id == "laser"
-    finish_proc(proc)
+    proc = start_typed_publisher(fixture_bin, topic, "sensor_msgs/LaserScan")
+    frame = None
+    try:
+        wait_ready(proc)
+        sub = session.subscriber(topic, schema="sensor_msgs/LaserScan", schemas=schemas)
+        request_publish(proc)
+        frame = sub.receive(30000)
+        assert frame is not None
+        message = frame.view()
+        assert message.angle_min == pytest.approx(-1.5)
+        assert message.angle_max == pytest.approx(1.5)
+        assert message.angle_increment == pytest.approx(0.25)
+        assert message.time_increment == pytest.approx(0.001)
+        assert message.scan_time == pytest.approx(0.1)
+        assert message.range_min == pytest.approx(0.2)
+        assert message.range_max == pytest.approx(30.0)
+        np.testing.assert_allclose(message.ranges, [1.5, 2.25, 3.0, 0.5])
+        np.testing.assert_allclose(message.intensities, [10.0, 20.0, 30.0, 40.0])
+        assert message.header.stamp.sec == 7
+        assert message.header.frame_id == "laser"
+    except BaseException:
+        if frame is not None:
+            frame.release()
+        _abort_proc(proc)
+        raise
     frame.release()
+    finish_proc(proc)
 
 
 def _python_to_rust(schema, payload, session, fixture_bin, schemas, name, expected_values):
@@ -266,6 +296,75 @@ def test_python_dict_pins_laserscan_bytes(session, fixture_bin):
         "interop-python-dict-laserscan",
         LASER_SCAN_VALUES,
     )
+
+
+@pytest.mark.parametrize("loan", [False, True], ids=["publish", "loan"])
+def test_builtin_complex_writes_decode_in_the_rust_walker(session, loan):
+    header = {"stamp": {"sec": 7, "nanosec": 91}, "frame_id": "cámara"}
+    rotation = {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0}
+    position = {"x": 1.0, "y": -2.0, "z": 3.0}
+    pose = {"position": position, "orientation": rotation}
+    transform = {
+        "transform": {"translation": position, "rotation": rotation},
+        "header": header,
+        "child_frame_id": "wheel",
+    }
+    cases = [
+        (Image, {
+            "height": 1, "width": 3, "is_bigendian": 0, "step": 3, "data": [9, 17, 255],
+            "header": header, "encoding": "mono8",
+        }, ("header", "encoding")),
+        (JointState, {
+            "header": header, "name": ("rótula", "wheel"), "position": [-0.5, 2.0],
+            "velocity": [1.0, -2.0], "effort": [],
+        }, ("header", "name")),
+        (PoseArray, {"header": header, "poses": [pose, pose]}, ("header", "poses")),
+        (TFMessage, {
+            "transforms": [transform, dict(transform, child_frame_id="camera")],
+        }, ("transforms",)),
+    ]
+    schemas = cerulion.SchemaSet.builtins()
+    for cls, values, seeds in cases:
+        topic = unique_topic("interop-builtins")
+        pub = session.publisher(topic, schema=cls)
+        sub = session.subscriber(topic, schema=cls)
+        layout = schemas.layout(cls.__cerulion_schema__)
+        if loan:
+            fields = {name: values[name] for name in seeds}
+            fields.update({
+                field.name: len(values[field.name]) for field in layout.variable_fields
+                if field.name not in seeds
+            })
+            with pub.loan(**fields) as message:
+                for name in values.keys() - seeds:
+                    message[name] = values[name]
+        else:
+            pub.publish(values)
+        frame = sub.receive(1000)
+        assert frame is not None
+        assert bytes(frame.payload) == schemas.encode_body(cls, values)
+        view = frame.view()
+        if cls is Image:
+            assert (view.height, view.width, view.step) == (1, 3, 3)
+            assert (view.encoding, bytes(view.data)) == ("mono8", b"\x09\x11\xff")
+        if cls is JointState:
+            assert view.name == ["rótula", "wheel"]
+            assert view.position.tolist() == [-0.5, 2.0]
+            assert view.velocity.tolist() == [1.0, -2.0]
+        if cls is PoseArray:
+            assert len(view.poses) == 2
+            assert [p.position.y for p in view.poses] == [-2.0, -2.0]
+            assert view.poses[1].orientation.w == 1.0
+        if cls is TFMessage:
+            assert [t.child_frame_id for t in view.transforms] == ["wheel", "camera"]
+            assert view.transforms[0].transform.translation.z == 3.0
+            headers = [t.header for t in view.transforms]
+        else:
+            headers = [view.header]
+        for decoded in headers:
+            assert (decoded.stamp.sec, decoded.stamp.nanosec) == (7, 91)
+            assert decoded.frame_id == "cámara"
+        frame.release()
 
 
 def test_rust_subscribe_typed_rejects_wrong_schema_hash(session, fixture_bin):

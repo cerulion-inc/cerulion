@@ -159,7 +159,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::layout::{LayoutResolver, WireLayout};
 use super::nested_index::NestedIndex;
-use super::schema::{FieldType, MessageSchema};
+use super::{FieldType, MessageSchema};
 use crate::shm_runtime::read_offset_entry;
 use crate::wire::WireHeader;
 
@@ -1774,7 +1774,7 @@ fn decode_str_or_bytes(bytes: &[u8]) -> FrameValueKind<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codegen::schema::{FieldDef, FieldType, MessageSchema};
+    use crate::codegen::{FieldDef, FieldType, MessageSchema};
     use crate::shm_runtime::write_offset_entry;
     use crate::wire::WireHeader;
 

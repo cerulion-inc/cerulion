@@ -39,9 +39,7 @@ fn join_helper<T>(helper: std::thread::JoinHandle<T>) -> T {
 /// instant it is installed and moves only when the retry loop sleeps, each
 /// sleep waking `late` after the delay asked for. Round trips take no scripted
 /// time, and the loop compares scripted instants only with each other, so the
-/// schedule does not depend on how fast the host runs. The budget's end, also
-/// the retry round trips' real I/O deadline, is never earlier than the install
-/// instant plus `HANG_BOUND` plus the whole budget.
+/// schedule does not depend on how fast the host runs.
 struct ScriptedClock {
     start: Instant,
     slept: Duration,
@@ -325,6 +323,98 @@ fn busy_mirror_retry_schedule_has_attempt_and_time_limits() {
     }
     assert_eq!(mirror_busy_delay(0, Duration::ZERO), None);
     assert_eq!(MIRROR_BUSY_BUDGET, Duration::from_secs(2));
+}
+
+#[test]
+fn busy_mirror_accepted_retry_keeps_full_round_trip_deadline() {
+    use super::super::MIRROR_BUSY_BUDGET;
+    // Run observe and demand concurrently so the test waits one cold-WAN-like
+    // reply delay (~2.15s) instead of two. The reply arrives after
+    // MIRROR_BUSY_BUDGET (2s) but well inside ROUNDTRIP_TIMEOUT (5s).
+    let delay = MIRROR_BUSY_BUDGET + Duration::from_millis(150);
+    let handles: Vec<_> = [true, false]
+        .into_iter()
+        .map(|observer| {
+            std::thread::spawn(move || {
+                let (stream, mut peer) = UnixStream::pair().unwrap();
+                peer.set_read_timeout(Some(HANG_BOUND)).unwrap();
+                peer.write_all(
+                    b"{\"hello\":\"cerulion-netd\",\"protocol\":11,\"wire_header\":2}\n",
+                )
+                .unwrap();
+                let mut client = NetdClient::finish_bounded_handshake(
+                    stream,
+                    "no-reconnect.sock".into(),
+                    deadline(),
+                )
+                .unwrap();
+                let worker = std::thread::spawn(move || {
+                    let mut reader = BufReader::new(peer.try_clone().unwrap());
+                    let mut attempts = 0usize;
+                    let mut held = false;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap() == 0 {
+                            break;
+                        }
+                        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let id = request["id"].as_u64().unwrap();
+                        let method = request["method"].as_str().unwrap();
+                        let reply = if request["topic"] == "/held" && method == "demand" {
+                            held = true;
+                            serde_json::json!({"id":id,"robot":"arm","topic":"/held",
+                                "refcount":1,"mirror_created":true})
+                        } else if method == "release" {
+                            assert!(held, "retry lost the pre-existing demand");
+                            held = false;
+                            serde_json::json!({"id":id,"robot":"arm","topic":"/held",
+                                "refcount":0,"last_release":true})
+                        } else {
+                            attempts += 1;
+                            if attempts == 1 {
+                                serde_json::json!({"method":"error","id":id,
+                                    "error":crate::account_access::CONTROLLER_BUSY,
+                                    "robot":"arm","topic":"/topic"})
+                            } else {
+                                std::thread::sleep(delay);
+                                if method == "observe" {
+                                    serde_json::json!({"id":id,"robot":"arm","topic":"/topic",
+                                        "refcount":1,"mirror_created":true,"local_topic":"/topic"})
+                                } else {
+                                    serde_json::json!({"id":id,"robot":"arm","topic":"/topic",
+                                        "refcount":1,"mirror_created":true})
+                                }
+                            }
+                        };
+                        if writeln!(peer, "{reply}").is_err() {
+                            break;
+                        }
+                    }
+                    (attempts, held)
+                });
+                client.demand("arm", "/held", 7).unwrap();
+                let reply = if observer {
+                    client
+                        .observe("arm", "/topic", 7)
+                        .map(|reply| reply.demand)
+                        .unwrap()
+                } else {
+                    client.demand("arm", "/topic", 7).unwrap()
+                };
+                assert_eq!(
+                    (reply.robot.as_str(), reply.topic.as_str(), reply.refcount),
+                    ("arm", "/topic", 1)
+                );
+                assert!(!client.poisoned);
+                assert!(client.release("arm", "/held").unwrap().last_release);
+                drop(client);
+                assert_eq!(join_helper(worker), (2, false));
+            })
+        })
+        .collect();
+    for handle in handles {
+        join_helper(handle);
+    }
 }
 
 #[test]

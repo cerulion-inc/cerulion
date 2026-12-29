@@ -323,7 +323,7 @@ mod cli_parser_parity {
                 SchemaSet::from_workspace_dir(&root.join(ws)).expect("workspace");
             assert!(warnings.is_empty(), "{warnings:?}");
             // The workspace loader yields the YAML schemas first, then the
-            // `schemas/<pkg>/msg/*.msg` store (go2 ships one such file).
+            // `schemas/<pkg>/msg/*.msg` store.
             let ws_shape = ir_shape(from_ws.schemas());
             assert_eq!(
                 &ws_shape[..expected.len()],
@@ -340,7 +340,21 @@ mod cli_parser_parity {
                 .map(|(name, _, _)| name.as_str())
                 .collect();
             let expected_store: &[&str] = if ws == "go2" {
-                &["unitree_go/Go2FrontVideoData"]
+                &[
+                    "unitree_go/BmsCmd",
+                    "unitree_go/BmsState",
+                    "unitree_go/Go2FrontVideoData",
+                    "unitree_go/IMUState",
+                    "unitree_go/LowCmd",
+                    "unitree_go/LowState",
+                    "unitree_go/MotorCmd",
+                    "unitree_go/MotorState",
+                    "unitree_hg/IMUState",
+                    "unitree_hg/LowCmd",
+                    "unitree_hg/LowState",
+                    "unitree_hg/MotorCmd",
+                    "unitree_hg/MotorState",
+                ]
             } else {
                 &[]
             };

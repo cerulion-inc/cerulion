@@ -223,7 +223,10 @@ fn node_run_e2e_wires_temp_graph_publishes_and_cleans_up_on_sigint() {
     // a second `cerulion topic echo` subprocess against the derived topic
     // must observe at least one delivered (50ms-period) frame.
     let (mut echo_guard, echo_stdout) = spawn_topic_echo(tmp.path(), &topic);
-    std::thread::sleep(Duration::from_millis(1000));
+    // Wait for the first displayed frame, not a fixed time: starting the process,
+    // resolving the topic and opening the subscriber take as long as the runner lets
+    // them. The deadline only stops an echo that never shows one.
+    wait_for_log_line(&echo_stdout, "seq=", Duration::from_secs(30));
     send_signal(echo_guard.0.id(), libc::SIGINT);
     let echo_status = wait_bounded(&mut echo_guard.0, Duration::from_secs(10))
         .expect("topic echo did not exit after SIGINT");

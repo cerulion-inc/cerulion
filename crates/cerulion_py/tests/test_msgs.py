@@ -14,6 +14,7 @@ import pytest
 import cerulion
 from cerulion.msgs import _stubs
 from cerulion.msgs.geometry_msgs import Point, Pose, Vector3
+from cerulion.msgs.sensor_msgs import NavSatStatus
 
 # The wire hash of geometry_msgs/Vector3, as the Rust message crate stamps it
 # (pinned by the node host fixtures and the CLI e2e).
@@ -77,6 +78,32 @@ def test_a_builtin_class_names_its_schema_and_hash():
 def test_a_message_class_cannot_be_called():
     with pytest.raises(TypeError, match="Vector3 is a message type"):
         Vector3()
+
+
+def test_schema_constants_have_python_types_and_follow_schema_redefinitions():
+    assert NavSatStatus.STATUS_FIX == 0
+    assert type(NavSatStatus.STATUS_FIX) is int
+    schemas = cerulion.SchemaSet()
+    schemas.add_rosmsg(
+        'bool FLAG=true\nuint64 MAX=18446744073709551615\n'
+        'float64 GAIN=0.5\nstring LABEL="cam"\nint32 HIDDEN=7\nint32 HIDDEN\n',
+        "demo_pkg/Limits",
+    )
+    cls = schemas.message_type("demo_pkg/Limits")
+    assert cls.FLAG is True
+    assert type(cls.MAX) is int and cls.MAX == 2**64 - 1
+    assert type(cls.GAIN) is float and cls.GAIN == 0.5
+    assert type(cls.LABEL) is str and cls.LABEL == "cam"
+    assert not hasattr(cls, "HIDDEN")
+    stub = _stubs.render_module(schemas, "demo_pkg")
+    for name, annotation in (("FLAG", "bool"), ("MAX", "int"), ("GAIN", "float"), ("LABEL", "str")):
+        assert f"    {name}: _ClassVar[{annotation}]" in stub
+    assert "HIDDEN: _ClassVar" not in stub
+
+    schemas.add_rosmsg("bool FLAG=false\nint32 HIDDEN\n", "demo_pkg/Limits")
+    assert schemas.message_type("demo_pkg/Limits") is cls
+    assert cls.FLAG is False
+    assert not hasattr(cls, "MAX")
 
 
 def test_an_unknown_package_or_message_is_an_import_error():
@@ -391,8 +418,9 @@ def test_workspace_stubs_hold_every_package(tmp_path):
     # sensor_msgs) as the workspace renders them.
     builtins = cerulion.SchemaSet.builtins()
     expected = {f"msgs/{module}.pyi" for module in _stubs._modules(builtins)}
-    expected |= {"msgs/__init__.pyi", "msgs/demo_pkg.pyi", "py.typed"}
+    expected |= {"__init__.pyi", "msgs/__init__.pyi", "msgs/demo_pkg.pyi", "py.typed"}
     assert names == expected
+    assert (base / "__init__.pyi").read_text() == (MSGS_DIR.parent / "__init__.pyi").read_text()
     std = (base / "msgs" / "std_msgs.pyi").read_text()
     assert std == (MSGS_DIR / "std_msgs.pyi").read_text()
     for module in ("geometry_msgs", "sensor_msgs"):
@@ -420,13 +448,33 @@ def test_pyright_types_builtin_and_workspace_imports_through_the_stubs(tmp_path)
     assert made.returncode == 0, made.stderr
     (root / "pyrightconfig.json").write_text('{"extraPaths": [".cerulion/python"]}\n')
     (root / "check.py").write_text(
+        "import cerulion\n"
         "from cerulion.msgs.std_msgs import Int32\n"
         "from cerulion.msgs.demo_pkg import Thing\n"
+        "from cerulion.msgs.geometry_msgs import PoseArray\n"
+        "from cerulion.msgs.sensor_msgs import JointState, NavSatStatus\n"
+        "from cerulion.msgs.std_msgs import Header\n"
+        "\n"
+        "@cerulion.node(period_ms=10)\n"
+        "class Demo:\n"
+        "    inp = cerulion.input(Int32, depth=1)\n"
+        "    out = cerulion.output(Thing)\n"
+        "    def tick(self) -> None:\n"
+        "        pass\n"
         "\n"
         "def f(i: Int32, t: Thing) -> None:\n"
+        "    _connect = cerulion.connect\n"
         "    reveal_type(i.data)\n"
         "    reveal_type(t.x)\n"
         "    reveal_type(t.label)\n"
+        "    reveal_type(i.copy())\n"
+        "    reveal_type(NavSatStatus.STATUS_FIX)\n"
+        "\n"
+        "def write(p: PoseArray, joints: JointState, header: Header) -> None:\n"
+        "    p.header = header\n"
+        "    p.poses = ({'position': {'x': 1.0}},)\n"
+        "    p.poses = p.poses\n"
+        "    joints.name = ('left', 'right')\n"
     )
     result = subprocess.run(
         [sys.executable, "-m", "pyright", "--outputjson", "--pythonpath", sys.executable,
@@ -438,6 +486,7 @@ def test_pyright_types_builtin_and_workspace_imports_through_the_stubs(tmp_path)
         timeout=600,
     )
     report = json.loads(result.stdout)
+    assert result.returncode == 0, result.stdout
     diagnostics = report["generalDiagnostics"]
     errors = [d["message"] for d in diagnostics if d["severity"] == "error"]
     assert errors == [], errors
@@ -446,6 +495,8 @@ def test_pyright_types_builtin_and_workspace_imports_through_the_stubs(tmp_path)
         'Type of "i.data" is "int"',
         'Type of "t.x" is "float"',
         'Type of "t.label" is "str"',
+        'Type of "i.copy()" is "dict[Unknown, Unknown]"',
+        'Type of "NavSatStatus.STATUS_FIX" is "int"',
     ], revealed
 
 

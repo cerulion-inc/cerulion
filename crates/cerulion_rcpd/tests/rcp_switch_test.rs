@@ -273,6 +273,38 @@ fn bad_values_refuse_in_one_line_with_exit_2_before_lock_or_transport() {
     let want = "invalid CERULION_RCP value \"3\": allowed values are 1, 2 (or unset for 1)";
     assert_eq!(out.status.code(), Some(2));
     assert!(stderr_lines(&out) == [want] && !estop.exists());
+
+    // Transport init made to fail: a project-local iceoryx2 config whose root
+    // path is a regular file. A valid value then fails in transport init, so
+    // an invalid value that still exits 2 with its one line was refused
+    // before the transport opened.
+    let cwd = dir.path().join("cwd");
+    std::fs::create_dir_all(cwd.join("config")).unwrap();
+    let rootfile = dir.path().join("rootfile");
+    std::fs::write(&rootfile, "").unwrap();
+    std::fs::write(
+        cwd.join("config/iceoryx2.toml"),
+        format!("[global]\nroot-path = {:?}\n", rootfile.to_str().unwrap()),
+    )
+    .unwrap();
+    let (_d2, _, vm, vr, _) = env("bad_transport", "");
+    let probe = |val: &str| {
+        let mut c = bin_cmd(&vm, &vr, Some(OsStr::new(val)));
+        c.current_dir(&cwd).stdin(Stdio::null()).output().unwrap()
+    };
+    let control = probe("1");
+    let control_err = String::from_utf8_lossy(&control.stderr);
+    assert!(
+        control.status.code() == Some(1) && control_err.contains("transport"),
+        "control run must fail in transport init: {control_err}"
+    );
+    for bad in ["3", ""] {
+        let out = probe(bad);
+        let want =
+            format!("invalid {RCP_ENV} value {bad:?}: allowed values are 1, 2 (or unset for 1)");
+        assert_eq!(out.status.code(), Some(2));
+        assert_eq!(stderr_lines(&out), vec![want]);
+    }
 }
 
 /// docs/rcp.md, RCP version switch: RCP 2 starts latched, refuses until clear, keeps `.estop`,
@@ -402,4 +434,87 @@ fn rcp2_operator_clear_refuses_to_start() {
     assert_eq!(names, ["arm.step", "arm.peek", "estop"]);
     assert!(err && b["error"]["code"] == json!("estop_clear_disabled"));
     let _ = rcp1.stop();
+}
+
+/// docs/rcp.md, RCP version switch: the RCP 2 operator refusal comes before the HTTP token check.
+#[test]
+#[serial]
+fn rcp2_operator_clear_refusal_precedes_the_http_token_check() {
+    let (_d, _, m, r, estop) = env("rcp2_op_http", "limits:\n  estop_clear: operator\n");
+    let http = |manifest: &Path, val: &str| {
+        let mut c = bin_cmd(manifest, &r, Some(OsStr::new(val)));
+        c.arg("--http")
+            .env_remove("CERULION_RCP_TOKEN")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let out = http(&m, "2");
+    assert_eq!((out.status.code(), out.stdout.is_empty()), (Some(2), true));
+    assert_eq!(stderr_lines(&out), vec![OP_REFUSAL]);
+    assert!(!estop.exists());
+    // Without the refusal, a missing token is still reported first.
+    let out = http(&m, "1");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("bearer token"));
+    let bad = m.with_file_name("bad.yaml");
+    std::fs::write(&bad, "not: [valid: yaml").unwrap();
+    let out = http(&bad, "2");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("bearer token"));
+}
+
+/// docs/rcp.md, RCP version switch: under RCP 1, `--http` without a token refuses with the
+/// missing-token error before the manifest is read. The manifest path is a FIFO with no writer,
+/// so a read of it would block instead of returning.
+#[cfg(unix)]
+#[test]
+#[serial]
+fn rcp1_http_without_token_refuses_before_reading_the_manifest() {
+    use std::io::Read;
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("stalled.yaml");
+    assert!(Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    let receipts = dir.path().join("state/receipts.jsonl");
+    for val in [None, Some("1")] {
+        let mut c = bin_cmd(&fifo, &receipts, val.map(OsStr::new));
+        c.arg("--http")
+            .env_remove("CERULION_RCP_TOKEN")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        let start = std::time::Instant::now();
+        let status = loop {
+            if let Some(st) = child.try_wait().unwrap() {
+                break st;
+            }
+            if start.elapsed() > Duration::from_secs(10) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("RCP 1 ({val:?}) --http without a token blocked reading the manifest");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let mut err = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut err)
+            .unwrap();
+        assert_eq!(status.code(), Some(1), "{err}");
+        assert!(
+            err.contains("the HTTP transport needs a bearer token: set CERULION_RCP_TOKEN"),
+            "{err}"
+        );
+        assert!(
+            !err.contains("manifest") && !err.contains("stalled.yaml"),
+            "{err}"
+        );
+    }
 }
