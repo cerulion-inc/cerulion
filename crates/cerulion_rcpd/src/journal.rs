@@ -32,7 +32,7 @@
 //! holds every published call, and `cerulion bag play --resim all --verify`
 //! re-injects them and recomputes the answers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -41,11 +41,12 @@ use std::time::{Duration, Instant};
 use cerulion_core::message::ShmMessage;
 use cerulion_core::transport::egress_scope::RemoteTopicLease;
 use cerulion_core::wire::MaxSliceLen;
-use cerulion_core::{CerulionPublisher, CerulionSubscriber, TransportManager};
+use cerulion_core::{CerulionPublisher, CerulionSubscriber, TopicPublisherNode, TransportManager};
 use native_ros2_messages::std_msgs::String as RosString;
 use serde_json::Value;
 use tokio::sync::oneshot;
 
+use crate::eye::source::{Publishers, Source, PUBLISHERS_KEPT};
 use crate::manifest::{JournalConfig, StateResource};
 use crate::RcpdError;
 
@@ -504,12 +505,95 @@ struct StatePort {
     previous_drain: Instant,
 }
 
+/// Cache shared across a driver's observation and outcome ports classifying
+/// their publishers. Steady-state frames cost one map lookup; an unseen origin
+/// triggers at most one `topic_publisher_nodes` listing per drain, departed
+/// origins are remembered so they do not re-list, and transient listing errors
+/// never blacklist a live publisher.
+#[derive(Debug, Default)]
+struct DriverSourceFilter {
+    publishers: Publishers,
+    departed: HashSet<u128>,
+}
+
+impl DriverSourceFilter {
+    fn is_live_with<E: std::fmt::Display>(
+        &mut self,
+        topic: &str,
+        origin: u128,
+        listed_this_drain: &mut bool,
+        list: impl FnOnce() -> Result<Vec<TopicPublisherNode>, E>,
+    ) -> bool {
+        if let Some(source) = self.publishers.get(origin) {
+            return matches!(source, Source::Live);
+        }
+        if self.departed.contains(&origin) {
+            return false;
+        }
+        if !*listed_this_drain {
+            *listed_this_drain = true;
+            match list() {
+                Ok(listed) => {
+                    self.publishers.learn_with(&listed, |source| match source {
+                        Source::Replay(node) => tracing::warn!(
+                            topic,
+                            node = ?node,
+                            "a replay publishes on a driver topic: its frames are dropped"
+                        ),
+                        Source::Unnamed => tracing::warn!(
+                            topic,
+                            "a publisher on a driver topic runs under a node whose details \
+                             cannot be read: its frames are dropped"
+                        ),
+                        Source::Live => {}
+                    });
+                    if self.publishers.get(origin).is_none() {
+                        if self.departed.len() >= PUBLISHERS_KEPT {
+                            self.departed.clear();
+                        }
+                        self.departed.insert(origin);
+                        tracing::warn!(
+                            topic,
+                            "an unidentified publisher sent a frame on a driver topic: \
+                             its frames are dropped"
+                        );
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        topic,
+                        error = %error,
+                        "the driver topic's publishers were not listed; dropping frame"
+                    );
+                }
+            }
+        }
+        matches!(self.publishers.get(origin), Some(Source::Live))
+    }
+
+    fn is_live(
+        &mut self,
+        manager: &TransportManager,
+        topic: &str,
+        origin: u128,
+        listed_this_drain: &mut bool,
+    ) -> bool {
+        self.is_live_with(topic, origin, listed_this_drain, || {
+            manager.topic_publisher_nodes(topic)
+        })
+    }
+}
+
 struct Ports {
     manager: Arc<TransportManager>,
     calls_topic: String,
     results_topic: String,
     calls: CerulionPublisher,
     results: CerulionSubscriber,
+    /// `Some` only when a driver is configured (`DRIVER_OBSERVATION` present):
+    /// filters replay and unidentified publishers on the outcome and
+    /// observation ports.
+    driver_sources: Option<DriverSourceFilter>,
     state: Vec<StatePort>,
     newest: NewestState,
     latch: Arc<AtomicBool>,
@@ -704,12 +788,14 @@ impl Ports {
                 previous_drain,
             });
         }
+        let has_driver = state.iter().any(|entry| entry.name == DRIVER_OBSERVATION);
         let ports = Self {
             manager: Arc::clone(manager),
             calls_topic: config.calls_topic.clone(),
             results_topic: config.results_topic.clone(),
             calls,
             results,
+            driver_sources: has_driver.then(DriverSourceFilter::default),
             state: state_ports,
             newest,
             latch,
@@ -817,10 +903,21 @@ impl Ports {
     /// Complete every pending call answered on the results topic. Returns
     /// whether any frame arrived.
     fn collect_answers(&mut self) -> bool {
-        let frames = drain_strings(&self.results, &self.results_topic);
+        let frames = drain_stamped_strings(&self.results, &self.results_topic);
         let any = !frames.is_empty();
-        for text in frames {
-            let answer: Value = match serde_json::from_str(&text) {
+        let mut listed = false;
+        for frame in frames {
+            if let Some(filter) = &mut self.driver_sources {
+                if !filter.is_live(
+                    &self.manager,
+                    &self.results_topic,
+                    frame.origin,
+                    &mut listed,
+                ) {
+                    continue;
+                }
+            }
+            let answer: Value = match serde_json::from_str(&frame.text) {
                 Ok(answer) => answer,
                 Err(e) => {
                     tracing::warn!(error = %e, "dropped a non-JSON answer");
@@ -862,12 +959,24 @@ impl Ports {
     fn refresh_state(&mut self) {
         for port in &mut self.state {
             let started = Instant::now();
-            let (mut frames, ok) = drain_stamped_strings_checked(&port.subscriber, &port.topic);
+            let (frames, ok) = drain_stamped_strings_checked(&port.subscriber, &port.topic);
             let arrived = port.previous_drain;
             if ok {
                 port.previous_drain = started;
             }
-            if let Some(frame) = frames.pop() {
+            let newest_frame = match (port.name == DRIVER_OBSERVATION, &mut self.driver_sources) {
+                (true, Some(filter)) => {
+                    let mut listed = false;
+                    frames
+                        .into_iter()
+                        .filter(|frame| {
+                            filter.is_live(&self.manager, &port.topic, frame.origin, &mut listed)
+                        })
+                        .last()
+                }
+                _ => frames.into_iter().last(),
+            };
+            if let Some(frame) = newest_frame {
                 // Private frames and queued frames from a retired publisher must
                 // never become public when the producer's exclusion disappears.
                 // The refresh loop never waits for a marker being torn down.
@@ -1285,5 +1394,489 @@ mod tests {
             arm_gate(&clear(frame.arrived, &stops), false, Instant::now()),
             ArmGate::Publish
         );
+    }
+
+    #[test]
+    fn driver_source_filter_caches_class_bounds_lookups_and_survives_transient_errors() {
+        let mut filter = super::DriverSourceFilter::default();
+        let mut calls = 0usize;
+        let nodes = vec![
+            cerulion_core::TopicPublisherNode {
+                publisher: 1,
+                node_name: Some("so101_driver".into()),
+            },
+            cerulion_core::TopicPublisherNode {
+                publisher: 2,
+                node_name: Some(crate::eye::source::BAG_PLAY_NODE.into()),
+            },
+            cerulion_core::TopicPublisherNode {
+                publisher: 3,
+                node_name: Some(format!("{}unit", crate::eye::source::RESIM_NODE_PREFIX)),
+            },
+            cerulion_core::TopicPublisherNode {
+                publisher: 4,
+                node_name: None,
+            },
+        ];
+
+        // Transient listing error drops the frame, bounds to one lookup in the
+        // drain, and does NOT blacklist the live publisher for the next drain.
+        let mut listed = false;
+        assert!(!filter.is_live_with("/obs", 1, &mut listed, || {
+            calls += 1;
+            Err::<Vec<_>, _>("transient")
+        }));
+        assert!(!filter.is_live_with("/obs", 1, &mut listed, || {
+            calls += 1;
+            Ok::<_, &str>(nodes.clone())
+        }));
+        assert_eq!(calls, 1, "at most one listing per drain");
+
+        // Next drain succeeds: publisher 1 is live, 2/3/4 are cached as dropped.
+        let mut listed = false;
+        assert!(filter.is_live_with("/obs", 1, &mut listed, || {
+            calls += 1;
+            Ok::<_, &str>(nodes.clone())
+        }));
+        assert_eq!(calls, 2);
+        // Steady-state lookups never re-list.
+        assert!(
+            filter.is_live_with("/obs", 1, &mut false, || -> Result<_, &str> {
+                panic!("cached live publisher must not re-list");
+            })
+        );
+        for dropped in [2u128, 3, 4] {
+            assert!(
+                !filter.is_live_with("/obs", dropped, &mut false, || -> Result<_, &str> {
+                    panic!("cached dropped publisher {dropped} must not re-list");
+                })
+            );
+        }
+
+        // Unseen departed publisher (absent from Ok(listed)) is dropped and
+        // remembered so later drains do not re-list it.
+        let mut listed = false;
+        assert!(!filter.is_live_with("/obs", 99, &mut listed, || {
+            calls += 1;
+            Ok::<_, &str>(nodes.clone())
+        }));
+        assert_eq!(calls, 3);
+        assert!(
+            !filter.is_live_with("/obs", 99, &mut false, || -> Result<_, &str> {
+                panic!("departed publisher must not re-list on later drains");
+            })
+        );
+    }
+
+    fn send_ros_string(publisher: &mut cerulion_core::CerulionPublisher, text: &str) {
+        let mut proxy = publisher.loan_proxy::<RosString>().expect("loan");
+        proxy.set_data(text).expect("set");
+        drop(proxy);
+    }
+
+    #[test]
+    fn driver_observation_single_batch_keeps_live_over_replay_and_drops_departed_publisher() {
+        let root = cerulion_core::testing::iceoryx_test_config();
+        let tag = format!("rcpd_journal_batch_filter_{}", std::process::id());
+        let mk = |name: &str| {
+            TransportManager::init_for_test(
+                TransportConfig {
+                    node_name: name.to_owned(),
+                    ..Default::default()
+                },
+                root.clone(),
+            )
+            .expect("transport")
+        };
+        let host_mgr = mk(&format!("{tag}_host"));
+        let live_mgr = mk(&format!("{tag}_driver"));
+        let replay_mgr = mk(crate::eye::source::BAG_PLAY_NODE);
+
+        let config = JournalConfig {
+            calls_topic: format!("/{tag}/commands"),
+            results_topic: format!("/{tag}/outcomes"),
+        };
+        let obs_topic = format!("/{tag}/observations");
+        let state = vec![crate::manifest::StateResource {
+            name: super::DRIVER_OBSERVATION.into(),
+            topic: obs_topic.clone(),
+        }];
+        let newest: super::NewestState = Arc::new(std::sync::Mutex::new(
+            std::collections::BTreeMap::from([(super::DRIVER_OBSERVATION.into(), None)]),
+        ));
+        let latch = Arc::new(AtomicBool::new(false));
+        let mut ports =
+            super::Ports::open(&host_mgr, &config, &state, latch, newest.clone()).expect("ports");
+
+        // 1. A publisher that connects, publishes, and departs BEFORE its
+        //    frame is drained is unidentified and must be dropped.
+        {
+            let ghost_mgr = mk(&format!("{tag}_ghost"));
+            let mut ghost_pub = ghost_mgr
+                .create_publisher_simple(
+                    &obs_topic,
+                    cerulion_core::wire::MaxSliceLen::const_new(1024),
+                )
+                .expect("ghost pub");
+            // Connect the subscriber to `ghost_pub` while it is alive (zero
+            // frames sent yet, so `driver_sources` has not cached its id),
+            // then send and drop both publisher and node before draining.
+            ports.refresh_state();
+            send_ros_string(&mut ghost_pub, r#"{"seq":999,"from":"ghost"}"#);
+        }
+        ports.refresh_state();
+        assert!(
+            newest
+                .lock()
+                .unwrap()
+                .get(super::DRIVER_OBSERVATION)
+                .and_then(|entry| entry.as_ref())
+                .is_none(),
+            "departed publisher frame must be dropped"
+        );
+
+        // 2. Single batch containing [live, replay] must keep the live frame.
+        let mut live_pub = live_mgr
+            .create_publisher_simple(
+                &obs_topic,
+                cerulion_core::wire::MaxSliceLen::const_new(1024),
+            )
+            .expect("live pub");
+        let mut replay_pub = replay_mgr
+            .create_publisher_simple(
+                &obs_topic,
+                cerulion_core::wire::MaxSliceLen::const_new(1024),
+            )
+            .expect("replay pub");
+        send_ros_string(&mut live_pub, r#"{"seq":1,"from":"live"}"#);
+        send_ros_string(&mut replay_pub, r#"{"seq":2,"from":"bag_play"}"#);
+        ports.refresh_state();
+
+        let guard = newest.lock().unwrap();
+        let frame = guard
+            .get(super::DRIVER_OBSERVATION)
+            .and_then(|entry| entry.as_ref())
+            .expect("live frame kept from [live, replay] batch");
+        assert_eq!(frame.text, r#"{"seq":1,"from":"live"}"#);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn driver_ports_drop_replay_publishers_while_accepting_live_ones() {
+        let root = cerulion_core::testing::iceoryx_test_config();
+        let tag = format!("rcpd_driver_replay_{}", std::process::id());
+        let commands_topic = format!("/{tag}/commands");
+        let outcomes_topic = format!("/{tag}/outcomes");
+        let obs_topic = format!("/{tag}/observations");
+        let wait = Duration::from_secs(5);
+        let settle = Duration::from_millis(120);
+
+        let mk = |name: &str| {
+            TransportManager::init_for_test(
+                TransportConfig {
+                    node_name: name.to_owned(),
+                    ..Default::default()
+                },
+                root.clone(),
+            )
+            .expect("transport")
+        };
+
+        let host_mgr = mk(&format!("{tag}_host"));
+        let live_mgr = mk(&format!("{tag}_driver_live"));
+        let play_mgr = mk(crate::eye::source::BAG_PLAY_NODE);
+        let replay_mgr = mk(&format!("{}x", crate::eye::source::RESIM_NODE_PREFIX));
+
+        let config = JournalConfig {
+            calls_topic: commands_topic,
+            results_topic: outcomes_topic.clone(),
+        };
+        let state = vec![crate::manifest::StateResource {
+            name: super::DRIVER_OBSERVATION.into(),
+            topic: obs_topic.clone(),
+        }];
+        let latch = Arc::new(AtomicBool::new(false));
+        let journal =
+            super::Journal::spawn(host_mgr, config, state, latch).expect("driver journal");
+
+        let mut live_obs = live_mgr
+            .create_publisher_simple(
+                &obs_topic,
+                cerulion_core::wire::MaxSliceLen::const_new(1024),
+            )
+            .expect("live obs");
+        let mut play_obs = play_mgr
+            .create_publisher_simple(
+                &obs_topic,
+                cerulion_core::wire::MaxSliceLen::const_new(1024),
+            )
+            .expect("play obs");
+        let mut live_out = live_mgr
+            .create_publisher_simple(
+                &outcomes_topic,
+                cerulion_core::wire::MaxSliceLen::const_new(1024),
+            )
+            .expect("live out");
+        let mut play_out = play_mgr
+            .create_publisher_simple(
+                &outcomes_topic,
+                cerulion_core::wire::MaxSliceLen::const_new(1024),
+            )
+            .expect("play out");
+
+        // 1. cerulion_bag_play observations alone are never accepted.
+        send_ros_string(
+            &mut play_obs,
+            &serde_json::json!({"seq": 100, "from": "bag_play"}).to_string(),
+        );
+        tokio::time::sleep(settle).await;
+        assert!(
+            journal
+                .state_sample(super::DRIVER_OBSERVATION, false)
+                .expect("sample")
+                .is_none(),
+            "bag_play observations must be dropped"
+        );
+
+        // 2. Live observation is accepted; following bag_play frame does not overwrite it.
+        send_ros_string(
+            &mut live_obs,
+            &serde_json::json!({"seq": 1, "from": "live"}).to_string(),
+        );
+        send_ros_string(
+            &mut play_obs,
+            &serde_json::json!({"seq": 102, "from": "bag_play"}).to_string(),
+        );
+        let deadline = Instant::now() + wait;
+        let seen = loop {
+            if let Ok(Some((text, _))) = journal.state_sample(super::DRIVER_OBSERVATION, false) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if val["seq"].as_u64() == Some(1) {
+                        break val;
+                    }
+                }
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for live obs");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(seen["from"], "live");
+        tokio::time::sleep(settle).await;
+        let (latest_text, _) = journal
+            .state_sample(super::DRIVER_OBSERVATION, false)
+            .expect("sample")
+            .expect("live observation retained");
+        let latest: serde_json::Value = serde_json::from_str(&latest_text).expect("json");
+        assert_eq!(latest["seq"], 1);
+        assert_eq!(latest["from"], "live");
+
+        // 3. cerulion_bag_play outcome carrying the pending call_id must NOT
+        //    complete the call; only the live driver's outcome completes it.
+        let call_id = 42u64;
+        let mut dispatch = journal.submit_arm(
+            call_id,
+            serde_json::json!({"call_id": call_id, "tool": "hold", "args": {}}).to_string(),
+            wait,
+            super::ArmLane::Hold,
+            Vec::new(),
+            None,
+        );
+        assert!(dispatch.published().await);
+
+        send_ros_string(
+            &mut play_out,
+            &serde_json::json!({"call_id": call_id, "outcome": "completed", "from": "bag_play"})
+                .to_string(),
+        );
+        let mut answer_fut = Box::pin(dispatch.answer());
+        tokio::select! {
+            biased;
+            res = &mut answer_fut => {
+                panic!("bag_play outcome must not complete pending call: {res:?}");
+            }
+            () = tokio::time::sleep(settle) => {}
+        }
+        send_ros_string(
+            &mut live_out,
+            &serde_json::json!({"call_id": call_id, "outcome": "completed", "from": "live"})
+                .to_string(),
+        );
+        let answer = tokio::time::timeout(wait, answer_fut)
+            .await
+            .expect("live outcome answered")
+            .expect("live outcome ok");
+        assert_eq!(answer["from"], "live");
+
+        // 4. Swap bag_play for cerulion_replay_x (topics default to 2 publisher
+        //    slots) and verify the same exclusion on observations and outcomes.
+        drop(play_obs);
+        drop(play_out);
+        let mut replay_obs = replay_mgr
+            .create_publisher_simple(
+                &obs_topic,
+                cerulion_core::wire::MaxSliceLen::const_new(1024),
+            )
+            .expect("replay obs");
+        let mut replay_out = replay_mgr
+            .create_publisher_simple(
+                &outcomes_topic,
+                cerulion_core::wire::MaxSliceLen::const_new(1024),
+            )
+            .expect("replay out");
+
+        send_ros_string(
+            &mut replay_obs,
+            &serde_json::json!({"seq": 103, "from": "replay_x"}).to_string(),
+        );
+        tokio::time::sleep(settle).await;
+        let (latest_text, _) = journal
+            .state_sample(super::DRIVER_OBSERVATION, false)
+            .expect("sample")
+            .expect("live observation still retained");
+        let latest: serde_json::Value = serde_json::from_str(&latest_text).expect("json");
+        assert_eq!(latest["seq"], 1);
+        assert_eq!(latest["from"], "live");
+
+        let call_id_2 = 43u64;
+        let mut dispatch_2 = journal.submit_arm(
+            call_id_2,
+            serde_json::json!({"call_id": call_id_2, "tool": "hold", "args": {}}).to_string(),
+            wait,
+            super::ArmLane::Hold,
+            Vec::new(),
+            None,
+        );
+        assert!(dispatch_2.published().await);
+        send_ros_string(
+            &mut replay_out,
+            &serde_json::json!({"call_id": call_id_2, "outcome": "completed", "from": "replay_x"})
+                .to_string(),
+        );
+        let mut answer_fut_2 = Box::pin(dispatch_2.answer());
+        tokio::select! {
+            biased;
+            res = &mut answer_fut_2 => {
+                panic!("replay_x outcome must not complete pending call: {res:?}");
+            }
+            () = tokio::time::sleep(settle) => {}
+        }
+        send_ros_string(
+            &mut live_out,
+            &serde_json::json!({"call_id": call_id_2, "outcome": "completed", "from": "live"})
+                .to_string(),
+        );
+        let answer_2 = tokio::time::timeout(wait, answer_fut_2)
+            .await
+            .expect("live outcome 2 answered")
+            .expect("live outcome 2 ok");
+        assert_eq!(answer_2["from"], "live");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn journal_without_driver_still_accepts_replay_node_names() {
+        let root = cerulion_core::testing::iceoryx_test_config();
+        let tag = format!("rcpd_nodriver_replay_{}", std::process::id());
+        let calls_topic = format!("/{tag}/calls");
+        let results_topic = format!("/{tag}/results");
+        let state_topic = format!("/{tag}/state");
+        let wait = Duration::from_secs(5);
+
+        let mk = |name: &str| {
+            TransportManager::init_for_test(
+                TransportConfig {
+                    node_name: name.to_owned(),
+                    ..Default::default()
+                },
+                root.clone(),
+            )
+            .expect("transport")
+        };
+
+        let host_mgr = mk(&format!("{tag}_host"));
+        let play_mgr = mk(crate::eye::source::BAG_PLAY_NODE);
+
+        let config = JournalConfig {
+            calls_topic: calls_topic.clone(),
+            results_topic: results_topic.clone(),
+        };
+        let state = vec![crate::manifest::StateResource {
+            name: "pose".into(),
+            topic: state_topic.clone(),
+        }];
+        let latch = Arc::new(AtomicBool::new(false));
+        let journal =
+            super::Journal::spawn(host_mgr, config, state, latch).expect("ordinary journal");
+
+        let calls_tap = play_mgr.create_subscriber(&calls_topic).expect("calls tap");
+        let mut play_state = play_mgr
+            .create_publisher_simple(
+                &state_topic,
+                cerulion_core::wire::MaxSliceLen::const_new(1024),
+            )
+            .expect("play state");
+        let mut play_results = play_mgr
+            .create_publisher_simple(
+                &results_topic,
+                cerulion_core::wire::MaxSliceLen::const_new(1024),
+            )
+            .expect("play results");
+
+        send_ros_string(
+            &mut play_state,
+            &serde_json::json!({"seq": 7, "from": "bag_play"}).to_string(),
+        );
+        let deadline = Instant::now() + wait;
+        let seen = loop {
+            if let Ok(Some((text, _))) = journal.state_sample("pose", false) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if val["seq"].as_u64() == Some(7) {
+                        break val;
+                    }
+                }
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for pose");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(seen["from"], "bag_play");
+
+        let call_id = 77u64;
+        let call_fut = tokio::spawn({
+            let journal = journal.clone();
+            async move {
+                journal
+                    .call(
+                        call_id,
+                        serde_json::json!({"call_id": call_id, "tool": "ping", "args": {}})
+                            .to_string(),
+                        wait,
+                        false,
+                    )
+                    .await
+            }
+        });
+        // Observe the published call on `calls_tap` before answering so the
+        // journal has registered `call_id` in `pending`.
+        let tap_deadline = Instant::now() + wait;
+        loop {
+            let frames = super::drain_strings(&calls_tap, &calls_topic);
+            if frames.iter().any(|text| {
+                serde_json::from_str::<serde_json::Value>(text)
+                    .ok()
+                    .and_then(|v| v["call_id"].as_u64())
+                    == Some(call_id)
+            }) {
+                break;
+            }
+            assert!(Instant::now() < tap_deadline, "timed out waiting for call");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        send_ros_string(
+            &mut play_results,
+            &serde_json::json!({"call_id": call_id, "ok": true, "from": "bag_play"}).to_string(),
+        );
+        let reply = tokio::time::timeout(wait, call_fut)
+            .await
+            .expect("call finished")
+            .expect("task joined")
+            .expect("call ok");
+        assert_eq!(reply["from"], "bag_play");
     }
 }

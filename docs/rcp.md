@@ -857,6 +857,12 @@ on disk. Remote `hold` and `estop_clear` calls respect network scope
 (`local_only` when excluded), while `estop` remains available independently
 of network scope.
 
+On a driver's observation and outcome topics, `cerulion-rcpd` accepts frames
+only from live, named publishers and drops frames from `cerulion_bag_play`,
+any node whose name begins with `cerulion_replay_`, any unnamed publisher, or
+a publisher the daemon had not identified before it departed. The driver must
+therefore run under a named node that is none of those forms.
+
 The `cerulion_rcp` codec refuses any malformed command frame, a malformed
 `estop` included, and does not enforce a driver's fault response. A driver
 must therefore advance its stop generation, latch its stop, halt, and fence
