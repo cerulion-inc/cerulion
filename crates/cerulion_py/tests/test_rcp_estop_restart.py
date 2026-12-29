@@ -77,7 +77,8 @@ class FakeRcpd:
         lease = headers.get(LEASE_ID_HEADER.lower())
         fence = headers.get(FENCING_TOKEN_HEADER.lower())
         if (lease, fence) != (None, None) and not (
-            re.fullmatch(r"[A-Za-z0-9._:-]+", lease or "") and re.fullmatch(r"[1-9]\d*", fence or "")
+            re.fullmatch(r"[A-Za-z0-9._:-]+", lease or "")
+            and re.fullmatch(r"[1-9]\d*", fence or "")
         ):
             return {"error": {"code": -32602, "message": "the lease id header is malformed"}}
         if tool == "estop":
