@@ -950,7 +950,7 @@ fn bag_info_json_reflects_rcp_command_channel_refusal() {
     let tmp = tempfile::tempdir().expect("tempdir");
 
     // 1. Command-only bag: play_recorded_messages is Unsupported naming RCP
-    // commands, and next_step does not recommend plain playback or re-record.
+    // commands, and next_step keeps ReRecord with a cause-neutral summary.
     let cmd_only_bag = write_bag(
         tmp.path(),
         "cmd_only.mcap",
@@ -983,14 +983,14 @@ fn bag_info_json_reflects_rcp_command_channel_refusal() {
         "{}",
         report.replayability.play_recorded_messages.reason
     );
-    assert_ne!(
-        report.next_step.action,
-        NextStepAction::PlayRecordedMessages
-    );
-    assert_ne!(report.next_step.action, NextStepAction::ReRecord);
+    assert_eq!(report.next_step.action, NextStepAction::ReRecord);
     assert!(
-        report.next_step.summary.contains("intact")
-            && report.next_step.summary.contains("RCP command"),
+        report.next_step.summary.contains("RCP command")
+            && report.next_step.summary.contains("--resim all")
+            && report
+                .next_step
+                .summary
+                .contains("cerulion graph run --record"),
         "unexpected next_step summary: {}",
         report.next_step.summary
     );
@@ -1138,6 +1138,17 @@ fn bag_info_json_reflects_rcp_command_channel_refusal() {
         "{}",
         broken_report.replayability.play_recorded_messages.reason
     );
+    assert_eq!(broken_report.next_step.action, NextStepAction::ReRecord);
+    assert!(broken_report.next_step.command.is_none());
+    assert!(
+        broken_report.next_step.summary.contains("RCP command")
+            && broken_report
+                .next_step
+                .summary
+                .contains("cerulion graph run --record"),
+        "mixed command+invalid unplayable bag must use the RCP-aware ReRecord summary: {}",
+        broken_report.next_step.summary
+    );
 
     // 5. Pure evaluation: mixed bag with playable + RCP command + descriptorless
     // channel reports partial playback naming both causes.
@@ -1201,5 +1212,65 @@ fn bag_info_json_reflects_rcp_command_channel_refusal() {
             && r.contains("RCP command")
             && r.contains("descriptor hash"),
         "expected both RCP command and descriptorless causes:\n{r}"
+    );
+
+    // 6. Command-only bag where resim is refused for a reason OTHER than a
+    // missing graph (invalid graph YAML): next_step is ReRecord with command
+    // None and makes no false claim that the bag lacks a graph or trace.
+    let cmd_reader = BagReader::open(&cmd_only_bag).expect("open cmd_only");
+    let cmd_scan = bag_cmd::scan_bag(&cmd_reader, &cmd_only_bag).expect("scan cmd_only");
+    let invalid_graph_eval = bag_info_json::evaluate_bag_info(BagInfoInputs {
+        bag_path: cmd_only_bag.display().to_string(),
+        bag_path_utf8: true,
+        scan: cmd_scan,
+        capture_scope: bag_cmd::CaptureMetadataScope::ThisFile,
+        frame_validity: FrameValiditySummary {
+            checked: true,
+            valid_frames: 0,
+            rejected_frames: 0,
+            valid_channels: 0,
+        },
+        completeness_status: bag_info_json::CompletenessStatus::Finalized,
+        flashback: bag_info_json::FlashbackFullReading::Absent,
+        coverage: bag_cmd::CoverageReading::AbsentPre942,
+        state_coverage: bag_cmd::StateCoverageReading::Absent,
+        state_rings: bag_cmd::StateRingsReading::NotAnAttach,
+        graph: bag_info_json::GraphAttachmentReading::Invalid("invalid YAML".to_string()),
+        coordination: None,
+        recorder_refusal: None,
+        trace: bag_info_json::TraceReading::Present {
+            records: 4,
+            departure_records: 0,
+            rank_first_steps: BTreeMap::new(),
+            rank_last_boundary_target_ns: BTreeMap::new(),
+        },
+        trace_manifests: bag_info_json::TraceManifestsReading::Missing,
+        anchor_check: bag_info_json::AnchorCheckReading::Unchecked,
+        unproven_final_step: None,
+        earlier_hash_remap_bytes: 0,
+        resim_precheck_refusal: None,
+        resim_neutral_unknown: None,
+        verify_only_refusal: None,
+        verify_only_unknown: None,
+        driver_stamp_absent: false,
+    });
+    assert_eq!(
+        invalid_graph_eval.replayability.rerun_from_start.status,
+        CapabilityStatus::Unsupported
+    );
+    assert_eq!(
+        invalid_graph_eval.next_step.action,
+        NextStepAction::ReRecord
+    );
+    assert!(invalid_graph_eval.next_step.command.is_none());
+    assert!(
+        invalid_graph_eval.next_step.summary.contains("RCP command")
+            && invalid_graph_eval
+                .next_step
+                .summary
+                .contains("cerulion graph run --record")
+            && !invalid_graph_eval.next_step.summary.contains("lacks"),
+        "unexpected next_step summary for invalid-graph resim refusal: {}",
+        invalid_graph_eval.next_step.summary
     );
 }

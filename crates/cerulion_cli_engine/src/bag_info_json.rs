@@ -1495,13 +1495,12 @@ pub fn evaluate_bag_info(inputs: BagInfoInputs) -> BagInfoReport {
         || unproven_final_step.is_some_and(|t| t.previous_step.is_none());
     let legacy_upgrade_exceeded =
         scan.legacy_upgrade_bytes > cerulion_bag::LEGACY_UPGRADE_CAP_BYTES as u64;
-    let rcp_command_only_unplayable = scan.finalized
-        && scan.channels.iter().any(|c| c.frames > 0)
+    let rcp_command_contributed_to_unplayable = scan.finalized
+        && replayability.play_recorded_messages.status == CapabilityStatus::Unsupported
         && scan
             .channels
             .iter()
-            .filter(|c| c.frames > 0)
-            .all(bag_cmd::is_refused_rcp_command_channel);
+            .any(|c| c.frames > 0 && bag_cmd::is_refused_rcp_command_channel(c));
     let next_step = choose_next_step(
         &bag_path,
         bag_path_utf8,
@@ -1509,7 +1508,7 @@ pub fn evaluate_bag_info(inputs: BagInfoInputs) -> BagInfoReport {
         verify_blocked,
         verify_only_unknown.as_deref(),
         legacy_upgrade_exceeded,
-        rcp_command_only_unplayable,
+        rcp_command_contributed_to_unplayable,
     );
     let mut unknowns = build_unknowns(
         &scan,
@@ -3317,7 +3316,7 @@ fn choose_next_step(
     verify_blocked: bool,
     verify_only_unknown: Option<&str>,
     legacy_upgrade_exceeded: bool,
-    rcp_command_only_unplayable: bool,
+    rcp_command_contributed_to_unplayable: bool,
 ) -> NextStep {
     let quoted = format_cli_path_arg(bag_path);
     if replayability.rerun_from_start.status == CapabilityStatus::Supported
@@ -3367,11 +3366,11 @@ fn choose_next_step(
             summary: "Write a migrated copy into a new bag with `cerulion bag migrate` to fit within this build's in-memory upgrade cap (migration may refuse unupgradable frames, unmatched schema hashes, or damaged graph YAML; if migration refuses this bag, open it with a recording-era Cerulion build)."
                 .to_string(),
         }
-    } else if rcp_command_only_unplayable {
+    } else if rcp_command_contributed_to_unplayable {
         NextStep {
-            action: NextStepAction::UpgradeOrMigrate,
+            action: NextStepAction::ReRecord,
             command: None,
-            summary: "This recording is intact, but plain `cerulion bag play` refuses recorded RCP command channels and this bag lacks the embedded graph and trace needed for `--resim all`."
+            summary: "Plain `cerulion bag play` refuses recorded RCP command channels and `--resim all` is unavailable for this bag (see `replayability`); to re-execute these commands, capture a new recording with `cerulion graph run --record`."
                 .to_string(),
         }
     } else {
