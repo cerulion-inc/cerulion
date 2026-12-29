@@ -244,23 +244,26 @@ class Fetch(unittest.TestCase):
 
     def test_a_failed_staging_leaves_body_unchanged(self):
         files = self.prepare_meshes()
-        real_read = Path.read_bytes
-        mesh_source = self.root / "assets/so_arm100" / MESH_PATH
+        real_write = Path.write_bytes
         for rerun in (False, True):
             with self.subTest(rerun=rerun):
                 if rerun:
                     self.assertEqual(self.run_with(files), 0)
-                reads = []
+                    (self.root / "assets/so_arm100" / MESH_PATH).unlink()
+                writes = []
 
-                def read_bytes(path):
-                    if path == mesh_source:
-                        reads.append(path)
-                        # The fetch hashes the cached mesh; staging reads it next.
-                        if len(reads) == (2 if rerun else 1):
-                            raise OSError("mesh read failed")
-                    return real_read(path)
+                def write_bytes(path, data):
+                    staged = any(part.startswith(".fetch-") for part in path.parts)
+                    if staged and data == MESH:
+                        writes.append(path)
+                        # Fresh: fail while staging the body's copy of the mesh.
+                        # Rerun: fail while staging the missing asset.
+                        if rerun or len(writes) == 2:
+                            real_write(path, data[:2])
+                            raise OSError("staging write failed")
+                    return real_write(path, data)
 
-                with mock.patch.object(Path, "read_bytes", read_bytes):
+                with mock.patch.object(Path, "write_bytes", write_bytes):
                     self.assertEqual(self.run_with(files), 1)
                 self.assertEqual(self.leftovers(), [])
                 if rerun:
@@ -268,6 +271,68 @@ class Fetch(unittest.TestCase):
                     self.assertEqual((self.root / "body/assets/base.stl").read_bytes(), MESH)
                 else:
                     self.assertFalse((self.root / "body/robot.urdf").exists())
+
+    def snapshot(self):
+        return {str(p.relative_to(self.root)): p.read_bytes() if p.is_file() else None
+                for p in sorted(self.root.rglob("*"))}
+
+    def test_a_stale_asset_is_removed_when_staging_or_publishing_its_download_fails(self):
+        stale = self.root / "assets/so_arm100/LICENSE"
+        real_write = Path.write_bytes
+        real_replace = os.replace
+        for phase in ("stage", "publish"):
+            with self.subTest(phase=phase):
+                stale.parent.mkdir(parents=True, exist_ok=True)
+                stale.write_bytes(b"stale\n")
+
+                def write_bytes(path, data):
+                    if phase == "stage" and data == LICENSE and any(
+                            part.startswith(".fetch-") for part in path.parts):
+                        raise OSError("disk full")
+                    return real_write(path, data)
+
+                def replace(src, dst, *args, **kwargs):
+                    if phase == "publish" and Path(dst) == stale:
+                        raise OSError("replace failed")
+                    return real_replace(src, dst, *args, **kwargs)
+
+                with mock.patch.object(Path, "write_bytes", write_bytes), mock.patch.object(os, "replace", replace):
+                    self.assertEqual(self.run_with({"LICENSE": LICENSE_SHA, URDF_PATH: URDF_SHA}), 1)
+                self.assertFalse(stale.exists())
+                self.assertEqual(self.leftovers(), [])
+
+    def test_an_unreadable_lock_keeps_an_intact_installed_body(self):
+        files = self.prepare_meshes()
+        self.assertEqual(self.run_with(files), 0)
+        before = self.snapshot()
+        lock = self.root / "assets.lock"
+        for bad in (None, "{", "[]", '{"sources": [1]}'):
+            with self.subTest(lock=bad):
+                if bad is None:
+                    lock.unlink()
+                else:
+                    lock.write_text(bad)
+                with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                    self.assertEqual(fetch_assets.main(self.root), 1)
+                after = self.snapshot()
+                before.pop("assets.lock", None)
+                after.pop("assets.lock", None)
+                self.assertEqual(after, before)
+
+    def test_an_invalid_later_lock_entry_changes_nothing(self):
+        files = {URDF_PATH: URDF_SHA, "LICENSE": LICENSE_SHA, "../outside": LICENSE_SHA}
+        stale = self.root / "assets/so_arm100/LICENSE"
+        stale.parent.mkdir(parents=True)
+        stale.write_bytes(b"stale\n")
+        before = self.snapshot()
+        for bad in ({**files}, {URDF_PATH: URDF_SHA, "LICENSE": "not-a-digest"}):
+            with self.subTest(lock=bad):
+                self.assertEqual(self.run_with(bad), 1)
+                before.pop("assets.lock", None)
+                after = self.snapshot()
+                after.pop("assets.lock", None)
+                self.assertEqual(after, before)
+                self.assertFalse((self.root.parent / "outside").exists())
 
     def test_a_failed_rerun_does_not_leave_the_old_urdf_beside_a_missing_or_different_mesh(self):
         files = self.prepare_meshes()
