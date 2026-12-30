@@ -27,13 +27,13 @@
 //! second as its relay); a test PANICS with that instruction if a fixture
 //! artifact is missing.
 //!
-//! Runs on the GLOBAL iceoryx2 namespace (the production `graph run` path has
-//! no isolation seam — that is the point of an orchestration e2e); `#[serial]`
-//! + unique per-run prefixes keep it safe.
+//! The orchestration cases use the default iceoryx2 namespace and `#[serial]`.
+//! The ownership case gives its graph and recorder a private namespace.
 
 #![cfg(unix)]
 
 use std::ffi::OsStr;
+use std::fs::File;
 use std::io::Read as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
@@ -399,6 +399,150 @@ fn read_file(p: &Path) -> String {
         let _ = f.read_to_string(&mut s);
     }
     s
+}
+
+#[test]
+fn local_graph_and_recorder_keep_one_data_node_each() {
+    use cerulion_core::wire::WireHeader;
+    use iceoryx2::node::{Node, NodeState, NodeView};
+    use iceoryx2::prelude::CallbackProgression;
+    use iceoryx2::service::ipc_threadsafe::Service;
+
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let root = temp.path();
+    build_workspace(root, "ownership");
+    let config_dir = root.join("config");
+    std::fs::create_dir(&config_dir).unwrap();
+    let config_path = config_dir.join("iceoryx2.toml");
+    std::fs::write(
+        &config_path,
+        format!(
+            "[global]\nroot-path = \"{}/shm\"\nprefix = \"ownership_\"\n",
+            root.display()
+        ),
+    )
+    .unwrap();
+    let config =
+        iceoryx2::config::Config::from_file(&config_path.to_str().unwrap().try_into().unwrap())
+            .unwrap();
+
+    let spawn = |name: &str, args: &[&str]| {
+        let log = File::create(root.join(format!("{name}.log"))).unwrap();
+        ChildGuard(
+            Command::new(env!("CARGO_BIN_EXE_cerulion"))
+                .args(args)
+                .current_dir(root)
+                .env_remove("CARGO_TARGET_DIR")
+                .env_remove("CERULION_LOGIN_GATE")
+                .env_remove("CER_PERIOD_REQUEST_SHUTDOWN")
+                .env("CERULION_HOME", root.join("home"))
+                .env("CERULION_NETWORK", "off")
+                .env("CERULION_NETD_NETWORK", "off")
+                .env("CERULION_FLASHBACK", "off")
+                .env("CERULION_TELEMETRY", "off")
+                .env("RUST_LOG", "info")
+                .stdout(Stdio::from(log.try_clone().unwrap()))
+                .stderr(Stdio::from(log))
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let topic = "/ownership/ticker/cmd";
+    let mut graph = spawn(
+        "graph",
+        &["graph", "run", "demo", "--single-process", "--no-rings"],
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let log = read_file(&root.join("graph.log"));
+        if log.contains("starting graph (live)") {
+            break;
+        }
+        assert!(graph.0.try_wait().unwrap().is_none(), "{log}");
+        assert!(Instant::now() < deadline, "graph did not start: {log}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut recorder = spawn(
+        "bagd",
+        &[
+            "bagd",
+            "--out",
+            "ownership.mcap",
+            "--topic",
+            topic,
+            "--status-period-ms",
+            "0",
+        ],
+    );
+    let bag = root.join("ownership.mcap");
+    wait_for_bag_state(
+        &bag,
+        "recorded graph frames",
+        RECORDED_WINDOW_TIMEOUT,
+        |snap| snap.user_topics_with_frames(1) >= 1,
+    );
+
+    let census = || {
+        let mut live = std::collections::BTreeSet::new();
+        Node::<Service>::list(&config, |state| {
+            if let NodeState::Alive(view) = state {
+                let details = view.details().as_ref().expect("live node has details");
+                live.insert((
+                    view.id().value(),
+                    details.process_id().value() as u32,
+                    details.name().as_str().to_owned(),
+                ));
+            }
+            CallbackProgression::Continue
+        })
+        .unwrap();
+        live
+    };
+    // The periodic dead-node sweep makes a short-lived node. Count node IDs
+    // that stay live across two snapshots rather than racing that scan.
+    let first = census();
+    std::thread::sleep(Duration::from_millis(200));
+    let second = census();
+    let persistent: Vec<_> = first.intersection(&second).collect();
+    let mut owners: Vec<_> = persistent
+        .iter()
+        .map(|(_, pid, name)| (*pid, name.as_str()))
+        .collect();
+    owners.sort_unstable();
+    let mut expected = [
+        (graph.0.id(), "cerulion-run-writer"),
+        (graph.0.id(), "cerulion_demo"),
+        (recorder.0.id(), "cerulion"),
+    ];
+    expected.sort_unstable();
+    assert_eq!(
+        owners, expected,
+        "one data node per process plus the graph's run registry writer"
+    );
+
+    for (name, child) in [("bagd", &mut recorder.0), ("graph", &mut graph.0)] {
+        send_signal(child.id(), libc::SIGINT);
+        let exit = wait_bounded(child, Duration::from_secs(20));
+        assert!(
+            exit.is_some_and(|status| status.success()),
+            "{name}: {exit:?}\n{}",
+            read_file(&root.join(format!("{name}.log")))
+        );
+    }
+    let (messages, completeness) = BagReader::open(&bag).unwrap().recover_messages().unwrap();
+    assert!(completeness.is_finalized());
+    let mut frames = messages.iter().filter(|message| message.topic == topic);
+    let first = frames.next().expect("recorder captured the ticker topic");
+    for frame in std::iter::once(first).chain(frames) {
+        let header = WireHeader::read_from_buf(&frame.data).expect("recorded wire header");
+        assert_eq!(
+            &frame.data[WireHeader::SIZE..],
+            [0; 24],
+            "fixture publishes an all-zero Vector3"
+        );
+        assert_eq!(header.schema_hash, Vector3::SCHEMA_HASH);
+        assert_eq!(header.total_size as usize, frame.data.len());
+    }
 }
 
 /// Arms (1)+(4): the HAPPY/Ctrl-C path. SIGINT (the production

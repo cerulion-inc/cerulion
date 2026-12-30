@@ -10,11 +10,11 @@
 
 ## Runtime contracts
 
-- Author examples as workspaces: one node type per `nodes/<type>/` crate, topology only in `graphs/*.yaml`, triggers on node declarations. Launch via the CLI. Runtime construction and multi-node programs belong in tests.
-- Publish and receive with no heap allocations. Justify cold-path exceptions with `// hot-path-alloc-ok: <reason>`. Replay must reproduce the live run byte for byte. Use `VirtualClock` and stable iteration order such as `IndexMap`. Keep wall time and randomness out of execution. Keep one iceoryx2 node and one zenoh session per process.
+- Declare example triggers on the node type.
+- Publish and receive with no heap allocations. Justify cold-path exceptions with `// hot-path-alloc-ok: <reason>`. Replay must reproduce the live run byte for byte. Use `VirtualClock` and stable iteration order such as `IndexMap`. Keep wall time and randomness out of execution.
 - State is observable without callbacks or log parsing. Use counters and wire stamps. Reuse `FailureRegimeLatch` for repeated hot-path failures. Keep tracing messages constant; put runtime values in fields. Use warn for recoverable failures, info for lifecycle, and debug or trace for ordinary operation.
 - Do not fabricate test, benchmark, or report data. Compare tests against independent oracles. Assert downstream delivery; a fire count only proves scheduling. For new behavior cover success, boundaries, adverse inputs, determinism, and refusals. Mutate pure decisions against a committed baseline, never live syscalls or transport. Every mutant must fail a test. See [testing rules](docs/internals/testing-rules.md).
-- Treat macro attributes, CLI flags, YAML, environment variables, defaults, and diagnostics as contracts. Update [user API docs](docs/user-api.md) with behavior changes. Get independent review of the commit for user API changes, new dependencies, or `unsafe`. Edit generator inputs, never generated files. Use a single error enum per crate and map errors to exit codes only at the CLI.
+- Treat macro attributes, CLI flags, YAML, environment variables, defaults, and diagnostics as contracts. Update the test or live verification journey for a behavior change in the same PR. Update [user API docs](docs/user-api.md) when user behavior changes. Get independent review of the commit for user API changes, new dependencies, or `unsafe`. Edit generator inputs, never generated files. Use a single error enum per crate and map errors to exit codes only at the CLI.
 
 ## Delivery and privacy
 
@@ -32,27 +32,25 @@
 | Rule | Existing enforcer |
 | --- | --- |
 | Workspace lint inheritance and no library prints | `workspace_lints_manifest_test`, `library_print_ban_test`, Clippy |
-| Constant structured tracing | `tracing_field_discipline_test`; latch use still needs review |
+| Constant structured tracing and ingress validation flood suppression | `tracing_field_discipline_test`, `ingress_injection_seam_test` |
 | No allocation in publish or receive | `check_hot_path_allocs.sh`, `zero_alloc_test`, `zero_copy_hot_path_test` |
 | Replay matches live; bags are MCAP | `replay_test`, `bag_determinism_test`, `replay_cli_test`, upstream MCAP readback in bag tests |
 | Single writer unless `multi_publisher_topics` opts in | Graph validation and transport checks |
 | Stable node boundary | `frozen_layout` and loader checks |
 | Rust formatting and rustdoc | CI format and docs jobs |
-| Shipped surface and agent guide hygiene | `check_public_surface.sh`, `check_agents_md.sh`, `leak_scan.py` |
+| Shipped examples and agent guides | `check_public_surface.sh` counts node declarations across each crate's `src/`; `check_agents_md.sh` enforces one-line Claude shims; `leak_scan.py` checks privacy |
 | Local timer delivery and replay | `verify_cerulion.py` in Examples CI |
 | PR and branch naming | `check_pr_title.sh` |
 | Workflow cache caps and pruning | `ci_cache_policy_check.py` |
 | Scoped test routing | `ci_test_coverage_test`, `serial_discipline_test`, nextest fences |
-| One transport per process | `context_transport_test` covers node contexts only |
+| One active transport-owned Zenoh session per process | Serving session admission in `NetworkManager`, `gateway_iox2_test` |
+| One persistent data node each for the ordinary local graph and recorder | `context_transport_test`, `graph_record_e2e_test`; [transport model](docs/internals/core-transport.md#transport-model) lists other nodes |
 
 Prose-only rules with concrete promotion candidates:
 
 | Rule | Proposed check |
 | --- | --- |
 | No root workspace test sweep | Fail lint on root-scoped `cargo test --workspace` in checked-in scripts. Exempt independent workspaces and parser fixtures by path. Keep the local warning. |
-| One transport per process beyond node contexts | Extend the transport lifecycle tests to count real iceoryx2 and zenoh initializations across graph, recorder, and gateway paths in one process. |
-| Reuse flood suppression | Extend `tracing_field_discipline_test` to require a shared latch and a counter-backed repeat test at newly added publish/receive failure sites. |
-| One node type per shipped example crate | Extend `check_public_surface.py` to check node declarations per example crate and reject runtime constructors outside its test targets. |
-| Root Claude shim has one line | Apply the existing scoped shim check to the root and add a self-test with a second line. |
+| Reuse flood suppression at other hot-path sites | Extend `tracing_field_discipline_test` to require a shared latch and a counter-backed repeat test at newly added publish/receive failure sites. |
 
 State observability, oracle independence, hardware authorization, evidence quality, and review still need human judgment.
