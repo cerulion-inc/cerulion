@@ -76,6 +76,20 @@ before it saves a cache, which makes the next run pay the same restore again. `l
 30 minutes, `lint-fmt` 20 and `lint` 5. The limits bound each job alone; which checks are
 required is set elsewhere.
 
+## Live timer verification
+
+Part 0 of `Examples (cargo check)` runs the same
+[`verify_cerulion.py`](../../tools/scripts/verify_cerulion.py) used for local verification.
+The check builds the checked-out commit in scratch, inspects an isolated local topic,
+and verifies replay of the recording. A failure reds the required Examples check.
+On pull requests and merge groups, the timer has its own path selector. Changes
+to CLI build dependencies, the timer workspace, the runner, or its guide run it.
+CI checks the [timer input list](../../tools/ci/verify_cerulion_inputs.txt) against
+the two locked Linux builds and asks for regeneration when it changes.
+Unrelated docs and packaging edits skip it. When the timer step runs,
+CI retains its logs, checked-out commit SHA, and available artifact hashes.
+The public surface check covers local links in the verification guide.
+
 ## Lint policy: one table, inherited
 
 The lint levels live in exactly one place: `[workspace.lints]` in the root `Cargo.toml`.
@@ -264,9 +278,9 @@ name is what the exemption covers: the title is still checked.
 agents with SILENT truncation and nearest-file-wins chaining, so the repo must be the alarm.
 It enforces: per-file size budgets (root `AGENTS.md` <= 190 lines and <= 13000 bytes; every
 other <= 60 lines and <= 4096 bytes), a whole-chain byte budget, a `CLAUDE.md` shim beside
-every `AGENTS.md` (crate shims contain exactly `@AGENTS.md`), no symlinked context file (a
-symlink dodges every check while tools happily read the target), and a banned-token scan
-over every `AGENTS.md`, the root `CLAUDE.md` addendum and `docs/internals/*.md`.
+every `AGENTS.md` (root and scoped shims contain only `@AGENTS.md` and a newline), no
+symlinked context files, and a banned-token scan over `AGENTS.md` and
+`docs/internals/*.md`.
 
 The scan has three tiers. Generic shape-based patterns ship in the script. Name-class tokens
 (people, machines, internal tools, private repos) load from an untracked file

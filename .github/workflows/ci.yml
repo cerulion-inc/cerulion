@@ -57,6 +57,7 @@ jobs:
       pkgs: ${{ steps.classify.outputs.pkgs }}
       python_macos: ${{ steps.classify.outputs.python_macos }}
       android: ${{ steps.classify.outputs.android }}
+      timer: ${{ steps.classify.outputs.timer }}
       queue_reused: ${{ steps.queue-reuse.outputs.jobs }}
     steps:
       # `fetch-depth: 0` because the diff is against the base this job resolves
@@ -160,13 +161,14 @@ jobs:
           pkgs=$(sed -n 's/^pkgs=//p' "$RUNNER_TEMP/classes.txt")
           python_macos=$(sed -n 's/^python_macos=//p' "$RUNNER_TEMP/classes.txt")
           android=$(sed -n 's/^android=//p' "$RUNNER_TEMP/classes.txt")
+          timer=$(sed -n 's/^timer=//p' "$RUNNER_TEMP/classes.txt")
           # FAIL CLOSED on a class the classifier did not produce. An absent
           # output is the empty string in every job that consults it: `== 'true'`
           # is then false on every event, and `fromJSON('')` is an expression
           # error that fails the step rather than running it.
-          for value in "$packaging" "$code" "$docs" "$pkgs" "$python_macos" "$android"; do
+          for value in "$packaging" "$code" "$docs" "$pkgs" "$python_macos" "$android" "$timer"; do
             if [ -z "$value" ]; then
-              echo "the classifier produced no value for one of its six classes" >&2
+              echo "the classifier produced no value for a required class" >&2
               exit 1
             fi
           done
@@ -182,6 +184,7 @@ jobs:
             echo "pkgs=$pkgs"
             echo "python_macos=$python_macos"
             echo "android=$android"
+            echo "timer=$timer"
           } >> "$GITHUB_OUTPUT"
 
           if grep -Fxq 'full_workspace=true' "$RUNNER_TEMP/classes.txt"; then
@@ -2277,6 +2280,8 @@ jobs:
   examples-part:
     name: Examples (cargo check, part ${{ matrix.shard }})
     runs-on: ubuntu-latest
+    needs: [changes]
+    if: ${{ !cancelled() }}
     permissions:
       contents: read
       actions: write
@@ -2307,6 +2312,25 @@ jobs:
             cargo-examples-${{ runner.os }}-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-
             cargo-examples-${{ runner.os }}-main-
             cargo-Linux-main-
+      - name: Verify the local timer journey
+        id: timer-journey
+        if: ${{ matrix.shard == 0 && needs.changes.outputs.timer == 'true' }}
+        run: |
+          python3 -B tools/scripts/test_verify_cerulion.py
+          python3 -B tools/scripts/verify_cerulion_inputs.py --check
+          mkdir -p "$RUNNER_TEMP/verify-cerulion"
+          python3 -B tools/scripts/verify_cerulion.py --proof-parent "$RUNNER_TEMP/verify-cerulion"
+      - name: Upload timer verification evidence
+        if: ${{ always() && (steps.timer-journey.outcome == 'success' || steps.timer-journey.outcome == 'failure') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verify-cerulion-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/verify-cerulion/*/*.log
+            ${{ runner.temp }}/verify-cerulion/*/head.txt
+            ${{ runner.temp }}/verify-cerulion/*/artifacts.sha256
+          retention-days: 7
+          if-no-files-found: ignore
       - name: Check every standalone workspace lockfile (--locked)
         if: matrix.shard == 4
         run: |
@@ -2420,16 +2444,28 @@ jobs:
 
   examples:
     name: Examples (cargo check)
-    needs: [examples-part]
+    needs: [changes, examples-part]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require every part to succeed
         env:
+          CLASSIFIER_RESULT: ${{ needs.changes.result }}
+          TIMER_SELECTED: ${{ needs.changes.outputs.timer }}
           P0: ${{ needs.examples-part.result }}
         run: |
-          set -euo pipefail; echo "examples-part=$P0"; [ "$P0" = success ] || { echo "::error::examples parts failed: examples-part=$P0"; exit 1; }
+          set -euo pipefail
+          if [ "$CLASSIFIER_RESULT" != success ]; then
+            echo "::error::timer classification failed: changes=$CLASSIFIER_RESULT"
+            exit 1
+          fi
+          case "$TIMER_SELECTED" in
+            true|false) ;;
+            *) echo "::error::timer classification did not return true or false"; exit 1 ;;
+          esac
+          echo "examples-part=$P0"
+          [ "$P0" = success ] || { echo "::error::examples parts failed: examples-part=$P0"; exit 1; }
 
   demos-go2-clippy:
     name: Demo workspace (examples/go2, clippy)

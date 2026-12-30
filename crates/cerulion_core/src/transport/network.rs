@@ -7,7 +7,7 @@
 //!
 //! # Design
 //!
-//! One zenoh session per process (Principle #8), lazy-initialized via `OnceCell`.
+//! One transport-owned serving session at a time per process, opened lazily.
 //! Multicast scouting is disabled by default to prevent accidental discovery
 //! of unrelated zenoh nodes on the same network.
 //!
@@ -3560,44 +3560,42 @@ pub struct IngressStats {
     pub lan_refused_drops: u64,
 }
 
-/// First-warn-then-debug rejection-log latch, one per bridged topic
-/// (rate-conscious logging modeled on [`crate::graph::drain_latch::DrainWarnLatch`]).
-/// The FIRST failure of a class since the last fully-successful frame logs at
-/// `warn` (`error` for the poisoned-mutex class - see
-/// [`record_reinject_failure`]); repeats downgrade to `debug` so a
-/// persistently failing regime at line rate does not flood the log. A
-/// successful re-injection [`reset`](Self::reset)s every bit - the caller
-/// logs the recovery at `info` exactly once (the `DrainWarnLatch::on_success`
-/// shape) - so a fresh failure regime warns again. Interior-mutable
-/// (`AtomicBool`) so the `Fn` zenoh callback can flip it.
+/// Independent failure regimes for one bridged topic.
 #[derive(Debug, Default)]
 struct IngressWarnLatch {
-    /// True once a schema-mismatch has warned since the last reset.
-    schema_mismatch_warned: AtomicBool,
-    /// True once a decode-error has warned since the last reset.
-    decode_error_warned: AtomicBool,
+    validation: Mutex<IngressValidationFailures>,
     /// True once a re-injection failure (publish_raw Err / poisoned mutex)
     /// has warned since the last reset.
     reinject_failure_warned: AtomicBool,
 }
 
+#[derive(Debug, Default)]
+struct IngressValidationFailures {
+    schema_mismatch: FailureRegimeLatch,
+    decode_error: FailureRegimeLatch,
+}
+
 impl IngressWarnLatch {
-    /// Clear every latch bit - called after a fully-successful re-injection so
-    /// the NEXT failure of any class warns loudly again (regime detection).
-    /// Returns `true` exactly when this success ends a failure run (any bit
-    /// was set) - the caller logs the recovery at `info` once, mirroring
-    /// `DrainWarnLatch::on_success`. Steady-state successes return `false`
-    /// so the callback stays log-free.
+    /// Rearm all three classes on a successful re-injection. Report recovery
+    /// once, even when the rejected run was a single frame.
     fn reset(&self) -> bool {
-        let schema = self.schema_mismatch_warned.swap(false, Ordering::Relaxed);
-        let decode = self.decode_error_warned.swap(false, Ordering::Relaxed);
+        let validation = {
+            let mut state = self
+                .validation
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let had_failure = state.schema_mismatch.is_failing() || state.decode_error.is_failing();
+            state.schema_mismatch.on_success();
+            state.decode_error.on_success();
+            had_failure
+        };
         let reinject = self.reinject_failure_warned.swap(false, Ordering::Relaxed);
-        schema || decode || reinject
+        validation || reinject
     }
 }
 
 /// Bump the right counter for a rejected ingress frame and log it
-/// rate-consciously (first of a class → `warn!`, repeats → `debug!`). Never
+/// with the shared first, repeat, and milestone discipline. Never
 /// crashes, never silently drops. `SchemaMismatch` counts as a schema drop;
 /// every other class is a structural decode error.
 fn record_ingress_rejection(
@@ -3606,31 +3604,43 @@ fn record_ingress_rejection(
     topic: &str,
     rejection: IngressRejection,
 ) {
-    let (counter, already_warned) = match rejection {
-        IngressRejection::SchemaMismatch => (
-            &counters.schema_mismatch_drops,
-            warn.schema_mismatch_warned.swap(true, Ordering::Relaxed),
-        ),
-        IngressRejection::TooSmall
-        | IngressRejection::BadHeader
-        | IngressRejection::SizeMismatch => (
-            &counters.decode_errors,
-            warn.decode_error_warned.swap(true, Ordering::Relaxed),
-        ),
+    let (decision, total_failures) = {
+        let mut state = warn
+            .validation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (counter, latch) = match rejection {
+            IngressRejection::SchemaMismatch => {
+                (&counters.schema_mismatch_drops, &mut state.schema_mismatch)
+            }
+            IngressRejection::TooSmall
+            | IngressRejection::BadHeader
+            | IngressRejection::SizeMismatch => (&counters.decode_errors, &mut state.decode_error),
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        (latch.on_failure(), latch.total_failures())
     };
-    counter.fetch_add(1, Ordering::Relaxed);
-    if already_warned {
-        tracing::debug!(
+    match decision {
+        RegimeDecision::Loud => tracing::warn!(
             topic = %topic,
             reason = %rejection,
-            "ingress: dropped network frame (repeat; see the first warning for this class)"
-        );
-    } else {
-        tracing::warn!(
-            topic = %topic,
-            reason = %rejection,
+            total_failures,
             "ingress: dropped network frame"
-        );
+        ),
+        RegimeDecision::StillFailing { total, suppressed } => tracing::warn!(
+            topic = %topic,
+            reason = %rejection,
+            total_failures = total,
+            suppressed,
+            "ingress: still dropping network frames"
+        ),
+        RegimeDecision::Suppressed { suppressed } => tracing::debug!(
+            topic = %topic,
+            reason = %rejection,
+            total_failures,
+            suppressed,
+            "ingress: dropped network frame (repeat; see the first warning for this class)"
+        ),
     }
 }
 
@@ -4075,6 +4085,7 @@ struct ScopedTopicAnnouncement {
 /// and stopped when the last one is removed.
 pub struct NetworkManager {
     config: NetworkConfig,
+    scope: SessionScope,
     /// Canonical topics put with zenoh's best-effort marker, derived once from
     /// `config.egress_qos` so a put reads a set rather than the list.
     best_effort_topics: HashSet<String>,
@@ -4287,12 +4298,42 @@ pub struct NetworkManager {
     hosted_runs: HostedRuns,
 }
 
+enum SessionScope {
+    Standalone,
+    Serving,
+}
+
+static SERVING_SESSION_OPEN: Mutex<bool> = Mutex::new(false);
+
+fn close_serving_session(session: zenoh::Session) {
+    if let Err(error) = session.close().wait() {
+        tracing::warn!(%error, "serving session shutdown did not finish");
+    }
+    // Zenoh disables the session before waiting for its tasks. A shutdown
+    // timeout must not keep an already closed session in the serving slot.
+    let closed = session.is_closed();
+    drop(session);
+    if closed {
+        *SERVING_SESSION_OPEN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+    }
+}
+
 impl NetworkManager {
-    /// Create a new network manager with the given configuration.
+    /// Create a standalone network manager for discovery or isolated tests.
     ///
     /// Does NOT open the zenoh session or start the network task - both
     /// happen lazily on demand.
     pub fn new(config: NetworkConfig) -> Self {
+        Self::with_scope(config, SessionScope::Standalone)
+    }
+
+    pub(super) fn for_serving(config: NetworkConfig) -> Self {
+        Self::with_scope(config, SessionScope::Serving)
+    }
+
+    fn with_scope(config: NetworkConfig, scope: SessionScope) -> Self {
         let lan_access = LanAccess::from_env();
         let inner_authorizer: Arc<dyn DemandAuthorizer> = Arc::new(AllowAllAuthorizer);
         let best_effort_topics = config
@@ -4311,6 +4352,7 @@ impl NetworkManager {
             .collect();
         Self {
             config,
+            scope,
             best_effort_topics,
             send_queues,
             session: OnceCell::new(),
@@ -4654,12 +4696,29 @@ impl NetworkManager {
     pub fn session(&self) -> TransportResult<&zenoh::Session> {
         self.session.get_or_try_init(|| {
             let config = self.build_zenoh_config()?;
+            let mut serving = match self.scope {
+                SessionScope::Standalone => None,
+                SessionScope::Serving => Some(
+                    SERVING_SESSION_OPEN
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                ),
+            };
+            if serving.as_deref() == Some(&true) {
+                return Err(TransportError::SessionCreation {
+                    reason: "this process already owns a serving session".to_owned(),
+                });
+            }
             let session =
                 zenoh::open(config)
                     .wait()
                     .map_err(|e| TransportError::SessionCreation {
                         reason: format!("{e}"),
                     })?;
+            if let Some(open) = serving.as_deref_mut() {
+                *open = true;
+            }
+            drop(serving);
             // Operational plumbing, not an INFO lifecycle event: a plain
             // `topic list` opens/closes several ephemeral discovery + verify
             // sessions, so this rides at DEBUG (surfaced under `--verbose`) to
@@ -6861,6 +6920,23 @@ impl Drop for NetworkManager {
             // `cerulion=info` CLI default.
             tracing::debug!("zenoh session closing (NetworkManager dropped)");
         }
+        if !matches!(self.scope, SessionScope::Serving) {
+            return;
+        }
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        // Zenoh's blocking close cannot run on Tokio's current-thread runtime.
+        // Join the plain thread so replacement admission still follows teardown.
+        if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
+            handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread
+        }) {
+            std::thread::scope(|scope| {
+                let _closer = scope.spawn(move || close_serving_session(session));
+            });
+        } else {
+            close_serving_session(session);
+        }
     }
 }
 
@@ -7739,32 +7815,6 @@ mod tests {
             validate_ingress_frame(0xBBBB_BBBB, &frame),
             Err(IngressRejection::SchemaMismatch)
         );
-    }
-
-    #[test]
-    fn ingress_warn_latch_first_warn_then_debug_then_reset() {
-        // The latch bit is `false` until the first failure of a class warns,
-        // then stays `true` (repeats debug) until a successful frame resets it.
-        let latch = IngressWarnLatch::default();
-        // Steady state: reset with no failure run ends nothing (no recovery
-        // report - the callback stays log-free).
-        assert!(!latch.reset(), "steady-state reset must report no recovery");
-        // Pre-warn: class fresh (swap returns the OLD value = false).
-        assert!(!latch.schema_mismatch_warned.swap(true, Ordering::Relaxed));
-        // Repeat: now already warned (swap returns true).
-        assert!(latch.schema_mismatch_warned.swap(true, Ordering::Relaxed));
-        // Reset (a successful frame) ENDS the failure run: reports recovery
-        // exactly once, clears every bit → next failure warns again.
-        assert!(
-            latch.reset(),
-            "reset after a failure run must report recovery"
-        );
-        assert!(!latch.reset(), "second reset must not re-report recovery");
-        assert!(!latch.schema_mismatch_warned.swap(true, Ordering::Relaxed));
-        assert!(!latch.decode_error_warned.swap(true, Ordering::Relaxed));
-        assert!(!latch.reinject_failure_warned.swap(true, Ordering::Relaxed));
-        // Any single set bit (here: reinject) makes the next reset a recovery.
-        assert!(latch.reset());
     }
 
     #[test]

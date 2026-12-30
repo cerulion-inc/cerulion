@@ -1,0 +1,21 @@
+# Regenerate with: python3 -B tools/scripts/verify_cerulion_inputs.py > tools/ci/verify_cerulion_inputs.txt
+crates/cerulion_bag
+crates/cerulion_bagd
+crates/cerulion_cli
+crates/cerulion_cli_engine
+crates/cerulion_cli_tui
+crates/cerulion_codegen
+crates/cerulion_core
+crates/cerulion_dds
+crates/cerulion_discovery
+crates/cerulion_hygiene
+crates/cerulion_macros
+crates/cerulion_mdns
+crates/cerulion_msgio
+crates/cerulion_netd
+crates/cerulion_node_abi
+crates/cerulion_pairing
+crates/cerulion_telemetry
+crates/native_ros2_messages
+examples/basic_timer/nodes/printer
+examples/basic_timer/nodes/timer

@@ -10,6 +10,7 @@
 # then rather than when the aggregate ends. The workflow walk in
 # crates/cerulion_cli_engine/tests/ci_test_coverage_test.rs holds these rows
 # equal to the aggregates' `needs` in `ci.yml`, both ways.
+Changed paths|Examples (cargo check)
 Crate tests (macos-latest, bagd 0/2)|Crate tests (macos-latest)
 Crate tests (macos-latest, bagd 1/2)|Crate tests (macos-latest)
 Crate tests (macos-latest, cli)|Crate tests (macos-latest)

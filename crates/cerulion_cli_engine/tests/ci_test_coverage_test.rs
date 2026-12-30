@@ -383,10 +383,11 @@ const SELECTION_DOCS_MARKER: &str = "docs";
 /// The job id of the changed-path classifier whose outputs this walk reads.
 const SELECTION_JOB: &str = "changes";
 
-/// The output names the three sanctioned conditions read.
+/// Changed-path outputs that steps may read.
 const SELECTION_CODE_OUTPUT: &str = "code";
 const SELECTION_DOCS_OUTPUT: &str = "docs";
 const SELECTION_PKGS_OUTPUT: &str = "pkgs";
+const SELECTION_TIMER_OUTPUT: &str = "timer";
 
 /// The step conditions a changed-path classifier sets, spelled exactly.
 ///
@@ -494,6 +495,7 @@ fn declared_selection_outputs(jobs: &[(String, String)]) -> GroundedOutputs {
             SELECTION_CODE_OUTPUT,
             SELECTION_DOCS_OUTPUT,
             SELECTION_PKGS_OUTPUT,
+            SELECTION_TIMER_OUTPUT,
         ]
         .contains(&key)
         {
@@ -4606,8 +4608,8 @@ const SELECTION_SKIPPED_PREFIX: &str = "selection: skipped ";
 
 /// Why this condition is not a legal step-level selection gate, if it is not.
 ///
-/// THE RULE. The switch feeds the CLASSIFIER, and the classifier's three
-/// outputs are the only thing a step may be gated on. A step that read the
+/// The switch feeds the classifier. A step reads a supported output rather
+/// than the switch itself. A step that read the
 /// variable itself would decide from a value the `changes` job never saw: the
 /// classifier could be answering `pkgs` for a narrow selection while the step
 /// reads `off` and runs, or the other way round, and the two would drift the
@@ -4640,13 +4642,12 @@ fn selection_gate_violation(cond: &str) -> Option<String> {
             SELECTION_CODE_OUTPUT,
             SELECTION_DOCS_OUTPUT,
             SELECTION_PKGS_OUTPUT,
+            SELECTION_TIMER_OUTPUT,
         ]
         .contains(&name.as_str())
         {
             return Some(format!(
-                "reads `{needle}{name}`, which is not one of the three outputs \
-                 the switch feeds (`{SELECTION_CODE_OUTPUT}`, \
-                 `{SELECTION_DOCS_OUTPUT}`, `{SELECTION_PKGS_OUTPUT}`)"
+                "reads `{needle}{name}`, which is not a supported selection output"
             ));
         }
     }
@@ -4952,11 +4953,11 @@ fn a_step_selection_gate_reads_only_an_output_the_switch_feeds() {
 /// The rule itself, both sides, on hand-written conditions.
 #[test]
 fn the_selection_gate_rule_names_the_switch_and_the_wrong_output() {
-    // Legal: the three sanctioned forms, and conditions that are no selection
-    // gate at all.
+    // Legal outputs and conditions that are no selection gate at all.
     for allowed in [
         SELECTION_CODE_IF,
         SELECTION_DOCS_IF,
+        "matrix.shard == 0 && needs.changes.outputs.timer == 'true'",
         "contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_bag')",
         "matrix.shard == 3 && contains(fromJSON(needs.changes.outputs.pkgs), 'go2_tf')",
         "matrix.shard == 0",
@@ -4988,8 +4989,82 @@ fn the_selection_gate_rule_names_the_switch_and_the_wrong_output() {
         let why = selection_gate_violation(refused).unwrap_or_else(|| {
             panic!("`{refused}` reads an ungoverned output and must be refused")
         });
-        assert!(why.contains("is not one of the three outputs"), "-> {why}");
+        assert!(
+            why.contains("is not a supported selection output"),
+            "-> {why}"
+        );
     }
+}
+
+#[test]
+fn the_live_timer_step_reads_a_grounded_timer_output() {
+    let texts = workflow_texts();
+    let jobs = jobs_of(&texts["ci.yml"]);
+    let outputs = declared_selection_outputs(&jobs);
+    assert!(outputs.contains(SELECTION_TIMER_OUTPUT));
+    let (_, examples) = jobs.iter().find(|(job, _)| job == "examples-part").unwrap();
+    assert!(job_needs_of(examples)
+        .iter()
+        .any(|job| job == SELECTION_JOB));
+    let step = step_blocks(examples)
+        .into_iter()
+        .find(|step| step_name_of(step).as_deref() == Some("Verify the local timer journey"))
+        .expect("the Examples matrix must run the live timer");
+    let timer_term = format!("needs.{SELECTION_JOB}.outputs.{SELECTION_TIMER_OUTPUT} == 'true'");
+    assert_eq!(
+        step_if_of(&step).unwrap().as_deref(),
+        Some(format!("${{{{ matrix.shard == 0 && {timer_term} }}}}").as_str())
+    );
+    assert!(
+        !step_if_is_pr_blocking_grounded(&timer_term, &outputs, &every_matrix_leg(),),
+        "the timer condition must not credit required Cargo coverage"
+    );
+}
+
+#[test]
+fn examples_requires_a_valid_timer_selection() {
+    let texts = workflow_texts();
+    let jobs = jobs_of(&texts["ci.yml"]);
+    let (_, examples) = jobs.iter().find(|(job, _)| job == "examples").unwrap();
+    let step = step_blocks(examples)
+        .into_iter()
+        .find(|step| step_name_of(step).as_deref() == Some("Require every part to succeed"))
+        .expect("the required Examples job must check its needs");
+    let script = step
+        .iter()
+        .skip_while(|line| line.trim() != "run: |")
+        .skip(1)
+        .map(|line| line.trim())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!script.is_empty());
+    for (classifier, timer, parts, passes) in [
+        ("success", "true", "success", true),
+        ("success", "false", "success", true),
+        ("failure", "false", "success", false),
+        ("skipped", "", "success", false),
+        ("success", "", "success", false),
+        ("success", "invalid", "success", false),
+        ("success", "true", "failure", false),
+    ] {
+        let result = std::process::Command::new("bash")
+            .args(["-c", &script])
+            .env("CLASSIFIER_RESULT", classifier)
+            .env("TIMER_SELECTED", timer)
+            .env("P0", parts)
+            .output()
+            .expect("run the Examples verdict");
+        assert_eq!(
+            result.status.success(),
+            passes,
+            "classifier={classifier}, timer={timer:?}, examples parts={parts}"
+        );
+    }
+    assert!(job_needs_of(examples)
+        .iter()
+        .any(|job| job == SELECTION_JOB));
+    assert!(examples.contains("CLASSIFIER_RESULT: ${{ needs.changes.result }}"));
+    assert!(examples.contains("TIMER_SELECTED: ${{ needs.changes.outputs.timer }}"));
 }
 
 /// Every gated step's job carries the skip-branch marker for its package.

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ci_changed_paths.sh: classify a pull request's changed paths for ci.yml.
 #
-# Reads one path per line on stdin and writes the four classes as
+# Reads one path per line on stdin and writes named outputs as
 # `<class>=<value>` lines on stdout, one per line, alongside a `selection:` line
 # that names the rule that fired. The caller reads the classes BY NAME, which is
 # how ci.yml invokes it:
@@ -358,6 +358,13 @@ $1
             note "workspace-input:$rule"
             continue
         fi
+        case "$path" in
+            .agents/skills/verify-cerulion/*)
+                docs=true
+                touch_package cerulion_cli
+                note "verifier-docs"
+                continue ;;
+        esac
         while IFS= read -r entry; do
             [ -n "$entry" ] || continue
             case "$path" in
@@ -600,10 +607,50 @@ classify_android() {
     printf 'android=false\nreason=none\n'
 }
 
+# Use the locked Linux build inputs checked by verify_cerulion_inputs.py.
+# The classifier can read them without resolving Cargo on unrelated changes.
+classify_timer() {
+    local input=$1 switch=${CI_SELECTION:-on} event=${GITHUB_EVENT_NAME:-}
+    local path owner
+    local inputs="$ROOT/tools/ci/verify_cerulion_inputs.txt"
+    if [ "$switch" != "on" ] || { [ "$event" != pull_request ] && [ "$event" != merge_group ]; } \
+        || { [ "$event" = merge_group ] && [ -z "$input" ]; }; then
+        printf 'true\n'
+        return 0
+    fi
+    while IFS= read -r path; do
+        case "$path" in
+            examples/basic_timer/*|.agents/skills/verify-cerulion/*|Cargo.toml|Cargo.lock|.cargo/*|rust-toolchain|rust-toolchain.*|\
+            .github/workflows/ci.yml|.github/actions/setup-rust/*|tools/ci/rust_stable.txt|tools/ci/read_rust_stable.sh|\
+            tools/scripts/verify_cerulion.py|tools/scripts/test_verify_cerulion.py|tools/scripts/ci_changed_paths.sh|\
+            tools/scripts/verify_cerulion_inputs.py|tools/ci/verify_cerulion_inputs.txt|\
+            tools/scripts/ci_pkg_shard.py|tools/scripts/git_dep_cache.sh)
+                printf 'true\n'
+                return 0 ;;
+            */AGENTS.md|*/CLAUDE.md) continue ;;
+            crates/*)
+                if ! owner=$(owning_manifest_dir "$path") || [ ! -s "$inputs" ]; then
+                    printf 'true\n'
+                    return 0
+                fi
+                case "${path#"$owner"/}" in
+                    # Package documentation is separate from embedded text under src/.
+                    README.md|tests/*|benches/*|examples/*) continue ;;
+                esac
+                if grep -Fxq -- "$owner" "$inputs"; then
+                    printf 'true\n'
+                    return 0
+                fi ;;
+        esac
+    done <<< "$input"
+    printf 'false\n'
+}
+
 classify() {
     local packaging=false path lines code docs touched reason pkgs
     local py_lines python_macos py_reason
     local android_lines android android_reason
+    local timer
     local input
     input=$(cat)
     while IFS= read -r path; do
@@ -627,6 +674,7 @@ classify() {
     android_lines=$(classify_android "$input")
     android=$(printf '%s\n' "$android_lines" | sed -n 's/^android=//p')
     android_reason=$(printf '%s\n' "$android_lines" | sed -n 's/^reason=//p')
+    timer=$(classify_timer "$input")
 
     # THE REASON, on its own line with the fixed `selection:` prefix, and NOT as
     # a `<name>=<value>` output: it is for the reader of the log, and the step
@@ -643,6 +691,7 @@ classify() {
     fi
     printf 'python_macos=%s\n' "$python_macos"
     printf 'android=%s\n' "$android"
+    printf 'timer=%s\n' "$timer"
 }
 
 _SELF_TEST_TMP=""
@@ -768,6 +817,7 @@ pull_request;;tools/scripts/ci_selected_packages.py|true|true|all|workspace-inpu
 pull_request;;tools/ci/observation_edges.tsv|true|true|all|workspace-input:tools
 pull_request;;crates/test_fixtures/test_node_cdylib/src/lib.rs|true|true|all|workspace-input:test_fixtures
 pull_request;;crates/cerulion_core/src/wire.rs|true|false|cerulion_core|crates:cerulion_core
+pull_request;;.agents/skills/verify-cerulion/references/features/live-graph.md|true|true|cerulion_cli|verifier-docs
 pull_request;;crates/cerulion_viz/lib/go2_tf/src/lib.rs|true|false|go2_tf|crates:go2_tf
 pull_request;;crates/cerulion_core/src/wire.rs,crates/cerulion_bag/src/lib.rs|true|false|cerulion_bag cerulion_core|crates:cerulion_bag,crates:cerulion_core
 pull_request;;crates/cerulion_core/AGENTS.md|true|true|cerulion_core|crates:cerulion_core,docs:md
@@ -904,6 +954,48 @@ $name
             fails=$((fails + 1))
             ;;
     esac
+    # Timer build inputs deliberately exclude the general selector's doc and
+    # packaging observation edges.
+    while IFS='|' read -r event change want; do
+        cases=$((cases + 1))
+        got=$(printf '%s\n' "$change" \
+              | GITHUB_EVENT_NAME=$event CI_SELECTION=on classify \
+              | sed -n 's/^timer=//p')
+        if [ "$got" != "$want" ]; then
+            printf 'ci_changed_paths self-test: verifier input %s -> timer=%s, wanted %s\n' \
+                "$change" "$got" "$want" >&2
+            fails=$((fails + 1))
+        fi
+    done <<'VERIFIER_CASES'
+pull_request|crates/cerulion_cli/src/cli.rs|true
+pull_request|crates/cerulion_bagd/src/lib.rs|true
+pull_request|examples/basic_timer/graphs/basic_timer.yaml|true
+pull_request|.agents/skills/verify-cerulion/SKILL.md|true
+pull_request|tools/scripts/verify_cerulion.py|true
+pull_request|tools/scripts/test_verify_cerulion.py|true
+pull_request|tools/ci/rust_stable.txt|true
+pull_request|Cargo.lock|true
+pull_request|harness/README.md|false
+pull_request|README.md|false
+pull_request|docs/architecture.md|false
+pull_request|docs/legal/COMMERCIAL.md|false
+pull_request|tools/scripts/test_apt_publication_order.sh|false
+pull_request|crates/cerulion_viz/bin/cerulion_vizd/src/main.rs|false
+pull_request|crates/cerulion_android/src/lib.rs|false
+pull_request|crates/cerulion_link/src/lib.rs|false
+pull_request|crates/cerulion_wireclient/src/lib.rs|false
+pull_request|crates/cerulion_cli/tests/graph_record_e2e_test.rs|false
+pull_request|crates/cerulion_cli/README.md|false
+pull_request|crates/cerulion_core/README.md|false
+pull_request|crates/cerulion_cli_engine/src/starters/obstacle_avoidance/README.md|true
+pull_request|examples/aspire_arm/graphs/aspire_arm.yaml|false
+merge_group|crates/cerulion_bagd/src/lib.rs|true
+merge_group|crates/cerulion_cli/README.md|false
+merge_group|crates/cerulion_cli_engine/src/starters/obstacle_avoidance/README.md|true
+merge_group|docs/legal/COMMERCIAL.md|false
+merge_group||true
+push||true
+VERIFIER_CASES
     # The queue reuse marker names a full selection, not a successful
     # classifier run or a nonempty set of packages.
     while IFS='|' read -r change switch want; do

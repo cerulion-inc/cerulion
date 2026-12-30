@@ -39,10 +39,11 @@ spill lifetime, repeat views, state refusal and allocation-detector controls.
 
 ## Transport model
 
-- ONE LONG-LIVED iceoryx2 node per process, owned by the `TransportManager`
-  singleton (`get_or_init()`). Tests get isolation via per-test SHM roots
-  (`init_for_test` / `build_for_test` / `generate_isolated_config()`), not via a second
-  node.
+- A single-unit local graph and a standalone recorder each keep one persistent
+  iceoryx2 data node. The graph also owns a run registry writer that announces
+  the run before the data node is ready. The supervisor provisions a separate
+  namespace through a detached manager. Co-located executor units need their
+  own managers because each unit owns its clock. Tests use isolated SHM roots.
 - The opt-in `local-transport` feature selects
   `iceoryx2::service::local_threadsafe::Service` and `TransportKind::InProcess`;
   without it, the runtime keeps `ipc_threadsafe::Service` and
@@ -52,15 +53,10 @@ spill lifetime, repeat views, state refusal and allocation-detector controls.
   kind are refused. Cross-process cdylibs export `CERULION_ABI_VERSION`
   unchanged; in-process cdylibs encode their transport id above bit 16, so a
   host can refuse a transport mismatch during the ABI check.
-- ONE EXCEPTION, and it is transient rather than long-lived: every dead-node sweep
-  mints its own node. iceoryx2 carries `try_cleanup_dead_nodes` on `&Node`, and the
-  cleaner deliberately does not hold the transport, so
-  `transport/mod.rs::cleanup_dead_nodes` builds a node from a config with the
-  implicit reaps disabled (`disable_auto_dead_node_cleanup`), which is what makes
-  the explicit call the only reaper, and drops it when the sweep returns. The sweep
-  runs every `LIVELINESS_CLEANUP_PERIOD_MS`, 2,000 ms in
-  `graph/runtime.rs`, so a running graph mints one transient node every two
-  seconds. A second LONG-LIVED node stays forbidden.
+- The periodic dead-node sweep uses a transient node with implicit reaping
+  disabled. The node is dropped when `try_cleanup_dead_nodes` returns.
+  The graph and recorder test counts persistent node IDs across two registry
+  snapshots taken after frame delivery.
 - `AnyPublisher` / `AnySubscriber` (`src/graph/node.rs`) are single-variant enums
   (`Ipc(...)`), not type aliases. The one-arm match is the dispatch seam a second
   transport backend plugs into with zero call-site churn, and the dispatch has to keep
@@ -500,6 +496,10 @@ spill lifetime, repeat views, state refusal and allocation-detector controls.
 
 ## Gateway and network plane
 
+- Each process admits one active transport-owned Zenoh session. A failed open
+  leaves the slot available for gateway retries. Dropping the owner closes
+  retained session clones before a new owner is admitted. Standalone discovery
+  and isolated test sessions use a separate path.
 - The dynamic egress registration service reserves at least one iceoryx2
   node slot for each writer and reader port when it is created. A process
   registers any number of topics through one control publisher. Upgraded
@@ -544,9 +544,11 @@ spill lifetime, repeat views, state refusal and allocation-detector controls.
   per-priority transmit queue (`stage_in` mutex held while a `Block` push waits), so a
   congested link slows every topic on it; lanes keep the wait off the drive loop and off
   other links.
-- Ingress validates `total_size` + `schema_hash` on every received frame BEFORE
-  re-injecting; a mismatch is counted (`ingress_stats`), never delivered. Re-injection
-  is byte-identical including header `sequence`/`timestamp_ns`.
+- Ingress validates `total_size` and `schema_hash` before re-injecting. Decoding
+  errors and schema mismatches have separate counters and failure regimes. The
+  first rejection warns, repeats log at debug, and sustained failures warn when
+  the running count crosses a power of ten. A successfully delivered frame
+  rearms the warnings. Re-injection preserves the bytes and wire stamps.
 - The egress/ingress loop is STRUCTURALLY impossible, not policed: a normal publisher is
   network-free and registers no flag; only the gateway registers a flag, only for an
   announced egress topic; an ingress publisher never taps out. Ingress+egress on one
@@ -824,10 +826,12 @@ spill lifetime, repeat views, state refusal and allocation-detector controls.
 | `notify_elision_iox2_test.rs` + `notify_elision_resweep_iox2_test.rs` | elision self-heal gate; boundary resweep debt semantics |
 | `data_only_tap_iox2_test.rs` | listener-less tap; non-consuming `has_samples()` |
 | `topic_liveness_iox2_test.rs` | dating rule, baselines, epoch reset, rate estimate (observer plane) |
-| `gateway_iox2_test.rs` | gateway egress/demand, liveness-over-egress, slot hand-off ordering |
+| `gateway_iox2_test.rs` | gateway egress/demand, slot hand-off, serving session reuse, refusal, and retry |
+| `graph_record_e2e_test.rs` | persistent node census by PID for a local graph and recorder after recorded frame delivery |
 | `gateway_egress_congestion_iox2_test.rs` | stalled link: reliable loses nothing, full queue refuses loudly, best effort drops, default bound, demand-end and LAN-close discards, a stalled link does not stall another link |
 | `topic_buffer_sizing_test.rs` | depth-is-real; subscriber/event-cap provisioning; single-writer |
 | `failure_regime_latch_test.rs` | shared latch decisions, decade ladder, frame-drop reporting layer |
+| `ingress_injection_seam_test.rs` | malformed-frame counts, log suppression and milestones, byte delivery after recovery |
 | `network_ingress_test.rs` / `network_ingress_e2e_test.rs` | byte-identical re-inject; loop exclusion; cross-session hop |
 | `iceoryx2_version_lockstep_test.rs` | exact-pin + single-version workspace resolution |
 | `connected_subscribers_iox2_test.rs` | a sender that waits on its publisher's connected count and sends once loses no frame (fresh publisher, service-call and topic-pub shapes); history wake after a count read; server availability |

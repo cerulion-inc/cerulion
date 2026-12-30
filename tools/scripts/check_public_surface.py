@@ -227,11 +227,13 @@ def is_test_path(rel):
 
 
 def in_docs_set(rel):
-    """README.md, docs/**/*.md, examples/**/*.md, every AGENTS.md, every README.md."""
+    """Public docs and the Cerulion verification guide and references."""
     if not rel.endswith(".md"):
         return False
     base = os.path.basename(rel)
-    return base in ("README.md", "AGENTS.md") or rel.startswith("docs/") or rel.startswith("examples/")
+    return base in ("README.md", "AGENTS.md") or rel.startswith((
+        "docs/", "examples/", ".agents/skills/verify-cerulion/",
+    ))
 
 
 # ---------------------------------------------------------------------------
@@ -332,22 +334,34 @@ def cfg_test_regions(code_view):
     regions = []
     i = 0
     while i < len(lines):
-        if re.match(r"\s*#\[cfg\(test\)\]", lines[i]):
-            j = i + 1
-            while j < len(lines) and re.match(r"\s*#\[", lines[j]):
+        attribute = re.match(r"\s*#\[cfg\(test\)\]", lines[i])
+        if attribute:
+            j, item = i, lines[i][attribute.end():]
+            if not item.strip():
                 j += 1
-            if j < len(lines) and re.match(r"\s*(pub(\([^)]*\))?\s+)?mod\s+\w+", lines[j]):
+                while j < len(lines) and re.match(r"\s*#\[", lines[j]):
+                    j += 1
+                item = lines[j] if j < len(lines) else ""
+            if re.match(r"\s*(pub(\([^)]*\))?\s+)?mod\s+\w+", item):
                 depth = 0
                 opened = False
                 k = j
                 while k < len(lines):
-                    depth += lines[k].count("{") - lines[k].count("}")
-                    if "{" in lines[k]:
+                    line = item if k == j else lines[k]
+                    if not opened:
+                        delimiter = re.search(r"[{;]", line)
+                        if not delimiter:
+                            k += 1
+                            continue
+                        if delimiter[0] == ";":
+                            break
                         opened = True
-                    if opened and depth <= 0:
+                    depth += line.count("{") - line.count("}")
+                    if depth <= 0:
                         break
                     k += 1
-                regions.append((i + 1, k + 1))
+                if opened:
+                    regions.append((i + 1, k + 1))
                 i = k + 1
                 continue
         i += 1
@@ -475,7 +489,7 @@ GRAPH_IN_CODE_RE = re.compile(
     r"GraphRuntime::build|TransportManager::(?:init|get_or_init)|Box<dyn NodeEntry>|\bparse_graph\("
 )
 CARGO_EXAMPLE_RE = re.compile(r"cargo\s+(?:run|test)\b[^\n`]*--example\b")
-NODE_DECL_RE = re.compile(r"^\s*#\[cerulion_node(?:\(|\])", re.M)
+NODE_DECL_RE = re.compile(r"^[ \t]*#\[cerulion_node(?:\(|\])", re.M)
 
 
 def check_examples_shape(root, files):
@@ -493,11 +507,16 @@ def check_examples_shape(root, files):
         if not libs:
             findings.append(Finding("examples-shape", base.rstrip("/"), 1, "no nodes/<type>/src/lib.rs: one node type per crate"))
         for lib in libs:
-            txt = read_text(root, lib)
-            if txt is None:
-                continue
-            code, _ = lex_rust(txt)
-            count = len(NODE_DECL_RE.findall(code))
+            src = lib.rsplit("/", 1)[0] + "/"
+            count = 0
+            for f in members:
+                if f.startswith(src) and f.endswith(".rs") and not is_test_path(f):
+                    txt = read_text(root, f)
+                    if txt is not None:
+                        code, _ = lex_rust(txt)
+                        regions = cfg_test_regions(code)
+                        count += sum(not in_regions(line_of(code, m.start()), regions)
+                                     for m in NODE_DECL_RE.finditer(code))
             if count != 1:
                 findings.append(Finding("examples-shape", lib, 1, "declares %d #[cerulion_node] types; exactly one per nodes/<type>/ crate" % count))
     # A graph built in code, outside tests, anywhere an example lives.
@@ -2175,6 +2194,9 @@ def build_fixture(root):
          "Portions copyright Eclipse Foundation Inc.\n"
          "A later line writes it Acme Systems LLC instead.\n")
     _put(root, "docs/page.md", FIXTURE_PAGE)
+    _put(root, ".agents/skills/verify-cerulion/references/features/timer.md",
+         "[Missing journey](missing-journey.md) and [launch](../../SKILL.md).\n")
+    _put(root, ".agents/skills/verify-cerulion/SKILL.md", "# Verify Cerulion\n")
     # The NEIGHBOUR of the placeholder rule: a target of the placeholder SHAPE
     # that resolves is a link like any other. No `.md`, so `in_docs_set` keeps it
     # out of the docs-refs page walk and it is only ever a link target.
@@ -2210,6 +2232,16 @@ def build_fixture(root):
     _put(root, "examples/good_ws/README.md", "Run: `cerulion graph run good`\n")
     _put(root, "examples/bad_ws/Cargo.toml", "[workspace]\n")
     _put(root, "examples/bad_ws/nodes/two/src/lib.rs", FIXTURE_NODE_BAD)
+    _put(root, "examples/bad_ws/nodes/split/src/lib.rs", "mod nested;\n#[cerulion_node]\nstruct One;\n")
+    _put(root, "examples/bad_ws/nodes/split/src/nested.rs", "#[cerulion_node]\nstruct Two;\n")
+    _put(root, "examples/good_ws/nodes/alternate/src/lib.rs", "mod implementation;\n")
+    _put(root, "examples/good_ws/nodes/alternate/src/implementation.rs", "#[cerulion_node]\nstruct Only;\n")
+    _put(root, "examples/good_ws/nodes/out_of_line/src/lib.rs",
+         "#[cfg(test)]\nmod tests;\n#[cerulion_node]\nstruct Only { value: u32 }\n")
+    _put(root, "examples/good_ws/nodes/out_of_line/src/tests.rs", "#[test]\nfn test() {}\n")
+    _put(root, "examples/good_ws/nodes/inline_attribute/src/lib.rs",
+         "#[cfg(test)] mod tests;\nmod production {\n    #[cerulion_node]\n    struct Only;\n}\n")
+    _put(root, "examples/good_ws/nodes/inline_attribute/src/tests.rs", "#[test]\nfn test() {}\n")
     _put(root, "examples/gate_only/Dockerfile", "FROM scratch\n")
     _put(root, "examples/gate_only/graphs/g.yaml", "prefix: g\n")
     _put(root, "examples/gate_only/nodes/n/src/lib.rs", "#[cerulion_node]\nstruct N;\n")
@@ -2227,6 +2259,7 @@ def build_fixture(root):
 EXPECTED = [
     ("examples-shape", "examples/bad_ws", "no graphs/*.yaml"),
     ("examples-shape", "examples/bad_ws/nodes/two/src/lib.rs", "declares 2 #[cerulion_node]"),
+    ("examples-shape", "examples/bad_ws/nodes/split/src/lib.rs", "declares 2 #[cerulion_node]"),
     ("examples-shape", "examples/bad_ws/nodes/two/src/lib.rs", "graph built in code (parse_graph()"),
     ("examples-shape", "examples/bad_ws/nodes/two/src/lib.rs", "graph built in code (Box<dyn NodeEntry>)"),
     ("examples-shape", "examples/bad_ws/nodes/two/src/lib.rs", "graph built in code (GraphRuntime::build)"),
@@ -2235,6 +2268,8 @@ EXPECTED = [
     ("examples-shape", "docs/page.md", "`cargo ... --example`"),
     ("examples-shape", "AGENTS.md", "`cargo ... --example`"),
     ("docs-refs", "docs/page.md", "link target missing.md"),
+    ("docs-refs", ".agents/skills/verify-cerulion/references/features/timer.md",
+     "link target missing-journey.md"),
     ("docs-refs", "docs/page.md", "link target STUDIO_MACOS_DOWNLOAD_URL is an unreplaced placeholder token"),
     ("docs-refs", "docs/page.md", "link target ../NOTICE resolves to NOTICE"),
     ("docs-refs", "docs/page.md", "link target media/missing-dark.svg resolves to docs/media/missing-dark.svg"),
@@ -2629,6 +2664,9 @@ def self_test(out=sys.stdout):
         arm("no-unexpected-findings", len(findings) == len(EXPECTED), "expected %d findings, got %d:\n%s" % (len(EXPECTED), len(findings), text))
         # Negative controls, each named: the clean arm of every class must stay silent.
         for path in ("examples/good_ws", "examples/good_ws/nodes/timer/src/lib.rs", "examples/good_ws/nodes/timer/tests/harness.rs",
+                     "examples/good_ws/nodes/alternate/src/lib.rs", "examples/good_ws/nodes/alternate/src/implementation.rs",
+                     "examples/good_ws/nodes/out_of_line/src/lib.rs",
+                     "examples/good_ws/nodes/inline_attribute/src/lib.rs",
                      "crates/lib_ledgered/src/lib.rs", "crates/lib_clean/src/lib.rs", "crates/lib_clean/tests/it.rs",
                      "crates/test_fixtures/fx/src/lib.rs", "crates/lib_new/Cargo.toml", "CHANGELOG.md", "docs/media/used.svg",
                      "docs/benchmarks/results/pkg-cited", "benches/latency", "docs/PERFORMANCE.md", "examples/good_ws/README.md",

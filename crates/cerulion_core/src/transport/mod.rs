@@ -3146,7 +3146,9 @@ impl TransportManager {
             "transport manager initialized"
         );
 
-        let network = config.network.map(|c| Arc::new(NetworkManager::new(c)));
+        let network = config
+            .network
+            .map(|c| Arc::new(NetworkManager::for_serving(c)));
 
         let manager = Arc::new_cyclic(|self_weak| Self {
             node,
@@ -3374,7 +3376,9 @@ impl TransportManager {
         // (Linux-only; no-op off Linux).
         shm_guard::check_and_warn_shm_safety();
 
-        let network = config.network.map(|c| Arc::new(NetworkManager::new(c)));
+        let network = config
+            .network
+            .map(|c| Arc::new(NetworkManager::for_serving(c)));
 
         // NOT stored in `INSTANCE` — the caller owns this handle; the process
         // singleton (the supervisor's planning manager) is untouched.

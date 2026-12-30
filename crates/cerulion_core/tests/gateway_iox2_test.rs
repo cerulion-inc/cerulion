@@ -7161,3 +7161,86 @@ fn announced_names_hold_scope_until_withdrawn_and_private_names_cannot_announce(
     assert!(gateway.manager().announce_egress_topic(&topic).is_err());
     assert!(!network.is_announced(&topic));
 }
+
+#[cfg(not(feature = "local-transport"))]
+#[test]
+fn one_serving_session_survives_gateway_boot_and_rejects_another_owner() {
+    let occupied = TcpListener::bind("127.0.0.1:0").expect("hold the first endpoint");
+    let endpoint = format!("tcp/{}", occupied.local_addr().expect("bound endpoint"));
+    let config = |name: &str, endpoint: String| TransportConfig {
+        node_name: name.to_owned(),
+        network: Some(NetworkConfig {
+            listen_endpoints: vec![endpoint],
+            robot_identity: Some("serving-owner".to_owned()),
+            ..NetworkConfig::default()
+        }),
+        ..TransportConfig::default()
+    };
+    let root = cerulion_core::testing::iceoryx_test_config();
+    let rejected =
+        TransportManager::detached_with_config(config("bind_candidate", endpoint), root.clone())
+            .expect("build the first gateway candidate");
+    let network = rejected.network().expect("configured candidate");
+    assert!(
+        network.session().is_err(),
+        "the occupied endpoint must fail"
+    );
+    assert!(
+        !network.is_active(),
+        "a failed open cannot claim serving ownership"
+    );
+    drop(rejected);
+    drop(occupied);
+
+    let owner = TransportManager::detached_with_config(
+        config("serving_owner", "tcp/127.0.0.1:0".to_owned()),
+        root.clone(),
+    )
+    .expect("init the process owner");
+    let network = owner.network().expect("configured owner");
+    let before = network
+        .session()
+        .expect("open after the failed candidate")
+        .zid();
+    let gateway =
+        GatewayRuntime::new_embedded(owner.clone(), cerulion_core::SchemaServing::default())
+            .expect("boot the gateway over the initialized transport");
+    assert_eq!(
+        gateway
+            .manager()
+            .network()
+            .unwrap()
+            .session()
+            .unwrap()
+            .zid(),
+        before,
+        "gateway boot must reuse the existing serving session"
+    );
+
+    let other = TransportManager::detached_with_config(
+        config("other_candidate", "tcp/127.0.0.1:0".to_owned()),
+        root,
+    )
+    .expect("build another candidate without opening its session");
+    let other_network = other.network().unwrap();
+    let refused = other_network.session();
+    assert!(
+        matches!(&refused, Err(cerulion_core::TransportError::SessionCreation { reason })
+            if reason.contains("already owns a serving session")),
+        "a second serving session must be refused before opening: {refused:?}"
+    );
+    assert!(!other_network.is_active());
+    assert_eq!(network.session().unwrap().zid(), before);
+
+    let clone = network.session().unwrap().clone();
+    drop(gateway);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    runtime.block_on(async move { drop(owner) });
+    assert!(
+        clone.is_closed(),
+        "teardown must close retained session clones"
+    );
+    assert_ne!(other_network.session().unwrap().zid(), before);
+}

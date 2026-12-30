@@ -12,12 +12,10 @@
 #   2. Chain budget: root AGENTS.md + the LARGEST non-root AGENTS.md
 #      <= 24576 bytes (the worst-case chain a tool actually loads,
 #      leaving headroom under the 32 KiB combined-context ceiling).
-#   3. Shims: every directory holding an AGENTS.md also holds a CLAUDE.md —
-#        crate dirs: content exactly `@AGENTS.md` (one line, nothing else);
-#        repo root:  first line exactly `@AGENTS.md` (a short tool-specific
-#                    addendum may follow).
-#   4. Banned tokens: zero internal vocabulary in any AGENTS.md, the root
-#      CLAUDE.md addendum, or docs/internals/*.md. Case-insensitive,
+#   3. Shims: every directory holding an AGENTS.md also holds a CLAUDE.md
+#      with exactly one line: `@AGENTS.md` followed by a newline.
+#   4. Banned tokens: zero internal vocabulary in any AGENTS.md or
+#      docs/internals/*.md. Case-insensitive,
 #      word-boundary-aware (grep -w), so a banned fragment inside a longer
 #      identifier does not false-positive. Three tiers:
 #        - GENERIC patterns (shipped below): tracker-token shapes, session
@@ -104,6 +102,10 @@ violations=0
 fail() {
     printf 'VIOLATION: %s\n' "$1"
     violations=$((violations + 1))
+}
+
+valid_shim() {
+    [ -f "$1" ] && [ ! -L "$1" ] && cmp -s "$1" <(printf '@AGENTS.md\n')
 }
 
 # ---------------------------------------------------------------------------
@@ -382,6 +384,16 @@ self_test() {
         printf 'self-test FAIL: could not create a fixture directory\n' >&2
         return 1
     }
+    printf '@AGENTS.md\n' > "$st_dir/CLAUDE.md"
+    if ! valid_shim "$st_dir/CLAUDE.md"; then
+        printf 'self-test FAIL: rejected one-line CLAUDE.md\n' >&2
+        st_fail=1
+    fi
+    printf '\nextra instruction\n' >> "$st_dir/CLAUDE.md"
+    if valid_shim "$st_dir/CLAUDE.md"; then
+        printf 'self-test FAIL: accepted extra lines in CLAUDE.md\n' >&2
+        st_fail=1
+    fi
 
     # THE DIRTY FIXTURE, and how it is built is the point.
     #
@@ -661,21 +673,8 @@ while IFS= read -r f; do
     # Shim check: the directory must carry a CLAUDE.md pointing at AGENTS.md.
     dir=$(dirname "$f")
     shim="$dir/CLAUDE.md"
-    if [ ! -f "$shim" ]; then
-        fail "$dir/ has AGENTS.md but no CLAUDE.md shim (create $shim containing exactly '@AGENTS.md')"
-    elif [ "$f" = "./AGENTS.md" ]; then
-        first_line=$(head -n 1 "$shim")
-        if [ "$first_line" != "@AGENTS.md" ]; then
-            fail "$shim line 1 must be exactly '@AGENTS.md' (got: '$first_line')"
-        fi
-    else
-        # Command substitution strips trailing newlines, so a single
-        # '@AGENTS.md' line (with or without trailing newline) passes and
-        # anything else fails.
-        content=$(cat "$shim")
-        if [ "$content" != "@AGENTS.md" ]; then
-            fail "$shim content must be exactly '@AGENTS.md' (crate shims carry nothing else)"
-        fi
+    if ! valid_shim "$shim"; then
+        fail "$shim must be a regular file containing only '@AGENTS.md' and a newline"
     fi
 done <<EOF
 $agents_files
@@ -708,13 +707,6 @@ else
 fi
 
 scan_files=$agents_files
-# The root CLAUDE.md addendum is public content too — scan it once it is the
-# '@AGENTS.md' shim form (mid-migration, the legacy monolith is exempt: it is
-# replaced wholesale, not scrubbed).
-if [ -f ./CLAUDE.md ] && [ "$(head -n 1 ./CLAUDE.md)" = "@AGENTS.md" ]; then
-    scan_files="$scan_files
-./CLAUDE.md"
-fi
 for d in docs/internals/*.md; do
     [ -f "$d" ] || continue
     scan_files="$scan_files
