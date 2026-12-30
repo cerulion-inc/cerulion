@@ -57,6 +57,7 @@ jobs:
       pkgs: ${{ steps.classify.outputs.pkgs }}
       python_macos: ${{ steps.classify.outputs.python_macos }}
       android: ${{ steps.classify.outputs.android }}
+      timer: ${{ steps.classify.outputs.timer }}
       queue_reused: ${{ steps.queue-reuse.outputs.jobs }}
     steps:
       # `fetch-depth: 0` because the diff is against the base this job resolves
@@ -160,13 +161,14 @@ jobs:
           pkgs=$(sed -n 's/^pkgs=//p' "$RUNNER_TEMP/classes.txt")
           python_macos=$(sed -n 's/^python_macos=//p' "$RUNNER_TEMP/classes.txt")
           android=$(sed -n 's/^android=//p' "$RUNNER_TEMP/classes.txt")
+          timer=$(sed -n 's/^timer=//p' "$RUNNER_TEMP/classes.txt")
           # FAIL CLOSED on a class the classifier did not produce. An absent
           # output is the empty string in every job that consults it: `== 'true'`
           # is then false on every event, and `fromJSON('')` is an expression
           # error that fails the step rather than running it.
-          for value in "$packaging" "$code" "$docs" "$pkgs" "$python_macos" "$android"; do
+          for value in "$packaging" "$code" "$docs" "$pkgs" "$python_macos" "$android" "$timer"; do
             if [ -z "$value" ]; then
-              echo "the classifier produced no value for one of its six classes" >&2
+              echo "the classifier produced no value for a required class" >&2
               exit 1
             fi
           done
@@ -182,6 +184,7 @@ jobs:
             echo "pkgs=$pkgs"
             echo "python_macos=$python_macos"
             echo "android=$android"
+            echo "timer=$timer"
           } >> "$GITHUB_OUTPUT"
 
           if grep -Fxq 'full_workspace=true' "$RUNNER_TEMP/classes.txt"; then
@@ -2296,9 +2299,22 @@ jobs:
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
         uses: ./.github/actions/setup-rust
+      - name: Cache cargo (restore)
+        id: cache-restore-1
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-examples-${{ runner.os }}-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-${{ hashFiles('**/Cargo.lock', 'examples/**/Cargo.toml') }}
+          restore-keys: |
+            cargo-examples-${{ runner.os }}-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-
+            cargo-examples-${{ runner.os }}-main-
+            cargo-Linux-main-
       - name: Verify the local timer journey
         id: timer-journey
-        if: ${{ matrix.shard == 0 && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_cli') }}
+        if: ${{ matrix.shard == 0 && needs.changes.outputs.timer == 'true' }}
         run: |
           python3 -B tools/scripts/test_verify_cerulion.py
           mkdir -p "$RUNNER_TEMP/verify-cerulion"
@@ -2314,19 +2330,6 @@ jobs:
             ${{ runner.temp }}/verify-cerulion/*/artifacts.sha256
           retention-days: 7
           if-no-files-found: ignore
-      - name: Cache cargo (restore)
-        id: cache-restore-1
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: cargo-examples-${{ runner.os }}-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-${{ hashFiles('**/Cargo.lock', 'examples/**/Cargo.toml') }}
-          restore-keys: |
-            cargo-examples-${{ runner.os }}-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-
-            cargo-examples-${{ runner.os }}-main-
-            cargo-Linux-main-
       - name: Check every standalone workspace lockfile (--locked)
         if: matrix.shard == 4
         run: |

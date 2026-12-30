@@ -82,9 +82,9 @@ Part 0 of `Examples (cargo check)` runs the same
 [`verify_cerulion.py`](../../tools/scripts/verify_cerulion.py) used for local verification.
 The check builds the checked-out commit in scratch, inspects an isolated local topic,
 and verifies replay of the recording. A failure reds the required Examples check.
-The path selector runs it when the selected packages include `cerulion_cli`.
-CLI dependencies select it through the Cargo dependency graph. Changes in the
-timer workspace or verification guide select it too. When the timer step runs,
+On pull requests and merge groups, the timer has its own path selector. Changes
+to CLI build dependencies, the timer workspace, the runner, or its guide run it.
+Unrelated docs and packaging edits skip it. When the timer step runs,
 CI retains its logs, checked-out commit SHA, and available artifact hashes.
 The public surface check covers local links in the verification guide.
 

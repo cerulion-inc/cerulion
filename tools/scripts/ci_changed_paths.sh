@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ci_changed_paths.sh: classify a pull request's changed paths for ci.yml.
 #
-# Reads one path per line on stdin and writes the four classes as
+# Reads one path per line on stdin and writes named outputs as
 # `<class>=<value>` lines on stdout, one per line, alongside a `selection:` line
 # that names the rule that fired. The caller reads the classes BY NAME, which is
 # how ci.yml invokes it:
@@ -607,10 +607,54 @@ classify_android() {
     printf 'android=false\nreason=none\n'
 }
 
+# The live timer builds the CLI and its normal/build dependencies. The broader
+# test selection also follows documentation and test-only edges; those do not
+# justify building the live artifacts.
+classify_timer() {
+    local input=$1 switch=${CI_SELECTION:-on} event=${GITHUB_EVENT_NAME:-}
+    local path owner name out
+    local names=()
+    if [ "$switch" != "on" ] || { [ "$event" != pull_request ] && [ "$event" != merge_group ]; } \
+        || { [ "$event" = merge_group ] && [ -z "$input" ]; }; then
+        printf 'true\n'
+        return 0
+    fi
+    while IFS= read -r path; do
+        case "$path" in
+            examples/basic_timer/*|.agents/skills/verify-cerulion/*|Cargo.toml|Cargo.lock|.cargo/*|rust-toolchain|rust-toolchain.*|\
+            .github/workflows/ci.yml|.github/actions/setup-rust/*|tools/ci/rust_stable.txt|tools/ci/read_rust_stable.sh|\
+            tools/scripts/verify_cerulion.py|tools/scripts/test_verify_cerulion.py|tools/scripts/ci_changed_paths.sh|\
+            tools/scripts/ci_selected_packages.py|tools/scripts/ci_pkg_shard.py|tools/scripts/git_dep_cache.sh)
+                printf 'true\n'
+                return 0 ;;
+            */AGENTS.md|*/CLAUDE.md) continue ;;
+            crates/*)
+                if owner=$(owning_manifest_dir "$path") && name=$(manifest_package_name "$ROOT/$owner/Cargo.toml"); then
+                    names+=("$name")
+                else
+                    printf 'true\n'
+                    return 0
+                fi ;;
+        esac
+    done <<< "$input"
+    if [ "${#names[@]}" -eq 0 ]; then
+        printf 'false\n'
+    elif out=$(workspace_metadata | python3 -B "$ROOT/$SELECTOR_REL" --build-only "${names[@]}" 2>&1); then
+        case "$out" in
+            *'"cerulion_cli"'*) printf 'true\n' ;;
+            *) printf 'false\n' ;;
+        esac
+    else
+        printf 'ci_changed_paths: timer dependency selection failed: %s\n' "$out" >&2
+        printf 'true\n'
+    fi
+}
+
 classify() {
     local packaging=false path lines code docs touched reason pkgs
     local py_lines python_macos py_reason
     local android_lines android android_reason
+    local timer
     local input
     input=$(cat)
     while IFS= read -r path; do
@@ -634,6 +678,7 @@ classify() {
     android_lines=$(classify_android "$input")
     android=$(printf '%s\n' "$android_lines" | sed -n 's/^android=//p')
     android_reason=$(printf '%s\n' "$android_lines" | sed -n 's/^reason=//p')
+    timer=$(classify_timer "$input")
 
     # THE REASON, on its own line with the fixed `selection:` prefix, and NOT as
     # a `<name>=<value>` output: it is for the reader of the log, and the step
@@ -650,6 +695,7 @@ classify() {
     fi
     printf 'python_macos=%s\n' "$python_macos"
     printf 'android=%s\n' "$android"
+    printf 'timer=%s\n' "$timer"
 }
 
 _SELF_TEST_TMP=""
@@ -912,29 +958,39 @@ $name
             fails=$((fails + 1))
             ;;
     esac
-    # The example smoke uses the CLI selection, including changes in its
-    # build dependencies and in the separate timer workspace.
-    local actual
-    while IFS='|' read -r change want; do
+    # Timer build inputs deliberately exclude the general selector's doc and
+    # packaging observation edges.
+    while IFS='|' read -r event change want; do
         cases=$((cases + 1))
         got=$(printf '%s\n' "$change" \
-              | GITHUB_EVENT_NAME=pull_request CI_SELECTION=on classify \
-              | sed -n 's/^pkgs=//p')
-        case "$got" in
-            *'"cerulion_cli"'*) actual=true ;;
-            *) actual=false ;;
-        esac
-        if [ "$actual" != "$want" ]; then
-            printf 'ci_changed_paths self-test: verifier input %s selected CLI=%s, wanted %s\n' \
-                "$change" "$actual" "$want" >&2
+              | GITHUB_EVENT_NAME=$event CI_SELECTION=on classify \
+              | sed -n 's/^timer=//p')
+        if [ "$got" != "$want" ]; then
+            printf 'ci_changed_paths self-test: verifier input %s -> timer=%s, wanted %s\n' \
+                "$change" "$got" "$want" >&2
             fails=$((fails + 1))
         fi
     done <<'VERIFIER_CASES'
-crates/cerulion_cli/src/cli.rs|true
-crates/cerulion_bagd/src/lib.rs|true
-examples/basic_timer/graphs/basic_timer.yaml|true
-.agents/skills/verify-cerulion/SKILL.md|true
-harness/README.md|false
+pull_request|crates/cerulion_cli/src/cli.rs|true
+pull_request|crates/cerulion_bagd/src/lib.rs|true
+pull_request|examples/basic_timer/graphs/basic_timer.yaml|true
+pull_request|.agents/skills/verify-cerulion/SKILL.md|true
+pull_request|tools/scripts/verify_cerulion.py|true
+pull_request|tools/scripts/test_verify_cerulion.py|true
+pull_request|tools/ci/rust_stable.txt|true
+pull_request|Cargo.lock|true
+pull_request|harness/README.md|false
+pull_request|README.md|false
+pull_request|docs/architecture.md|false
+pull_request|docs/legal/COMMERCIAL.md|false
+pull_request|tools/scripts/test_apt_publication_order.sh|false
+pull_request|crates/cerulion_viz/bin/cerulion_vizd/src/main.rs|false
+pull_request|crates/cerulion_android/src/lib.rs|false
+pull_request|examples/aspire_arm/graphs/aspire_arm.yaml|false
+merge_group|crates/cerulion_bagd/src/lib.rs|true
+merge_group|docs/legal/COMMERCIAL.md|false
+merge_group||true
+push||true
 VERIFIER_CASES
     # The queue reuse marker names a full selection, not a successful
     # classifier run or a nonempty set of packages.

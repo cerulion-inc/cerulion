@@ -66,12 +66,13 @@ the flag's absence means, and it is what the self-test's live rows compare
 against: the two answers differ, which is the proof the edges are live.
 
 Usage:
-  ci_selected_packages.py [--metadata FILE] [--observation-edges FILE] PACKAGE...
+  ci_selected_packages.py [--metadata FILE] [--observation-edges FILE] [--build-only] PACKAGE...
   ci_selected_packages.py [--metadata FILE] all
   ci_selected_packages.py [--metadata FILE] --all
   ci_selected_packages.py --self-test
 
 `--metadata` defaults to `-`, standard input.
+`--build-only` omits development dependencies from the Cargo graph.
 
 THE DOCUMENT IS VALIDATED BEFORE ANY MODE, `--all` included, because every mode
 reaches `workspace_members` and that is where the check lives. A document that
@@ -262,9 +263,7 @@ def workspace_members(document):
 def dependents(document, include_dev=True):
     """Member name -> the member names that depend on it, one hop.
 
-    `include_dev` exists for the self-test's positive control: with it False the
-    walk drops dev-dependency edges, which is the mutation that shrinks a
-    closure without failing anything else. Callers leave it True.
+    Build-only callers omit dev-dependency edges. Test selection keeps them.
     """
     members = workspace_members(document)
     member_ids = set(document['workspace_members'])
@@ -650,6 +649,8 @@ def self_test():
     every_member = '["base", "left", "right", "top"]\n'
     for name, argv, stdin_text, expected in (
             ('cli-reads-stdin', ['base'], document_text, (0, every_member, '')),
+            ('cli-build-only-drops-dev-edges', ['--build-only', 'leaf'], json.dumps(DEV_ONLY),
+             (0, '["leaf"]\n', '')),
             ('cli-sorts-and-deduplicates', ['top', 'left', 'top'], document_text,
              (0, '["left", "top"]\n', '')),
             ('cli-all-sentinel', ['all'], document_text, (0, every_member, '')),
@@ -844,6 +845,7 @@ def run(argv):
                         help='a `cargo metadata --format-version 1` document (default: stdin)')
     parser.add_argument('--observation-edges', metavar='FILE', dest='observation_edges',
                         help='a derived observation-edge table to union into the closure')
+    parser.add_argument('--build-only', action='store_true', help='omit dev-dependency edges')
     parser.add_argument('--all', action='store_true', help='print every workspace member')
     parser.add_argument('--self-test', action='store_true', help='run the self-test and exit')
     parser.add_argument('packages', nargs='*', metavar='PACKAGE',
@@ -851,7 +853,7 @@ def run(argv):
     args = parser.parse_args(argv)
 
     if args.self_test:
-        if args.packages or args.all or args.metadata != '-' or args.observation_edges:
+        if args.packages or args.all or args.metadata != '-' or args.observation_edges or args.build_only:
             parser.error('--self-test takes no other argument')
         return self_test()
 
@@ -886,7 +888,8 @@ def run(argv):
         if args.all or args.packages == [EVERY_PACKAGE]:
             selected = sorted(workspace_members(document))
         else:
-            selected = selected_packages(document, args.packages, observation_edges=edges)
+            selected = selected_packages(document, args.packages, include_dev=not args.build_only,
+                                         observation_edges=edges)
     except SelectionError as error:
         print(error, file=sys.stderr)
         return 2
