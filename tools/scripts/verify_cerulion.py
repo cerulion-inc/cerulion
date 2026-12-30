@@ -44,65 +44,94 @@ def stop(process):
 
 def reap_session(leader):
     # The recorder has its own process group, but inherits the graph's session.
-    pids = subprocess.check_output(["ps", "-axo", "pid="], text=True).split()
-    leaked = []
-    for pid in map(int, pids):
-        try:
-            if os.getsid(pid) == leader:
-                os.kill(pid, signal.SIGKILL)
-                leaked.append(pid)
-        except (ProcessLookupError, PermissionError):
-            continue
-    require(not leaked, f"Process {leader} left descendants in its session: {leaked}")
+    deadline = time.monotonic() + 5
+    killed = set()
+    empty_scans = 0
+    while empty_scans < 2:
+        members = []
+        for row in subprocess.check_output(["ps", "-axo", "pid=,state="], text=True).splitlines():
+            pid, state = row.split(maxsplit=1)
+            if state.startswith("Z"):
+                continue
+            try:
+                if os.getsid(int(pid)) == leader:
+                    os.kill(int(pid), signal.SIGKILL)
+                    members.append(int(pid))
+            except (ProcessLookupError, PermissionError):
+                continue
+        killed.update(members)
+        empty_scans = 0 if members else empty_scans + 1
+        require(time.monotonic() < deadline, f"Could not clear process session {leader}: {members}")
+        if empty_scans < 2:
+            time.sleep(0.01)
+    require(not killed, f"Process {leader} left descendants in its session: {sorted(killed)}")
+
+
+class Cancellation:
+    def __init__(self):
+        self.signum = None
+
+    def request(self, signum, _frame):
+        self.signum = signum
+
+    def check(self):
+        if self.signum is not None:
+            raise KeyboardInterrupt(f"signal {self.signum}")
 
 
 @contextmanager
-def defer_interrupts():
-    pending = None
+def cancel_on_signal():
+    cancellation = Cancellation()
     previous = {}
-
-    def remember(signum, _frame):
-        nonlocal pending
-        pending = signum
-
     try:
         for signum in (signal.SIGINT, signal.SIGTERM):
-            previous[signum] = signal.signal(signum, remember)
-        yield
+            previous[signum] = signal.signal(signum, cancellation.request)
+        yield cancellation
     finally:
         for signum, handler in previous.items():
             signal.signal(signum, handler)
-        if pending is not None:
-            interrupted(pending, None)
 
 
 @contextmanager
-def owned_process(name, args, cwd, env, proof, record):
+def owned_process(name, args, cwd, env, proof, record, cancellation):
+    cancellation.check()
     record(f"{name}: {shlex.join(map(str, args))}")
     process = None
     try:
-        # Install cleanup before spawning. Defer signals until the child handle
-        # is assigned, without blocking signals that the child must receive.
-        with defer_interrupts(), (proof / f"{name}.log").open("wb") as log:
+        with (proof / f"{name}.log").open("wb") as log:
             process = subprocess.Popen(
                 args, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
         record(f"{name}: pid {process.pid}")
+        cancellation.check()
         yield process
     finally:
         if process is not None:
-            with defer_interrupts():
-                try:
-                    status = stop(process)
-                finally:
-                    reap_session(process.pid)
+            try:
+                status = stop(process)
+            finally:
+                reap_session(process.pid)
             record(f"{name}: exit {status}")
+    cancellation.check()
 
 
-def wait_for(process, ready, description):
+def wait_for_exit(process, timeout, cancellation):
+    deadline = time.monotonic() + timeout
+    while True:
+        cancellation.check()
+        remaining = max(0, deadline - time.monotonic())
+        try:
+            return process.wait(timeout=min(0.2, remaining))
+        except subprocess.TimeoutExpired:
+            if time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(process.args, timeout) from None
+
+
+def wait_for(process, ready, description, cancellation):
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
+        cancellation.check()
         require(process.poll() is None, f"{description}: exited {process.returncode}")
         if ready():
             return
@@ -120,7 +149,7 @@ def steps_observed(log):
     return False
 
 
-def verify(repo, work, proof):
+def verify(repo, work, proof, cancellation):
     def head():
         return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
 
@@ -146,14 +175,14 @@ def verify(repo, work, proof):
             print(message, file=log)
 
     def launch(name, args, cwd, **process_env):
-        return owned_process(name, args, cwd, {**env, **process_env}, proof, record)
+        return owned_process(name, args, cwd, {**env, **process_env}, proof, record, cancellation)
 
     def read(name):
         return (proof / f"{name}.log").read_text(errors="replace")
 
     def run(name, args, cwd=work, expected=0, deadline=30):
         with launch(name, args, cwd) as process:
-            status = process.wait(timeout=deadline)
+            status = wait_for_exit(process, deadline, cancellation)
         require(status == expected, f"{name}: expected exit {expected}, got {status}")
         return read(name)
 
@@ -206,12 +235,12 @@ def verify(repo, work, proof):
     with launch("graph", [cli, "graph", "run", "basic_timer", "--single-process", "--network", "off",
                           f"--record={proof}", "--record-env", "none", f"step:={STEP}"],
                 example, RUST_LOG="info") as graph:
-        wait_for(graph, lambda: "count received" in read("graph"), "printer delivery")
+        wait_for(graph, lambda: "count received" in read("graph"), "printer delivery", cancellation)
         live = run("topics-live", [*list_topics, "-t"], example)
         require(any(TOPIC in row and "[std_msgs/Int32]" in row for row in live.splitlines()),
                 "Timer topic was not visible with its expected schema")
         with launch("echo", [cli, "topic", "echo", "--local", TOPIC], example) as echo:
-            wait_for(echo, lambda: steps_observed(read("echo")), "four consecutive timer values")
+            wait_for(echo, lambda: steps_observed(read("echo")), "four consecutive timer values", cancellation)
     require(graph.returncode == 0, f"Graph shutdown exited {graph.returncode}")
     require("recording written to " in read("graph"), "Graph did not report finalizing a recording")
     require(TOPIC not in run("topics-after", list_topics, example), "Timer topic survived shutdown")
@@ -226,12 +255,9 @@ def verify(repo, work, proof):
     require("1/1 topic(s) matched byte-for-byte" in verdict, "Replay did not credit the data topic")
     require(head() == sha, "HEAD changed during verification")
     require(all(digest(path) == value for path, value in digests.items()), "Built artifacts changed")
+    cancellation.check()
     print(f"PASS {sha}: timer delivered four consecutive values with step {STEP}, stopped, "
           "and replay matched 1/1 data topics byte-for-byte.", flush=True)
-
-
-def interrupted(signum, _frame):
-    raise KeyboardInterrupt(f"signal {signum}")
 
 
 def main():
@@ -241,10 +267,11 @@ def main():
     repo = Path(__file__).resolve().parents[2]
     proof = Path(tempfile.mkdtemp(prefix="cerulion-proof.", dir=args.proof_parent)).resolve()
     print(f"Verifier evidence: {proof}", flush=True)
-    signal.signal(signal.SIGTERM, interrupted)
     try:
-        with tempfile.TemporaryDirectory(prefix="cer-proof.", dir="/tmp") as work:
-            verify(repo, Path(work), proof)
+        with cancel_on_signal() as cancellation:
+            with tempfile.TemporaryDirectory(prefix="cer-proof.", dir="/tmp") as work:
+                verify(repo, Path(work), proof, cancellation)
+            cancellation.check()
     except (RuntimeError, OSError, subprocess.SubprocessError, KeyboardInterrupt) as error:
         print(f"Verifier failed: {error}", file=sys.stderr)
         return 1
