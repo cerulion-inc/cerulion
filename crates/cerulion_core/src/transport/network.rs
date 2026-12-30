@@ -4305,6 +4305,21 @@ enum SessionScope {
 
 static SERVING_SESSION_OPEN: Mutex<bool> = Mutex::new(false);
 
+fn close_serving_session(session: zenoh::Session) {
+    if let Err(error) = session.close().wait() {
+        tracing::warn!(%error, "serving session shutdown did not finish");
+    }
+    // Zenoh disables the session before waiting for its tasks. A shutdown
+    // timeout must not keep an already closed session in the serving slot.
+    let closed = session.is_closed();
+    drop(session);
+    if closed {
+        *SERVING_SESSION_OPEN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+    }
+}
+
 impl NetworkManager {
     /// Create a standalone network manager for discovery or isolated tests.
     ///
@@ -6905,16 +6920,22 @@ impl Drop for NetworkManager {
             // `cerulion=info` CLI default.
             tracing::debug!("zenoh session closing (NetworkManager dropped)");
         }
-        if let (SessionScope::Serving, Some(session)) = (&self.scope, self.session.get()) {
-            // Close all clones before allowing a new serving owner to open.
-            match session.close().wait() {
-                Ok(()) => {
-                    *SERVING_SESSION_OPEN
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
-                }
-                Err(error) => tracing::warn!(%error, "could not close the serving session"),
-            }
+        if !matches!(self.scope, SessionScope::Serving) {
+            return;
+        }
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        // Zenoh's blocking close cannot run on Tokio's current-thread runtime.
+        // Join the plain thread so replacement admission still follows teardown.
+        if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
+            handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread
+        }) {
+            std::thread::scope(|scope| {
+                let _closer = scope.spawn(move || close_serving_session(session));
+            });
+        } else {
+            close_serving_session(session);
         }
     }
 }

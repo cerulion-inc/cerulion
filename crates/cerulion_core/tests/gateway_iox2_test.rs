@@ -7234,7 +7234,10 @@ fn one_serving_session_survives_gateway_boot_and_rejects_another_owner() {
 
     let clone = network.session().unwrap().clone();
     drop(gateway);
-    drop(owner);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    runtime.block_on(async move { drop(owner) });
     assert!(
         clone.is_closed(),
         "teardown must close retained session clones"
