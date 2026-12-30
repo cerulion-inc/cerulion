@@ -227,11 +227,13 @@ def is_test_path(rel):
 
 
 def in_docs_set(rel):
-    """README.md, docs/**/*.md, examples/**/*.md, every AGENTS.md, every README.md."""
+    """Public docs and the Cerulion verification guide and references."""
     if not rel.endswith(".md"):
         return False
     base = os.path.basename(rel)
-    return base in ("README.md", "AGENTS.md") or rel.startswith("docs/") or rel.startswith("examples/")
+    return base in ("README.md", "AGENTS.md") or rel.startswith((
+        "docs/", "examples/", ".agents/skills/verify-cerulion/",
+    ))
 
 
 # ---------------------------------------------------------------------------
@@ -2175,6 +2177,9 @@ def build_fixture(root):
          "Portions copyright Eclipse Foundation Inc.\n"
          "A later line writes it Acme Systems LLC instead.\n")
     _put(root, "docs/page.md", FIXTURE_PAGE)
+    _put(root, ".agents/skills/verify-cerulion/references/features/timer.md",
+         "[Missing journey](missing-journey.md) and [launch](../../SKILL.md).\n")
+    _put(root, ".agents/skills/verify-cerulion/SKILL.md", "# Verify Cerulion\n")
     # The NEIGHBOUR of the placeholder rule: a target of the placeholder SHAPE
     # that resolves is a link like any other. No `.md`, so `in_docs_set` keeps it
     # out of the docs-refs page walk and it is only ever a link target.
@@ -2235,6 +2240,8 @@ EXPECTED = [
     ("examples-shape", "docs/page.md", "`cargo ... --example`"),
     ("examples-shape", "AGENTS.md", "`cargo ... --example`"),
     ("docs-refs", "docs/page.md", "link target missing.md"),
+    ("docs-refs", ".agents/skills/verify-cerulion/references/features/timer.md",
+     "link target missing-journey.md"),
     ("docs-refs", "docs/page.md", "link target STUDIO_MACOS_DOWNLOAD_URL is an unreplaced placeholder token"),
     ("docs-refs", "docs/page.md", "link target ../NOTICE resolves to NOTICE"),
     ("docs-refs", "docs/page.md", "link target media/missing-dark.svg resolves to docs/media/missing-dark.svg"),
