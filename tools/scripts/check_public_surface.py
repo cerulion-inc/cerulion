@@ -334,24 +334,29 @@ def cfg_test_regions(code_view):
     regions = []
     i = 0
     while i < len(lines):
-        if re.match(r"\s*#\[cfg\(test\)\]", lines[i]):
-            j = i + 1
-            while j < len(lines) and re.match(r"\s*#\[", lines[j]):
+        attribute = re.match(r"\s*#\[cfg\(test\)\]", lines[i])
+        if attribute:
+            j, item = i, lines[i][attribute.end():]
+            if not item.strip():
                 j += 1
-            if j < len(lines) and re.match(r"\s*(pub(\([^)]*\))?\s+)?mod\s+\w+", lines[j]):
+                while j < len(lines) and re.match(r"\s*#\[", lines[j]):
+                    j += 1
+                item = lines[j] if j < len(lines) else ""
+            if re.match(r"\s*(pub(\([^)]*\))?\s+)?mod\s+\w+", item):
                 depth = 0
                 opened = False
                 k = j
                 while k < len(lines):
+                    line = item if k == j else lines[k]
                     if not opened:
-                        delimiter = re.search(r"[{;]", lines[k])
+                        delimiter = re.search(r"[{;]", line)
                         if not delimiter:
                             k += 1
                             continue
                         if delimiter[0] == ";":
                             break
                         opened = True
-                    depth += lines[k].count("{") - lines[k].count("}")
+                    depth += line.count("{") - line.count("}")
                     if depth <= 0:
                         break
                     k += 1
@@ -2234,6 +2239,9 @@ def build_fixture(root):
     _put(root, "examples/good_ws/nodes/out_of_line/src/lib.rs",
          "#[cfg(test)]\nmod tests;\n#[cerulion_node]\nstruct Only { value: u32 }\n")
     _put(root, "examples/good_ws/nodes/out_of_line/src/tests.rs", "#[test]\nfn test() {}\n")
+    _put(root, "examples/good_ws/nodes/inline_attribute/src/lib.rs",
+         "#[cfg(test)] mod tests;\nmod production {\n    #[cerulion_node]\n    struct Only;\n}\n")
+    _put(root, "examples/good_ws/nodes/inline_attribute/src/tests.rs", "#[test]\nfn test() {}\n")
     _put(root, "examples/gate_only/Dockerfile", "FROM scratch\n")
     _put(root, "examples/gate_only/graphs/g.yaml", "prefix: g\n")
     _put(root, "examples/gate_only/nodes/n/src/lib.rs", "#[cerulion_node]\nstruct N;\n")
@@ -2658,6 +2666,7 @@ def self_test(out=sys.stdout):
         for path in ("examples/good_ws", "examples/good_ws/nodes/timer/src/lib.rs", "examples/good_ws/nodes/timer/tests/harness.rs",
                      "examples/good_ws/nodes/alternate/src/lib.rs", "examples/good_ws/nodes/alternate/src/implementation.rs",
                      "examples/good_ws/nodes/out_of_line/src/lib.rs",
+                     "examples/good_ws/nodes/inline_attribute/src/lib.rs",
                      "crates/lib_ledgered/src/lib.rs", "crates/lib_clean/src/lib.rs", "crates/lib_clean/tests/it.rs",
                      "crates/test_fixtures/fx/src/lib.rs", "crates/lib_new/Cargo.toml", "CHANGELOG.md", "docs/media/used.svg",
                      "docs/benchmarks/results/pkg-cited", "benches/latency", "docs/PERFORMANCE.md", "examples/good_ws/README.md",

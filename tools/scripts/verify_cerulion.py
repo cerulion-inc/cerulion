@@ -81,20 +81,29 @@ def reap_session():
     while empty_scans < 2:
         groups = set()
         snapshot = subprocess.check_output(["ps", "-axo", "pid=,pgid=,state="], text=True,
-                                           timeout=max(0, deadline - time.monotonic()))
+                                           timeout=max(0.05, deadline - time.monotonic()))
         for row in snapshot.splitlines():
             pid, pgid, state = row.split(maxsplit=2)
-            if int(pgid) == leader or state.startswith("Z"):
+            if int(pid) == leader or state.startswith("Z"):
                 continue
             try:
                 if os.getsid(int(pid)) == leader:
                     groups.add(int(pgid))
             except ProcessLookupError:
                 continue
-        for group in groups:
+        for group in groups - {leader}:
             if kill_owned_group(group):
                 killed.add(group)
+        if leader in groups and leader not in killed:
+            # A child can move into our group. The supervisor handles TERM
+            # without exiting, so it can keep scanning after this signal.
+            os.kill(0, signal.SIGTERM)
+            killed.add(leader)
         empty_scans = 0 if groups else empty_scans + 1
+        if time.monotonic() >= deadline and leader in groups:
+            print("Verifier supervision failed: descendants in the supervisor group ignored TERM",
+                  file=sys.stderr, flush=True)
+            os.kill(0, signal.SIGKILL)
         require(time.monotonic() < deadline, f"Could not clear process session {leader}: {sorted(groups)}")
         if empty_scans < 2:
             time.sleep(0.01)
@@ -167,7 +176,8 @@ def owned_process(name, args, cwd, env, proof, record, cancellation):
             # Let the supervisor finish the command's grace period and sweep.
             status = stop(process, timeout=30)
             record(f"{name}: exit {status}")
-            require(status != SUPERVISION_FAILURE, f"{name}: supervision failed; see {name}.log")
+            require(status not in (SUPERVISION_FAILURE, -signal.SIGKILL),
+                    f"{name}: supervision failed; see {name}.log")
     cancellation.check()
 
 

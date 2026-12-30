@@ -156,6 +156,42 @@ class ProcessCleanupTest(unittest.TestCase):
         for filename in ("first.pid", "late.pid"):
             self.assert_stopped(int((self.root / filename).read_text()))
 
+    def test_descendant_joining_supervisor_group_is_stopped(self):
+        stop_file = self.root / "stop"
+        self.addCleanup(stop_file.touch)
+        sleeper = textwrap.dedent("""
+            import os, signal, sys, time
+            from pathlib import Path
+            os.setpgid(0, os.getsid(0))
+            if sys.argv[1] == "ignore":
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            Path("member.pid").write_text(str(os.getpid()))
+            until = time.monotonic() + 12
+            while time.monotonic() < until and not Path("stop").exists():
+                time.sleep(0.01)
+        """)
+        launcher = textwrap.dedent("""
+            import subprocess, sys, time
+            from pathlib import Path
+            subprocess.Popen([sys.executable, "-c", *sys.argv[1:]])
+            until = time.monotonic() + 5
+            while time.monotonic() < until:
+                if Path("member.pid").exists() and Path("member.pid").read_text():
+                    sys.exit(0)
+                time.sleep(0.01)
+            sys.exit(1)
+        """)
+        for mode in ("term", "ignore"):
+            with self.subTest(mode=mode):
+                marker = self.root / "member.pid"
+                marker.unlink(missing_ok=True)
+                with cancel_on_signal() as cancellation:
+                    with self.assertRaisesRegex(RuntimeError, "supervision failed"):
+                        with owned_process(mode, [sys.executable, "-c", launcher, sleeper, mode],
+                                           self.root, None, self.root, lambda _: None, cancellation) as child:
+                            child.wait(timeout=10)
+                self.assert_stopped(int(marker.read_text()))
+
     def assert_stopped(self, pid):
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
