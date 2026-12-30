@@ -70,6 +70,21 @@ def kill_owned_group(group):
     return False
 
 
+def owned_groups(leader, timeout):
+    groups = set()
+    snapshot = subprocess.check_output(["ps", "-axo", "pid=,pgid=,state="], text=True, timeout=timeout)
+    for row in snapshot.splitlines():
+        pid, pgid, state = row.split(maxsplit=2)
+        if int(pid) == leader or state.startswith("Z"):
+            continue
+        try:
+            if os.getsid(int(pid)) == leader:
+                groups.add(int(pgid))
+        except ProcessLookupError:
+            continue
+    return groups
+
+
 def reap_session():
     # The supervisor stays alive to pin the session. The recorder may have
     # its own process group but still belongs to this session.
@@ -78,35 +93,30 @@ def reap_session():
     deadline = time.monotonic() + 5
     killed = set()
     empty_scans = 0
-    while empty_scans < 2:
-        groups = set()
-        snapshot = subprocess.check_output(["ps", "-axo", "pid=,pgid=,state="], text=True,
-                                           timeout=max(0.05, deadline - time.monotonic()))
-        for row in snapshot.splitlines():
-            pid, pgid, state = row.split(maxsplit=2)
-            if int(pid) == leader or state.startswith("Z"):
-                continue
+    try:
+        while empty_scans < 2:
+            groups = owned_groups(leader, max(0.05, deadline - time.monotonic()))
+            if leader in groups and leader not in killed:
+                # A child can move into our group. The supervisor handles TERM
+                # without exiting, so it can keep scanning after this signal.
+                killed.add(leader)
+                os.kill(0, signal.SIGTERM)
+            for group in groups - {leader}:
+                if kill_owned_group(group):
+                    killed.add(group)
+            empty_scans = 0 if groups else empty_scans + 1
+            require(time.monotonic() < deadline, f"Could not clear process session {leader}: {sorted(groups)}")
+            if empty_scans < 2:
+                time.sleep(0.01)
+    finally:
+        if leader in killed and empty_scans < 2:
+            # A failed census cannot certify that our group stopped. It is
+            # still pinned by this supervisor, so force cleanup in that group.
             try:
-                if os.getsid(int(pid)) == leader:
-                    groups.add(int(pgid))
-            except ProcessLookupError:
-                continue
-        for group in groups - {leader}:
-            if kill_owned_group(group):
-                killed.add(group)
-        if leader in groups and leader not in killed:
-            # A child can move into our group. The supervisor handles TERM
-            # without exiting, so it can keep scanning after this signal.
-            os.kill(0, signal.SIGTERM)
-            killed.add(leader)
-        empty_scans = 0 if groups else empty_scans + 1
-        if time.monotonic() >= deadline and leader in groups:
-            print("Verifier supervision failed: descendants in the supervisor group ignored TERM",
-                  file=sys.stderr, flush=True)
-            os.kill(0, signal.SIGKILL)
-        require(time.monotonic() < deadline, f"Could not clear process session {leader}: {sorted(groups)}")
-        if empty_scans < 2:
-            time.sleep(0.01)
+                print("Verifier supervision failed: could not confirm the supervisor group stopped",
+                      file=sys.stderr, flush=True)
+            finally:
+                os.kill(0, signal.SIGKILL)
     require(not killed, f"Process {leader} left descendants in its session: {sorted(killed)}")
 
 

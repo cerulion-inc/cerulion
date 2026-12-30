@@ -192,6 +192,37 @@ class ProcessCleanupTest(unittest.TestCase):
                             child.wait(timeout=10)
                 self.assert_stopped(int(marker.read_text()))
 
+        # Once the first census finds a member, losing the next census must
+        # still stop the group. The child ignores TERM to require the fallback.
+        marker.unlink()
+        probe = textwrap.dedent("""
+            import subprocess, sys
+            sys.path.insert(0, sys.argv[1])
+            from verify_cerulion import supervise
+            original = subprocess.check_output
+            seen = False
+
+            def scan(args, *positional, **keywords):
+                global seen
+                if args[0] == "ps":
+                    if seen:
+                        raise subprocess.TimeoutExpired(args, keywords["timeout"])
+                    seen = True
+                return original(args, *positional, **keywords)
+
+            subprocess.check_output = scan
+            sys.exit(supervise([sys.executable, "-c", *sys.argv[2:]]))
+        """)
+        logfile = self.root / "timeout.log"
+        with logfile.open("wb") as out:
+            result = subprocess.run(
+                [sys.executable, "-B", "-c", probe, str(Path(__file__).resolve().parent),
+                 launcher, sleeper, "ignore"],
+                cwd=self.root, start_new_session=True, stdout=out, stderr=subprocess.STDOUT, timeout=10,
+            )
+        self.assertEqual(result.returncode, -signal.SIGKILL, logfile.read_text())
+        self.assert_stopped(int(marker.read_text()))
+
     def assert_stopped(self, pid):
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
