@@ -358,6 +358,13 @@ $1
             note "workspace-input:$rule"
             continue
         fi
+        case "$path" in
+            .agents/skills/verify-cerulion/*)
+                docs=true
+                touch_package cerulion_cli
+                note "verifier-docs"
+                continue ;;
+        esac
         while IFS= read -r entry; do
             [ -n "$entry" ] || continue
             case "$path" in
@@ -768,6 +775,7 @@ pull_request;;tools/scripts/ci_selected_packages.py|true|true|all|workspace-inpu
 pull_request;;tools/ci/observation_edges.tsv|true|true|all|workspace-input:tools
 pull_request;;crates/test_fixtures/test_node_cdylib/src/lib.rs|true|true|all|workspace-input:test_fixtures
 pull_request;;crates/cerulion_core/src/wire.rs|true|false|cerulion_core|crates:cerulion_core
+pull_request;;.agents/skills/verify-cerulion/references/features/live-graph.md|true|true|cerulion_cli|verifier-docs
 pull_request;;crates/cerulion_viz/lib/go2_tf/src/lib.rs|true|false|go2_tf|crates:go2_tf
 pull_request;;crates/cerulion_core/src/wire.rs,crates/cerulion_bag/src/lib.rs|true|false|cerulion_bag cerulion_core|crates:cerulion_bag,crates:cerulion_core
 pull_request;;crates/cerulion_core/AGENTS.md|true|true|cerulion_core|crates:cerulion_core,docs:md
@@ -904,6 +912,30 @@ $name
             fails=$((fails + 1))
             ;;
     esac
+    # The example smoke uses the CLI selection, including changes in its
+    # build dependencies and in the separate timer workspace.
+    local actual
+    while IFS='|' read -r change want; do
+        cases=$((cases + 1))
+        got=$(printf '%s\n' "$change" \
+              | GITHUB_EVENT_NAME=pull_request CI_SELECTION=on classify \
+              | sed -n 's/^pkgs=//p')
+        case "$got" in
+            *'"cerulion_cli"'*) actual=true ;;
+            *) actual=false ;;
+        esac
+        if [ "$actual" != "$want" ]; then
+            printf 'ci_changed_paths self-test: verifier input %s selected CLI=%s, wanted %s\n' \
+                "$change" "$actual" "$want" >&2
+            fails=$((fails + 1))
+        fi
+    done <<'VERIFIER_CASES'
+crates/cerulion_cli/src/cli.rs|true
+crates/cerulion_bagd/src/lib.rs|true
+examples/basic_timer/graphs/basic_timer.yaml|true
+.agents/skills/verify-cerulion/SKILL.md|true
+harness/README.md|false
+VERIFIER_CASES
     # The queue reuse marker names a full selection, not a successful
     # classifier run or a nonempty set of packages.
     while IFS='|' read -r change switch want; do

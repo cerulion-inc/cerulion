@@ -76,6 +76,17 @@ before it saves a cache, which makes the next run pay the same restore again. `l
 30 minutes, `lint-fmt` 20 and `lint` 5. The limits bound each job alone; which checks are
 required is set elsewhere.
 
+## Live timer verification
+
+Part 0 of `Examples (cargo check)` runs the same
+[`verify_cerulion.py`](../../tools/scripts/verify_cerulion.py) used for local verification.
+The check builds the checked-out commit in scratch, inspects an isolated local topic,
+and verifies replay of the recording. A failure reds the required Examples check.
+The path selector runs it when the selected packages include `cerulion_cli`.
+CLI dependencies select it through the Cargo dependency graph. Changes in the
+timer workspace or verification guide select it too. CI uploads the failed
+run's logs. The public surface check covers local links in the verification guide.
+
 ## Lint policy: one table, inherited
 
 The lint levels live in exactly one place: `[workspace.lints]` in the root `Cargo.toml`.

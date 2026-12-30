@@ -39,6 +39,7 @@
 | Stable node boundary | `frozen_layout` and loader checks |
 | Rust formatting and rustdoc | CI format and docs jobs |
 | Shipped surface and agent guide hygiene | `check_public_surface.sh`, `check_agents_md.sh`, `leak_scan.py` |
+| Local timer delivery and replay | `verify_cerulion.py` in Examples CI |
 | PR and branch naming | `check_pr_title.sh` |
 | Workflow cache caps and pruning | `ci_cache_policy_check.py` |
 | Scoped test routing | `ci_test_coverage_test`, `serial_discipline_test`, nextest fences |
