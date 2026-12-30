@@ -84,8 +84,9 @@ The check builds the checked-out commit in scratch, inspects an isolated local t
 and verifies replay of the recording. A failure reds the required Examples check.
 The path selector runs it when the selected packages include `cerulion_cli`.
 CLI dependencies select it through the Cargo dependency graph. Changes in the
-timer workspace or verification guide select it too. CI uploads the failed
-run's logs. The public surface check covers local links in the verification guide.
+timer workspace or verification guide select it too. When the timer step runs,
+CI retains its logs, checked-out commit SHA, and available artifact hashes.
+The public surface check covers local links in the verification guide.
 
 ## Lint policy: one table, inherited
 
@@ -275,9 +276,9 @@ name is what the exemption covers: the title is still checked.
 agents with SILENT truncation and nearest-file-wins chaining, so the repo must be the alarm.
 It enforces: per-file size budgets (root `AGENTS.md` <= 190 lines and <= 13000 bytes; every
 other <= 60 lines and <= 4096 bytes), a whole-chain byte budget, a `CLAUDE.md` shim beside
-every `AGENTS.md` (crate shims contain exactly `@AGENTS.md`), no symlinked context file (a
-symlink dodges every check while tools happily read the target), and a banned-token scan
-over every `AGENTS.md`, the root `CLAUDE.md` addendum and `docs/internals/*.md`.
+every `AGENTS.md` (root and scoped shims contain only `@AGENTS.md` and a newline), no
+symlinked context files, and a banned-token scan over `AGENTS.md` and
+`docs/internals/*.md`.
 
 The scan has three tiers. Generic shape-based patterns ship in the script. Name-class tokens
 (people, machines, internal tools, private repos) load from an untracked file

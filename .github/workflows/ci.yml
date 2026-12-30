@@ -2297,18 +2297,20 @@ jobs:
       - name: Install Rust toolchain
         uses: ./.github/actions/setup-rust
       - name: Verify the local timer journey
+        id: timer-journey
         if: ${{ matrix.shard == 0 && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_cli') }}
         run: |
           mkdir -p "$RUNNER_TEMP/verify-cerulion"
           python3 -B tools/scripts/verify_cerulion.py --proof-parent "$RUNNER_TEMP/verify-cerulion"
-      - name: Upload timer verification logs
-        if: ${{ failure() && matrix.shard == 0 }}
+      - name: Upload timer verification evidence
+        if: ${{ always() && (steps.timer-journey.outcome == 'success' || steps.timer-journey.outcome == 'failure') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: verify-cerulion-attempt-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/verify-cerulion/*/*.log
             ${{ runner.temp }}/verify-cerulion/*/head.txt
+            ${{ runner.temp }}/verify-cerulion/*/artifacts.sha256
           retention-days: 7
           if-no-files-found: ignore
       - name: Cache cargo (restore)
