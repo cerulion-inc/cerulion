@@ -7217,7 +7217,7 @@ fn one_serving_session_survives_gateway_boot_and_rejects_another_owner() {
         "gateway boot must reuse the existing serving session"
     );
 
-    let other = TransportManager::init_with_config(
+    let other = TransportManager::detached_with_config(
         config("other_candidate", "tcp/127.0.0.1:0".to_owned()),
         root,
     )

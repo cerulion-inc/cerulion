@@ -474,7 +474,9 @@ fn seam_reinject_failure_is_counted_and_latch_warns_once() {
 #[test]
 #[tracing_test::traced_test]
 fn malformed_ingress_is_counted_without_flooding_and_delivery_recovers() {
-    use cerulion_core::testing::{debug_lines_expected, line_level};
+    use cerulion_core::testing::{count_at, debug_lines_expected, never_loud};
+
+    const REPEAT: &str = "ingress: dropped network frame (repeat";
 
     let (transport, topic) = setup("malformed_burst");
     let hash = 0xFA11_1234_ABCD_2026;
@@ -516,27 +518,27 @@ fn malformed_ingress_is_counted_without_flooding_and_delivery_recovers() {
     assert_eq!(injector.stats().frames, 2);
 
     logs_assert(|lines: &[&str]| {
-        let count = |level, marker: &str| {
-            lines
-                .iter()
-                .filter(|line| {
-                    line.contains(&topic)
-                        && line_level(line) == Some(level)
-                        && line.contains(marker)
-                })
-                .count()
-        };
-        let observed = (
-            count("WARN", "ingress: dropped network frame"),
-            count("WARN", "ingress: still dropping network frames"),
-            count("INFO", "ingress: recovered; frames validating"),
-        );
-        let repeats = count("DEBUG", "ingress: dropped network frame (repeat");
-        let loud_repeats = ["WARN", "ERROR", "INFO"]
+        let topic_lines: Vec<_> = lines
             .iter()
-            .map(|level| count(level, "ingress: dropped network frame (repeat"))
-            .sum::<usize>();
-        if observed == (2, 1, 1) && loud_repeats == 0 && repeats == debug_lines_expected(10) {
+            .copied()
+            .filter(|line| line.contains(&topic))
+            .collect();
+        let observed = (
+            count_at(&topic_lines, "WARN", "ingress: dropped network frame"),
+            count_at(
+                &topic_lines,
+                "WARN",
+                "ingress: still dropping network frames",
+            ),
+            count_at(
+                &topic_lines,
+                "INFO",
+                "ingress: recovered; frames validating",
+            ),
+        );
+        let repeats = count_at(&topic_lines, "DEBUG", REPEAT);
+        never_loud(&topic_lines, REPEAT)?;
+        if observed == (2, 1, 1) && repeats == debug_lines_expected(10) {
             Ok(())
         } else {
             Err(format!("two heads, one milestone, one recovery, ten repeats expected; got {observed:?}, {repeats} repeats"))
