@@ -477,7 +477,7 @@ GRAPH_IN_CODE_RE = re.compile(
     r"GraphRuntime::build|TransportManager::(?:init|get_or_init)|Box<dyn NodeEntry>|\bparse_graph\("
 )
 CARGO_EXAMPLE_RE = re.compile(r"cargo\s+(?:run|test)\b[^\n`]*--example\b")
-NODE_DECL_RE = re.compile(r"^\s*#\[cerulion_node(?:\(|\])", re.M)
+NODE_DECL_RE = re.compile(r"^[ \t]*#\[cerulion_node(?:\(|\])", re.M)
 
 
 def check_examples_shape(root, files):
@@ -495,11 +495,16 @@ def check_examples_shape(root, files):
         if not libs:
             findings.append(Finding("examples-shape", base.rstrip("/"), 1, "no nodes/<type>/src/lib.rs: one node type per crate"))
         for lib in libs:
-            txt = read_text(root, lib)
-            if txt is None:
-                continue
-            code, _ = lex_rust(txt)
-            count = len(NODE_DECL_RE.findall(code))
+            src = lib.rsplit("/", 1)[0] + "/"
+            count = 0
+            for f in members:
+                if f.startswith(src) and f.endswith(".rs") and not is_test_path(f):
+                    txt = read_text(root, f)
+                    if txt is not None:
+                        code, _ = lex_rust(txt)
+                        regions = cfg_test_regions(code)
+                        count += sum(not in_regions(line_of(code, m.start()), regions)
+                                     for m in NODE_DECL_RE.finditer(code))
             if count != 1:
                 findings.append(Finding("examples-shape", lib, 1, "declares %d #[cerulion_node] types; exactly one per nodes/<type>/ crate" % count))
     # A graph built in code, outside tests, anywhere an example lives.
@@ -2215,6 +2220,10 @@ def build_fixture(root):
     _put(root, "examples/good_ws/README.md", "Run: `cerulion graph run good`\n")
     _put(root, "examples/bad_ws/Cargo.toml", "[workspace]\n")
     _put(root, "examples/bad_ws/nodes/two/src/lib.rs", FIXTURE_NODE_BAD)
+    _put(root, "examples/bad_ws/nodes/split/src/lib.rs", "mod nested;\n#[cerulion_node]\nstruct One;\n")
+    _put(root, "examples/bad_ws/nodes/split/src/nested.rs", "#[cerulion_node]\nstruct Two;\n")
+    _put(root, "examples/good_ws/nodes/alternate/src/lib.rs", "mod implementation;\n")
+    _put(root, "examples/good_ws/nodes/alternate/src/implementation.rs", "#[cerulion_node]\nstruct Only;\n")
     _put(root, "examples/gate_only/Dockerfile", "FROM scratch\n")
     _put(root, "examples/gate_only/graphs/g.yaml", "prefix: g\n")
     _put(root, "examples/gate_only/nodes/n/src/lib.rs", "#[cerulion_node]\nstruct N;\n")
@@ -2232,6 +2241,7 @@ def build_fixture(root):
 EXPECTED = [
     ("examples-shape", "examples/bad_ws", "no graphs/*.yaml"),
     ("examples-shape", "examples/bad_ws/nodes/two/src/lib.rs", "declares 2 #[cerulion_node]"),
+    ("examples-shape", "examples/bad_ws/nodes/split/src/lib.rs", "declares 2 #[cerulion_node]"),
     ("examples-shape", "examples/bad_ws/nodes/two/src/lib.rs", "graph built in code (parse_graph()"),
     ("examples-shape", "examples/bad_ws/nodes/two/src/lib.rs", "graph built in code (Box<dyn NodeEntry>)"),
     ("examples-shape", "examples/bad_ws/nodes/two/src/lib.rs", "graph built in code (GraphRuntime::build)"),
@@ -2636,6 +2646,7 @@ def self_test(out=sys.stdout):
         arm("no-unexpected-findings", len(findings) == len(EXPECTED), "expected %d findings, got %d:\n%s" % (len(EXPECTED), len(findings), text))
         # Negative controls, each named: the clean arm of every class must stay silent.
         for path in ("examples/good_ws", "examples/good_ws/nodes/timer/src/lib.rs", "examples/good_ws/nodes/timer/tests/harness.rs",
+                     "examples/good_ws/nodes/alternate/src/lib.rs", "examples/good_ws/nodes/alternate/src/implementation.rs",
                      "crates/lib_ledgered/src/lib.rs", "crates/lib_clean/src/lib.rs", "crates/lib_clean/tests/it.rs",
                      "crates/test_fixtures/fx/src/lib.rs", "crates/lib_new/Cargo.toml", "CHANGELOG.md", "docs/media/used.svg",
                      "docs/benchmarks/results/pkg-cited", "benches/latency", "docs/PERFORMANCE.md", "examples/good_ws/README.md",
