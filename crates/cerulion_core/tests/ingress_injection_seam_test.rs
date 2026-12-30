@@ -471,6 +471,79 @@ fn seam_reinject_failure_is_counted_and_latch_warns_once() {
     });
 }
 
+#[test]
+#[tracing_test::traced_test]
+fn malformed_ingress_is_counted_without_flooding_and_delivery_recovers() {
+    use cerulion_core::testing::{debug_lines_expected, line_level};
+
+    let (transport, topic) = setup("malformed_burst");
+    let hash = 0xFA11_1234_ABCD_2026;
+    let subscriber = transport.create_subscriber(&topic).expect("subscriber");
+    let injector = transport
+        .create_ingress_injector(&topic, hash, MaxSliceLen::const_new(256))
+        .expect("ingress injector");
+
+    for _ in 0..12 {
+        assert_eq!(
+            injector.reinject_raw(&[0]),
+            ReinjectOutcome::Rejected(IngressRejection::TooSmall)
+        );
+    }
+    assert_eq!(injector.stats().decode_errors, 12);
+    assert_eq!(injector.stats().frames, 0);
+    assert!(!subscriber
+        .try_receive_one(|_| panic!("malformed frame delivered"))
+        .unwrap());
+
+    let payload = [0x42, 0x39];
+    for seq in [42, 43] {
+        let frame = make_wire_frame(hash, seq, u64::from(seq), &payload);
+        assert!(matches!(
+            injector.reinject_raw(&frame),
+            ReinjectOutcome::Injected { .. }
+        ));
+        let (header, received) =
+            poll_one(&subscriber, Duration::from_secs(3)).expect("healthy payload delivered");
+        assert_eq!(header.sequence, seq);
+        assert_eq!(received, payload);
+    }
+    assert_eq!(
+        injector.reinject_raw(&[0]),
+        ReinjectOutcome::Rejected(IngressRejection::TooSmall)
+    );
+    assert_eq!(injector.stats().decode_errors, 13);
+    assert_eq!(injector.stats().schema_mismatch_drops, 0);
+    assert_eq!(injector.stats().frames, 2);
+
+    logs_assert(|lines: &[&str]| {
+        let count = |level, marker: &str| {
+            lines
+                .iter()
+                .filter(|line| {
+                    line.contains(&topic)
+                        && line_level(line) == Some(level)
+                        && line.contains(marker)
+                })
+                .count()
+        };
+        let observed = (
+            count("WARN", "ingress: dropped network frame"),
+            count("WARN", "ingress: still dropping network frames"),
+            count("INFO", "ingress: recovered; frames validating"),
+        );
+        let repeats = count("DEBUG", "ingress: dropped network frame (repeat");
+        let loud_repeats = ["WARN", "ERROR", "INFO"]
+            .iter()
+            .map(|level| count(level, "ingress: dropped network frame (repeat"))
+            .sum::<usize>();
+        if observed == (2, 1, 1) && loud_repeats == 0 && repeats == debug_lines_expected(10) {
+            Ok(())
+        } else {
+            Err(format!("two heads, one milestone, one recovery, ten repeats expected; got {observed:?}, {repeats} repeats"))
+        }
+    });
+}
+
 /// `recipients` is `Injected`'s ENTIRE payload — pin its two unpinned regimes:
 /// the `recipients == 0` steady state (the desk viewer closed while `cerulion
 /// connect` keeps streaming) and injector survivability across a subscriber
