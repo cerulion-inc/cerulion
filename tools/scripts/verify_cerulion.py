@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 TOPIC = "/basic_timer/timer/count"
@@ -52,7 +53,51 @@ def reap_session(leader):
                 leaked.append(pid)
         except (ProcessLookupError, PermissionError):
             continue
-    require(not leaked, f"Graph left processes in its session: {leaked}")
+    require(not leaked, f"Process {leader} left descendants in its session: {leaked}")
+
+
+@contextmanager
+def defer_interrupts():
+    pending = None
+    previous = {}
+
+    def remember(signum, _frame):
+        nonlocal pending
+        pending = signum
+
+    try:
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            previous[signum] = signal.signal(signum, remember)
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+        if pending is not None:
+            interrupted(pending, None)
+
+
+@contextmanager
+def owned_process(name, args, cwd, env, proof, record):
+    record(f"{name}: {shlex.join(map(str, args))}")
+    process = None
+    try:
+        # Install cleanup before spawning. Defer signals until the child handle
+        # is assigned, without blocking signals that the child must receive.
+        with defer_interrupts(), (proof / f"{name}.log").open("wb") as log:
+            process = subprocess.Popen(
+                args, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        record(f"{name}: pid {process.pid}")
+        yield process
+    finally:
+        if process is not None:
+            with defer_interrupts():
+                try:
+                    status = stop(process)
+                finally:
+                    reap_session(process.pid)
+            record(f"{name}: exit {status}")
 
 
 def wait_for(process, ready, description):
@@ -101,29 +146,14 @@ def verify(repo, work, proof):
             print(message, file=log)
 
     def launch(name, args, cwd, **process_env):
-        record(f"{name}: {shlex.join(map(str, args))}")
-        with (proof / f"{name}.log").open("wb") as log:
-            process = subprocess.Popen(
-                args, cwd=cwd, env={**env, **process_env}, stdout=log,
-                stderr=subprocess.STDOUT, start_new_session=True,
-            )
-        record(f"{name}: pid {process.pid}")
-        return process
+        return owned_process(name, args, cwd, {**env, **process_env}, proof, record)
 
     def read(name):
         return (proof / f"{name}.log").read_text(errors="replace")
 
     def run(name, args, cwd=work, expected=0, deadline=30):
-        process = launch(name, args, cwd)
-        try:
+        with launch(name, args, cwd) as process:
             status = process.wait(timeout=deadline)
-        finally:
-            if process.poll() is None:
-                try:
-                    stop(process)
-                finally:
-                    reap_session(process.pid)
-        record(f"{name}: exit {status}")
         require(status == expected, f"{name}: expected exit {expected}, got {status}")
         return read(name)
 
@@ -173,26 +203,16 @@ def verify(repo, work, proof):
 
     list_topics = [cli, "topic", "list", "--local"]
     require(TOPIC not in run("topics-before", list_topics, example), "Timer was already visible")
-    graph = launch("graph", [cli, "graph", "run", "basic_timer", "--single-process", "--network", "off",
-                             f"--record={proof}", "--record-env", "none", f"step:={STEP}"],
-                   example, RUST_LOG="info")
-    try:
+    with launch("graph", [cli, "graph", "run", "basic_timer", "--single-process", "--network", "off",
+                          f"--record={proof}", "--record-env", "none", f"step:={STEP}"],
+                example, RUST_LOG="info") as graph:
         wait_for(graph, lambda: "count received" in read("graph"), "printer delivery")
         live = run("topics-live", [*list_topics, "-t"], example)
         require(any(TOPIC in row and "[std_msgs/Int32]" in row for row in live.splitlines()),
                 "Timer topic was not visible with its expected schema")
-        echo = launch("echo", [cli, "topic", "echo", "--local", TOPIC], example)
-        try:
+        with launch("echo", [cli, "topic", "echo", "--local", TOPIC], example) as echo:
             wait_for(echo, lambda: steps_observed(read("echo")), "four consecutive timer values")
-        finally:
-            record(f"echo: exit {stop(echo)}")
-    finally:
-        try:
-            graph_status = stop(graph)
-        finally:
-            reap_session(graph.pid)
-    record(f"graph: exit {graph_status}")
-    require(graph_status == 0, f"Graph shutdown exited {graph_status}")
+    require(graph.returncode == 0, f"Graph shutdown exited {graph.returncode}")
     require("recording written to " in read("graph"), "Graph did not report finalizing a recording")
     require(TOPIC not in run("topics-after", list_topics, example), "Timer topic survived shutdown")
 
