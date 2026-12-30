@@ -6,39 +6,14 @@ Workspace and graph creation, build and validation of declared node ports, and l
 
 ## How to get to it (user POV)
 
-Create a fresh workspace with `workspace create`, then create its graph. For the timer journey, use the checked-in workspace with two Rust node crates and a graph.
+Create a fresh workspace with `workspace create`, then create its graph. For delivery, use the checked-in timer workspace with two Rust node crates and a graph.
 
 ## Driving it with the CLI
 
-In the proof shell, run the creation steps under scratch. Capture their exit codes and these files as evidence.
+The [shared runner](../../../../../tools/scripts/verify_cerulion.py) creates a scratch workspace and checks its manifest and graph. It then builds both timer node libraries, confirms the `std_msgs/Int32` connection, and requires an undeclared launch argument to exit 1 with a diagnostic naming the argument.
 
-```bash
-(
-  cd "$work"
-  "$cli" workspace create authoring_probe
-  cd authoring_probe
-  "$cli" graph create probe --prefix probe
-  test -s Cargo.toml
-  test -s graphs/probe.yaml
-  cat Cargo.toml graphs/probe.yaml
-) >"$proof_dir/workspace.log" 2>&1
-```
-
-From `$work/examples/basic_timer`, build and validate the two pinned node crates. Keep the target directory from the launch step. The clean graph report must see both node libraries and the `std_msgs/Int32` connection.
-
-```bash
-cargo build --locked -p timer -p printer >"$proof_dir/node-build.log" 2>&1
-case "$(uname -s)" in
-  Darwin) dylib=dylib ;;
-  Linux) dylib=so ;;
-  *) exit 1 ;;
-esac
-shasum -a 256 "$CARGO_TARGET_DIR"/debug/lib{timer,printer}."$dylib" >"$proof_dir/nodes.sha256"
-"$cli" graph validate basic_timer >"$proof_dir/validate.log" 2>&1
-```
-
-For an argument validation change, run `"$cli" graph run basic_timer --network off unknown:=5`. Require nonzero exit and a diagnostic naming `unknown`. Check no timer topic appeared via `"$cli" topic list --local`.
+Check `workspace.log`, `graph-create.log`, `validate.log`, and `refusal.log` in the evidence directory.
 
 ## Gotchas
 
-The example has a separate lockfile. Build from inside it with `--locked`, using the same artifact directory as the CLI. This checks the graph against the node metadata. Use the [live journey](live-graph.md) to prove delivery.
+The example has its own lockfile. The runner builds with that lockfile and the same isolated target directory as the CLI. Graph validation checks metadata; use [live delivery](live-graph.md) for frame delivery.
