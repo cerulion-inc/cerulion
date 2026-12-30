@@ -23,7 +23,7 @@ graph_pid=$!
 printf '%s\n' "$graph_pid" >"$proof_dir/graph.pid"
 ```
 
-Within 15 seconds, require the graph running line and `count received` in `graph.log`. If the process exits before readiness, record its exit as failure. Then observe values before sending TERM.
+Within 15 seconds, require a `count received` line in `graph.log`. The recorded run prints `starting` before delivery is ready. If the process exits before readiness, record its exit as failure. Then observe values before sending TERM.
 
 ```bash
 "$cli" topic list --local -t >"$proof_dir/topics-live.log" 2>&1
