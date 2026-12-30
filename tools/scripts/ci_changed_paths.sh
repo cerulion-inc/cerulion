@@ -634,7 +634,8 @@ classify_timer() {
                     return 0
                 fi
                 case "${path#"$owner"/}" in
-                    tests/*|benches/*|examples/*) continue ;;
+                    # Package documentation is separate from embedded text under src/.
+                    README.md|tests/*|benches/*|examples/*) continue ;;
                 esac
                 if grep -Fxq -- "$owner" "$inputs"; then
                     printf 'true\n'
@@ -984,8 +985,13 @@ pull_request|crates/cerulion_android/src/lib.rs|false
 pull_request|crates/cerulion_link/src/lib.rs|false
 pull_request|crates/cerulion_wireclient/src/lib.rs|false
 pull_request|crates/cerulion_cli/tests/graph_record_e2e_test.rs|false
+pull_request|crates/cerulion_cli/README.md|false
+pull_request|crates/cerulion_core/README.md|false
+pull_request|crates/cerulion_cli_engine/src/starters/obstacle_avoidance/README.md|true
 pull_request|examples/aspire_arm/graphs/aspire_arm.yaml|false
 merge_group|crates/cerulion_bagd/src/lib.rs|true
+merge_group|crates/cerulion_cli/README.md|false
+merge_group|crates/cerulion_cli_engine/src/starters/obstacle_avoidance/README.md|true
 merge_group|docs/legal/COMMERCIAL.md|false
 merge_group||true
 push||true
