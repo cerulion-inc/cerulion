@@ -2317,6 +2317,7 @@ jobs:
         if: ${{ matrix.shard == 0 && needs.changes.outputs.timer == 'true' }}
         run: |
           python3 -B tools/scripts/test_verify_cerulion.py
+          python3 -B tools/scripts/verify_cerulion_inputs.py --check
           mkdir -p "$RUNNER_TEMP/verify-cerulion"
           python3 -B tools/scripts/verify_cerulion.py --proof-parent "$RUNNER_TEMP/verify-cerulion"
       - name: Upload timer verification evidence

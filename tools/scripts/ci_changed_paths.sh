@@ -607,13 +607,12 @@ classify_android() {
     printf 'android=false\nreason=none\n'
 }
 
-# The live timer builds the CLI and its normal/build dependencies. The broader
-# test selection also follows documentation and test-only edges; those do not
-# justify building the live artifacts.
+# Use the locked Linux build inputs checked by verify_cerulion_inputs.py.
+# The classifier can read them without resolving Cargo on unrelated changes.
 classify_timer() {
     local input=$1 switch=${CI_SELECTION:-on} event=${GITHUB_EVENT_NAME:-}
-    local path owner name out
-    local names=()
+    local path owner
+    local inputs="$ROOT/tools/ci/verify_cerulion_inputs.txt"
     if [ "$switch" != "on" ] || { [ "$event" != pull_request ] && [ "$event" != merge_group ]; } \
         || { [ "$event" = merge_group ] && [ -z "$input" ]; }; then
         printf 'true\n'
@@ -624,30 +623,26 @@ classify_timer() {
             examples/basic_timer/*|.agents/skills/verify-cerulion/*|Cargo.toml|Cargo.lock|.cargo/*|rust-toolchain|rust-toolchain.*|\
             .github/workflows/ci.yml|.github/actions/setup-rust/*|tools/ci/rust_stable.txt|tools/ci/read_rust_stable.sh|\
             tools/scripts/verify_cerulion.py|tools/scripts/test_verify_cerulion.py|tools/scripts/ci_changed_paths.sh|\
-            tools/scripts/ci_selected_packages.py|tools/scripts/ci_pkg_shard.py|tools/scripts/git_dep_cache.sh)
+            tools/scripts/verify_cerulion_inputs.py|tools/ci/verify_cerulion_inputs.txt|\
+            tools/scripts/ci_pkg_shard.py|tools/scripts/git_dep_cache.sh)
                 printf 'true\n'
                 return 0 ;;
             */AGENTS.md|*/CLAUDE.md) continue ;;
             crates/*)
-                if owner=$(owning_manifest_dir "$path") && name=$(manifest_package_name "$ROOT/$owner/Cargo.toml"); then
-                    names+=("$name")
-                else
+                if ! owner=$(owning_manifest_dir "$path") || [ ! -s "$inputs" ]; then
+                    printf 'true\n'
+                    return 0
+                fi
+                case "${path#"$owner"/}" in
+                    tests/*|benches/*|examples/*) continue ;;
+                esac
+                if grep -Fxq -- "$owner" "$inputs"; then
                     printf 'true\n'
                     return 0
                 fi ;;
         esac
     done <<< "$input"
-    if [ "${#names[@]}" -eq 0 ]; then
-        printf 'false\n'
-    elif out=$(workspace_metadata | python3 -B "$ROOT/$SELECTOR_REL" --build-only "${names[@]}" 2>&1); then
-        case "$out" in
-            *'"cerulion_cli"'*) printf 'true\n' ;;
-            *) printf 'false\n' ;;
-        esac
-    else
-        printf 'ci_changed_paths: timer dependency selection failed: %s\n' "$out" >&2
-        printf 'true\n'
-    fi
+    printf 'false\n'
 }
 
 classify() {
@@ -986,6 +981,9 @@ pull_request|docs/legal/COMMERCIAL.md|false
 pull_request|tools/scripts/test_apt_publication_order.sh|false
 pull_request|crates/cerulion_viz/bin/cerulion_vizd/src/main.rs|false
 pull_request|crates/cerulion_android/src/lib.rs|false
+pull_request|crates/cerulion_link/src/lib.rs|false
+pull_request|crates/cerulion_wireclient/src/lib.rs|false
+pull_request|crates/cerulion_cli/tests/graph_record_e2e_test.rs|false
 pull_request|examples/aspire_arm/graphs/aspire_arm.yaml|false
 merge_group|crates/cerulion_bagd/src/lib.rs|true
 merge_group|docs/legal/COMMERCIAL.md|false

@@ -84,6 +84,8 @@ The check builds the checked-out commit in scratch, inspects an isolated local t
 and verifies replay of the recording. A failure reds the required Examples check.
 On pull requests and merge groups, the timer has its own path selector. Changes
 to CLI build dependencies, the timer workspace, the runner, or its guide run it.
+CI checks the [timer input list](../../tools/ci/verify_cerulion_inputs.txt) against
+the two locked Linux builds and asks for regeneration when it changes.
 Unrelated docs and packaging edits skip it. When the timer step runs,
 CI retains its logs, checked-out commit SHA, and available artifact hashes.
 The public surface check covers local links in the verification guide.

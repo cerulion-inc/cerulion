@@ -16,6 +16,9 @@ from pathlib import Path
 
 TOPIC = "/basic_timer/timer/count"
 STEP = 5
+TIMER_WORKSPACE = "examples/basic_timer"
+CLI_CARGO_ARGS = ("--locked", "-p", "cerulion_cli")
+TIMER_CARGO_ARGS = ("--locked", "-p", "timer", "-p", "printer")
 
 
 def require(condition, message):
@@ -193,10 +196,10 @@ def verify(repo, work, proof, cancellation):
     for key in ("CERULION_HOME", "CERULION_SHM_DIR"):
         Path(env[key]).mkdir()
 
-    run("build", ["cargo", "build", "--locked", "-p", "cerulion_cli", "--bin", "cerulion"],
+    run("build", ["cargo", "build", *CLI_CARGO_ARGS, "--bin", "cerulion"],
         deadline=20 * 60)
     cli = target / "debug" / "cerulion"
-    example = work / "examples" / "basic_timer"
+    example = work / TIMER_WORKSPACE
     prefix = f"proof_{work.suffix[1:]}_"
     config = example / "config"
     config.mkdir(exist_ok=True)
@@ -215,7 +218,7 @@ def verify(repo, work, proof, cancellation):
     for name in ("Cargo.toml", "graphs/probe.yaml"):
         require((probe / name).stat().st_size > 0, f"Scaffold did not write {name}")
 
-    run("node-build", ["cargo", "build", "--locked", "-p", "timer", "-p", "printer"],
+    run("node-build", ["cargo", "build", *TIMER_CARGO_ARGS],
         example, deadline=20 * 60)
     suffix = "dylib" if sys.platform == "darwin" else "so"
     artifacts = [cli, *(target / "debug" / f"lib{name}.{suffix}" for name in ("timer", "printer"))]
