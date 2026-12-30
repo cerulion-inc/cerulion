@@ -19,6 +19,7 @@ STEP = 5
 TIMER_WORKSPACE = "examples/basic_timer"
 CLI_CARGO_ARGS = ("--locked", "-p", "cerulion_cli")
 TIMER_CARGO_ARGS = ("--locked", "-p", "timer", "-p", "printer")
+SUPERVISION_FAILURE = 125
 
 
 def require(condition, message):
@@ -34,37 +35,67 @@ def digest(path):
     return result.hexdigest()
 
 
-def stop(process):
+def stop(process, timeout=15):
     if process.poll() is None:
         process.terminate()
     try:
-        return process.wait(timeout=15)
+        return process.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         process.kill()
-        process.wait()
+        process.wait(timeout=5)
         raise RuntimeError(f"Process {process.pid} ignored TERM and was killed")
 
 
-def reap_session(leader):
-    # The recorder has its own process group, but inherits the graph's session.
+def kill_owned_group(group):
+    # Joining a group is limited by the kernel to this session. Signal from
+    # inside the joined group so ID reuse cannot redirect a numeric signal.
+    require(group > 0 and group != os.getpgrp(), "Refusing to signal the supervisor group")
+    helper = os.fork()
+    if helper == 0:
+        try:
+            os.setpgid(0, group)
+        except (ProcessLookupError, PermissionError):
+            os._exit(0)
+        except OSError:
+            os._exit(1)
+        try:
+            os.kill(0, signal.SIGKILL)
+        finally:
+            os._exit(1)
+    _, status = os.waitpid(helper, 0)
+    result = os.waitstatus_to_exitcode(status)
+    if result == -signal.SIGKILL:
+        return True
+    require(result == 0, f"Could not signal owned process group {group}")
+    return False
+
+
+def reap_session():
+    # The supervisor stays alive to pin the session. The recorder may have
+    # its own process group but still belongs to this session.
+    leader = os.getpid()
+    require(os.getsid(0) == os.getpgrp() == leader, "The verifier must own its cleanup session")
     deadline = time.monotonic() + 5
     killed = set()
     empty_scans = 0
     while empty_scans < 2:
-        members = []
-        for row in subprocess.check_output(["ps", "-axo", "pid=,state="], text=True).splitlines():
-            pid, state = row.split(maxsplit=1)
-            if state.startswith("Z"):
+        groups = set()
+        snapshot = subprocess.check_output(["ps", "-axo", "pid=,pgid=,state="], text=True,
+                                           timeout=max(0, deadline - time.monotonic()))
+        for row in snapshot.splitlines():
+            pid, pgid, state = row.split(maxsplit=2)
+            if int(pgid) == leader or state.startswith("Z"):
                 continue
             try:
                 if os.getsid(int(pid)) == leader:
-                    os.kill(int(pid), signal.SIGKILL)
-                    members.append(int(pid))
-            except (ProcessLookupError, PermissionError):
+                    groups.add(int(pgid))
+            except ProcessLookupError:
                 continue
-        killed.update(members)
-        empty_scans = 0 if members else empty_scans + 1
-        require(time.monotonic() < deadline, f"Could not clear process session {leader}: {members}")
+        for group in groups:
+            if kill_owned_group(group):
+                killed.add(group)
+        empty_scans = 0 if groups else empty_scans + 1
+        require(time.monotonic() < deadline, f"Could not clear process session {leader}: {sorted(groups)}")
         if empty_scans < 2:
             time.sleep(0.01)
     require(not killed, f"Process {leader} left descendants in its session: {sorted(killed)}")
@@ -95,6 +126,27 @@ def cancel_on_signal():
             signal.signal(signum, handler)
 
 
+def supervise(args):
+    try:
+        require(os.getsid(0) == os.getpgrp() == os.getpid(), "Expected a private verifier session")
+        with cancel_on_signal() as cancellation:
+            # This supervisor is single threaded. Give the command a separate
+            # group so the supervisor survives the descendant sweep.
+            child = subprocess.Popen(args, preexec_fn=os.setpgrp)
+            try:
+                while child.poll() is None and cancellation.signum is None:
+                    time.sleep(0.05)
+            finally:
+                try:
+                    status = stop(child)
+                finally:
+                    reap_session()
+        return status if status >= 0 else 128 - status
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        print(f"Verifier supervision failed: {error}", file=sys.stderr, flush=True)
+        return SUPERVISION_FAILURE
+
+
 @contextmanager
 def owned_process(name, args, cwd, env, proof, record, cancellation):
     cancellation.check()
@@ -103,7 +155,8 @@ def owned_process(name, args, cwd, env, proof, record, cancellation):
     try:
         with (proof / f"{name}.log").open("wb") as log:
             process = subprocess.Popen(
-                args, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT,
+                [sys.executable, "-B", str(Path(__file__).resolve()), "--supervise", *args],
+                cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
         record(f"{name}: pid {process.pid}")
@@ -111,11 +164,10 @@ def owned_process(name, args, cwd, env, proof, record, cancellation):
         yield process
     finally:
         if process is not None:
-            try:
-                status = stop(process)
-            finally:
-                reap_session(process.pid)
+            # Let the supervisor finish the command's grace period and sweep.
+            status = stop(process, timeout=30)
             record(f"{name}: exit {status}")
+            require(status != SUPERVISION_FAILURE, f"{name}: supervision failed; see {name}.log")
     cancellation.check()
 
 
@@ -282,4 +334,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--supervise"]:
+        sys.exit(supervise(sys.argv[2:]))
     sys.exit(main())

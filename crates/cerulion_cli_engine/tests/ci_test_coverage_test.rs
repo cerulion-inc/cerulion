@@ -5021,6 +5021,52 @@ fn the_live_timer_step_reads_a_grounded_timer_output() {
     );
 }
 
+#[test]
+fn examples_requires_a_valid_timer_selection() {
+    let texts = workflow_texts();
+    let jobs = jobs_of(&texts["ci.yml"]);
+    let (_, examples) = jobs.iter().find(|(job, _)| job == "examples").unwrap();
+    let step = step_blocks(examples)
+        .into_iter()
+        .find(|step| step_name_of(step).as_deref() == Some("Require every part to succeed"))
+        .expect("the required Examples job must check its needs");
+    let script = step
+        .iter()
+        .skip_while(|line| line.trim() != "run: |")
+        .skip(1)
+        .map(|line| line.trim())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!script.is_empty());
+    for (classifier, timer, parts, passes) in [
+        ("success", "true", "success", true),
+        ("success", "false", "success", true),
+        ("failure", "false", "success", false),
+        ("skipped", "", "success", false),
+        ("success", "", "success", false),
+        ("success", "invalid", "success", false),
+        ("success", "true", "failure", false),
+    ] {
+        let result = std::process::Command::new("bash")
+            .args(["-c", &script])
+            .env("CLASSIFIER_RESULT", classifier)
+            .env("TIMER_SELECTED", timer)
+            .env("P0", parts)
+            .output()
+            .expect("run the Examples verdict");
+        assert_eq!(
+            result.status.success(),
+            passes,
+            "classifier={classifier}, timer={timer:?}, examples parts={parts}"
+        );
+    }
+    assert!(job_needs_of(examples)
+        .iter()
+        .any(|job| job == SELECTION_JOB));
+    assert!(examples.contains("CLASSIFIER_RESULT: ${{ needs.changes.result }}"));
+    assert!(examples.contains("TIMER_SELECTED: ${{ needs.changes.outputs.timer }}"));
+}
+
 /// Every gated step's job carries the skip-branch marker for its package.
 #[test]
 fn every_gated_step_has_a_selection_marker_in_its_job() {

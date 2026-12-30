@@ -7,12 +7,13 @@ import signal
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from verify_cerulion import cancel_on_signal, owned_process
+from verify_cerulion import SUPERVISION_FAILURE, cancel_on_signal, owned_process
 
 
 class ProcessCleanupTest(unittest.TestCase):
@@ -29,7 +30,7 @@ class ProcessCleanupTest(unittest.TestCase):
 
             def spawn(args, *positional, **keywords):
                 process = original_popen(args, *positional, **keywords)
-                if args == command:
+                if args[-len(command):] == command:
                     spawned.append(process)
                     self.addCleanup(self.reap, process)
                     if mode == "interrupt":
@@ -48,7 +49,10 @@ class ProcessCleanupTest(unittest.TestCase):
                 self.assertIsNotNone(spawned[0].returncode, "the child was not reaped")
 
     def test_interrupt_at_cleanup_entry_reaps_the_child(self):
-        command = [sys.executable, "-c", "import time; time.sleep(60)"]
+        ready = self.root / "child.ready"
+        command = [sys.executable, "-c",
+                   "import os, time; from pathlib import Path; "
+                   "Path('child.ready').write_text(str(os.getpid())); time.sleep(60)"]
         owner = owned_process.__wrapped__
         source, start = inspect.getsourcelines(owner)
         cleanup_line, = (start + n for n, line in enumerate(source)
@@ -67,60 +71,90 @@ class ProcessCleanupTest(unittest.TestCase):
                     with owned_process("interrupted", command, self.root, None, self.root,
                                        lambda _: None, cancellation) as child:
                         self.addCleanup(self.reap, child)
+                        deadline = time.monotonic() + 5
+                        while time.monotonic() < deadline:
+                            if ready.exists() and ready.read_text():
+                                break
+                            time.sleep(0.01)
+                        else:
+                            self.fail("the supervised command did not start")
             finally:
                 sys.settrace(previous_trace)
             self.assertIsNotNone(child.returncode, "interrupted cleanup skipped the child")
+            self.assert_stopped(int(ready.read_text()))
 
     def test_exited_leader_does_not_hide_an_owned_descendant(self):
-        ready = self.root / "fork"
-        child_pid_file = self.root / "late.pid"
-        wait_until_fork = (
-            "import subprocess, sys, time\n"
-            "from pathlib import Path\n"
-            "while not Path(sys.argv[1]).exists(): time.sleep(0.01)\n"
-            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
-            "Path(sys.argv[2]).write_text(str(child.pid))\n"
-            "time.sleep(60)\n"
+        halt = self.root / "halt"
+        self.addCleanup(halt.touch)
+        unrelated = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                                     start_new_session=True)
+        self.addCleanup(self.reap, unrelated)
+
+        wait_for_halt = textwrap.dedent("""
+            import sys, time
+            from pathlib import Path
+            until = time.monotonic() + 15
+            while time.monotonic() < until and not Path(sys.argv[1]).exists():
+                time.sleep(0.01)
+        """)
+        first = textwrap.dedent("""
+            import os, subprocess, sys, time
+            from pathlib import Path
+            until = time.monotonic() + 15
+            while time.monotonic() < until and not Path("halt").exists():
+                if Path("fork").exists():
+                    child = subprocess.Popen([sys.executable, "-c", sys.argv[1], "halt"],
+                                             preexec_fn=os.setpgrp)
+                    Path("late.pid").write_text(str(child.pid))
+                    break
+                time.sleep(0.01)
+            while time.monotonic() < until and not Path("halt").exists():
+                time.sleep(0.01)
+        """)
+        command = textwrap.dedent("""
+            import os, subprocess, sys
+            from pathlib import Path
+            child = subprocess.Popen([sys.executable, "-c", *sys.argv[1:]],
+                                     preexec_fn=os.setpgrp)
+            Path("first.pid").write_text(str(child.pid))
+            sys.exit(7)
+        """)
+        supervisor = textwrap.dedent("""
+            import os, subprocess, sys, time
+            from pathlib import Path
+            sys.path.insert(0, sys.argv[1])
+            from verify_cerulion import supervise
+            original_output = subprocess.check_output
+
+            def capture(args, *positional, **keywords):
+                snapshot = original_output(args, *positional, **keywords)
+                if args[0] == "ps" and not Path("fork").exists():
+                    Path("fork").touch()
+                    until = time.monotonic() + 4
+                    while time.monotonic() < until:
+                        if Path("late.pid").exists() and Path("late.pid").read_text():
+                            break
+                        time.sleep(0.01)
+                    else:
+                        raise RuntimeError("descendant did not fork after the initial process snapshot")
+                    # Simulate a stale census assigning an owned PID to a group
+                    # that is now in another session. The kernel must refuse it.
+                    snapshot += f"{Path('first.pid').read_text()} {sys.argv[2]} S\\n"
+                return snapshot
+
+            subprocess.check_output = capture
+            sys.exit(supervise([sys.executable, "-c", *sys.argv[3:]]))
+        """)
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", supervisor, str(Path(__file__).resolve().parent),
+             str(unrelated.pid), command, first, wait_for_halt, "halt"],
+            cwd=self.root, start_new_session=True, capture_output=True, text=True, timeout=10,
         )
-        command = [
-            sys.executable, "-c",
-            "import subprocess, sys; "
-            "child = subprocess.Popen([sys.executable, '-c', *sys.argv[1:]]); "
-            "print(child.pid, flush=True); sys.exit(7)",
-            wait_until_fork, str(ready), str(child_pid_file),
-        ]
-        original_output = subprocess.check_output
-        descendants = []
-
-        def trigger_fork_after_snapshot(args, *positional, **keywords):
-            snapshot = original_output(args, *positional, **keywords)
-            if args[0] == "ps" and not ready.exists():
-                ready.touch()
-                deadline = time.monotonic() + 5
-                while time.monotonic() < deadline:
-                    if child_pid_file.exists() and (pid_text := child_pid_file.read_text()):
-                        pid = int(pid_text)
-                        descendants.append(pid)
-                        self.addCleanup(self.kill_if_owned, pid, parent.pid)
-                        self.assertEqual(os.getsid(pid), parent.pid)
-                        break
-                    time.sleep(0.01)
-                else:
-                    self.fail("descendant did not fork after the initial process snapshot")
-            return snapshot
-
-        with cancel_on_signal() as cancellation, patch.object(subprocess, "check_output", trigger_fork_after_snapshot):
-            with self.assertRaisesRegex(RuntimeError, "left descendants in its session"):
-                with owned_process("parent", command, self.root, None, self.root,
-                                   lambda _: None, cancellation) as parent:
-                    self.assertEqual(parent.wait(timeout=5), 7)
-                    pid = int((self.root / "parent.log").read_text())
-                    descendants.append(pid)
-                    self.addCleanup(self.kill_if_owned, pid, parent.pid)
-                    self.assertEqual(os.getsid(pid), parent.pid)
-        self.assertEqual(len(descendants), 2)
-        for pid in descendants:
-            self.assert_stopped(pid)
+        self.assertEqual(result.returncode, SUPERVISION_FAILURE, result.stderr)
+        self.assertIn("left descendants in its session", result.stderr)
+        self.assertIsNone(unrelated.poll(), "cleanup signaled a different session")
+        for filename in ("first.pid", "late.pid"):
+            self.assert_stopped(int((self.root / filename).read_text()))
 
     def assert_stopped(self, pid):
         deadline = time.monotonic() + 5
@@ -138,15 +172,6 @@ class ProcessCleanupTest(unittest.TestCase):
         if process.poll() is None:
             process.kill()
         process.wait(timeout=5)
-
-    @staticmethod
-    def kill_if_owned(pid, leader):
-        try:
-            if os.getsid(pid) == leader:
-                os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-
 
 if __name__ == "__main__":
     unittest.main()

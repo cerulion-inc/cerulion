@@ -2444,16 +2444,28 @@ jobs:
 
   examples:
     name: Examples (cargo check)
-    needs: [examples-part]
+    needs: [changes, examples-part]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require every part to succeed
         env:
+          CLASSIFIER_RESULT: ${{ needs.changes.result }}
+          TIMER_SELECTED: ${{ needs.changes.outputs.timer }}
           P0: ${{ needs.examples-part.result }}
         run: |
-          set -euo pipefail; echo "examples-part=$P0"; [ "$P0" = success ] || { echo "::error::examples parts failed: examples-part=$P0"; exit 1; }
+          set -euo pipefail
+          if [ "$CLASSIFIER_RESULT" != success ]; then
+            echo "::error::timer classification failed: changes=$CLASSIFIER_RESULT"
+            exit 1
+          fi
+          case "$TIMER_SELECTED" in
+            true|false) ;;
+            *) echo "::error::timer classification did not return true or false"; exit 1 ;;
+          esac
+          echo "examples-part=$P0"
+          [ "$P0" = success ] || { echo "::error::examples parts failed: examples-part=$P0"; exit 1; }
 
   demos-go2-clippy:
     name: Demo workspace (examples/go2, clippy)

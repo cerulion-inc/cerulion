@@ -343,13 +343,20 @@ def cfg_test_regions(code_view):
                 opened = False
                 k = j
                 while k < len(lines):
-                    depth += lines[k].count("{") - lines[k].count("}")
-                    if "{" in lines[k]:
+                    if not opened:
+                        delimiter = re.search(r"[{;]", lines[k])
+                        if not delimiter:
+                            k += 1
+                            continue
+                        if delimiter[0] == ";":
+                            break
                         opened = True
-                    if opened and depth <= 0:
+                    depth += lines[k].count("{") - lines[k].count("}")
+                    if depth <= 0:
                         break
                     k += 1
-                regions.append((i + 1, k + 1))
+                if opened:
+                    regions.append((i + 1, k + 1))
                 i = k + 1
                 continue
         i += 1
@@ -2224,6 +2231,9 @@ def build_fixture(root):
     _put(root, "examples/bad_ws/nodes/split/src/nested.rs", "#[cerulion_node]\nstruct Two;\n")
     _put(root, "examples/good_ws/nodes/alternate/src/lib.rs", "mod implementation;\n")
     _put(root, "examples/good_ws/nodes/alternate/src/implementation.rs", "#[cerulion_node]\nstruct Only;\n")
+    _put(root, "examples/good_ws/nodes/out_of_line/src/lib.rs",
+         "#[cfg(test)]\nmod tests;\n#[cerulion_node]\nstruct Only { value: u32 }\n")
+    _put(root, "examples/good_ws/nodes/out_of_line/src/tests.rs", "#[test]\nfn test() {}\n")
     _put(root, "examples/gate_only/Dockerfile", "FROM scratch\n")
     _put(root, "examples/gate_only/graphs/g.yaml", "prefix: g\n")
     _put(root, "examples/gate_only/nodes/n/src/lib.rs", "#[cerulion_node]\nstruct N;\n")
@@ -2647,6 +2657,7 @@ def self_test(out=sys.stdout):
         # Negative controls, each named: the clean arm of every class must stay silent.
         for path in ("examples/good_ws", "examples/good_ws/nodes/timer/src/lib.rs", "examples/good_ws/nodes/timer/tests/harness.rs",
                      "examples/good_ws/nodes/alternate/src/lib.rs", "examples/good_ws/nodes/alternate/src/implementation.rs",
+                     "examples/good_ws/nodes/out_of_line/src/lib.rs",
                      "crates/lib_ledgered/src/lib.rs", "crates/lib_clean/src/lib.rs", "crates/lib_clean/tests/it.rs",
                      "crates/test_fixtures/fx/src/lib.rs", "crates/lib_new/Cargo.toml", "CHANGELOG.md", "docs/media/used.svg",
                      "docs/benchmarks/results/pkg-cited", "benches/latency", "docs/PERFORMANCE.md", "examples/good_ws/README.md",
