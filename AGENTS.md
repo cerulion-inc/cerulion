@@ -6,6 +6,7 @@
 - For one core CI shard, run `./tools/scripts/ci_test_shard.sh cerulion_core <shard> 4`. See [the core test map](docs/internals/core-testing.md) for fences and fixture builds.
 - No hardware-in-the-loop runs in agent sessions. Replay executes node code and can drive hardware. Never run bare `cerulion clean` on a shared host; use `--report-only` for inspection.
 - Stop and remove only the processes, device images, browser profiles, and scratch files you created. Record process IDs when you launch them. Keep evidence. After device or browser work, check `adb devices`, `~/.android/avd`, and Chrome processes with `--user-data-dir`. Report other sessions' leftovers with size and age.
+- For live acceptance, use [verify-cerulion](.agents/skills/verify-cerulion/SKILL.md) to build the reviewed commit and capture the observed behavior.
 
 ## Runtime contracts
 
