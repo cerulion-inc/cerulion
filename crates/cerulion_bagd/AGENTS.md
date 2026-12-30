@@ -1,60 +1,10 @@
-# cerulion_bagd - agent notes
+# Recorder behavior
 
-`bagd` drains listener-less data taps and trace rings to one finalized MCAP per run.
-Only ignored firehose benches measure high-rate loss.
+- Grade proof by rank and local index. Partial proof never permits replay. Read `run.json` for trace rings, not launch shape. A from-start attach refuses a lapped ring; a mid-run attach starts live. Departure rings have no head gate.
+- When a tap fills, stop its drain for the pass without blocking other taps or evicting data. The exception is schema-less deferred taps, which drop and count headerless frames at capacity. Keep loss categories disjoint and count each gap once. `dropped_unwritten` belongs only to dead-writer hand-off.
+- Keep enumeration off the drain loop. The scanner watches directory changes; an idle recorder does no directory walks. Count worker loss once per interruption. Coverage records the scan outcome, and `None` means no claim. Use `is_incomplete()` for the final verdict.
+- Bind schemas with a non-waiting, existing netd connection. Rehash the doc before naming a channel; mismatch is `Unresolved`. Regrade on late channel registration. Only finalization writes placeholders.
+- Exclude `/bagd/status` until reap. For a conflict, disable it with `--status-period-ms 0` on `bagd`. Do not carry `bagd` flags over to `bag record`.
+- A cooldown refusal can schedule one stall retry per subject. Apply clears first and keep the verdict time. Continuous stalls must not repeat; exclusions affect raises only.
 
-## Invariants
-
-- Inspect by rank and local index. Partial proof never permits replay.
-- Exclude `/bagd/status` until reap; conflict: `--status-period-ms 0`. Display: no I/O.
-- Both `room == 0` drain arms wait, never evict. Topic SHM depth sets the loss boundary.
-- Drain always copies payloads into the MCAP chunk arena. Taps arm at any
-  `subscriber_max_borrowed_samples >= 1`.
-- Chunks close at the size cap or `CHUNK_TIME_FLOOR_MS`. `cerulion_bag` stays clock-free.
-- Per-tap staging is bounded (`RECORDING_TAP_STAGING_MAX_BYTES`); hitting it STOPS
-  that tap's drain for the pass (`TopicHealth::staging_full_passes`) -
-  never blocks other taps, never evicts. Except: a schema-less deferred tap at cap
-  drops headerless frames (`frames_lost`) to reach a valid one.
-- `dropped_unwritten` has exactly ONE producer: the dead-writer hand-off.
-  Keep the loss vocabulary disjoint (see the dossier).
-- Count gaps once.
-- Coverage is factual: `enumerated` records the OUTCOME of scanning, never
-  intent; `is_incomplete()` (not `gap_count()`) escalates the terminal line;
-  an `Option` coverage field left `None` means NO CLAIM, never failure.
-- Resolve via non-waiting netd `query_*_no_respawn` over `connect_existing`.
-  Rehash each served doc against the wire before naming a channel.
-  Record `Unresolved` on mismatch.
-- Code that cannot distinguish `cerulion bag record` from `cerulion bagd`
-  names NO flag: their schema-wait/settle flags differ.
-
-## Testing
-
-- `cargo test -p cerulion_bagd -- --test-threads=1`: serial for the global panic hook, not SHM. Each transport is isolated.
-- Wait for `topic_subscriber_count`, never sleep. Only window-only taps may receive history.
-- Assert verdicts and frame-set relations, not timing. Wait only on conditions with a seconds-scale limit.
-
-## Gotchas
-
-- Topic ENUMERATION stays OFF the drive loop (`discovery_scan::DiscoveryScanner`; the loop
-  takes an O(1) snapshot) and is EVENT-driven, never timed: the worker blocks on a kernel
-  watch of the iceoryx2 service directory (`service_dir_watch`, inotify/kqueue) and walks
-  only on a change, so an idle machine runs ZERO walks. An inline walk starves the drain;
-  a cadence burns a core. The recorder detects worker exit or heartbeat loss
-  and counts each interruption once in the bag's enumeration failures.
-- Live discovery defaults ON for `--topics-json`, `--run`, `--all`; OFF for
-  `--topic`/`--regex` and `BagdConfig::new`. `graph run --record` builds bagd's argv
-  itself: retune with `CERULION_RECORD_DISCOVERY=off` / `CERULION_RECORD_DISCOVERY_SETTLE_MS`.
-- Settle needs DISCOVERY_SETTLE_MIN with no new taps and no walk_pending
-  (baseline, change, tail or hand-over). Arm-time finds do not start it.
-- BagdSummary::channel_set_closed_after measures max(settle, schema wait). Late channels
-  join with their first valid header even on deferral. Only finalize gives placeholders.
-- Discovery taps iox2_ co-tenants up to DISCOVERY_MAX_TAPS. `SourceGate`: decide a source once, never reopen a tap, never record a mirror, count every drop.
-  Regrade all channels on registration. Check shipped bindings and viewer dependencies.
-- MULTI-PROCESS trace rings ride `!no_rings`, not `record` (single-process ones ride
-  `--record`); either way read `run.json`/`trace_rings`, never infer one from the run shape.
-- Mid-run attach uses `open_at_live`; from-start uses `open` on every state ring and refuses lapped rings.
-  Departure rings (`rank == u32::MAX`) pass through without a head gate.
-- Stall exclusions affect raises only. Keep liveness, frames and recovery.
-- Only a cooldown refusal schedules one stall retry per subject on the recorder clock.
-  Apply clears first to cancel retries. Keep the monitor's verdict time. Continuous stalls never repeat.
-Read docs/internals/recording.md before editing drain pacing, discovery/settle, coverage or binding.
+Run `cargo test -p cerulion_bagd -- --test-threads=1` for the global panic hook. Wait for subscriber count with a deadline instead of sleeping. Assert verdicts and delivered frame sets, not elapsed time. Read [recording internals](../../docs/internals/recording.md) for drain, settle, and coverage.

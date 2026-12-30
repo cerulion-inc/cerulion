@@ -34,7 +34,6 @@ harness/measured/rcp/rcpx/r2/lean.py | work-state | "zero_check" | the reason te
 harness/measured/rcp/rcpx/r2/lean.py | work-state | "apply_offset" | the reason text lean holds for a tool flag, a runtime value of the measured code
 harness/measured/rcp/rcpx/r2/mobile_bounds.py | work-state | odometry drift not measured yet | the evidence text of the odometry bound with no measurement, a runtime value of the measured code
 harness/measured/rcp/rcpx/r2/obstacles.py | work-state | part_hit_note | a result note of the measured code: two readings in a row ruled the tool out of a contact
-crates/cerulion_cli_engine/AGENTS.md | examples-shape | cargo ... --example | the line regenerates a test fixture from a crate example: a maintainer recipe, not a usage example
 docs/legal/LICENSE-HISTORY.md | examples-shape | cargo ... --example | the license history records how a fixture was regenerated; not a usage example
 examples/moveit_hero | examples-shape | * | a container gate for rmw_cerulion, not a workspace; whether it becomes one is a maintainer ruling still open
 docs/user-api.md | docs-refs | cerulion heap | the span quotes the heap hook's stderr breadcrumb verbatim, which begins with the word cerulion; it is not a command
