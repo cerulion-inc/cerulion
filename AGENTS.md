@@ -1,189 +1,56 @@
-# Cerulion - agent guide
+# Cerulion agent guide
 
-Cerulion is a zero-copy, deterministic communication framework for real-time robotics:
-iceoryx2 shared memory locally, zenoh across machines, ROS 2 interop via `rmw_cerulion`.
-A Rust workspace (authoritative crate list: root `Cargo.toml`). The user-facing API - the
-`#[cerulion_node]` macro, the `cerulion` CLI, graph/schema YAML, env vars (`docs/user-api.md`) - is a contract.
-Users build a WORKSPACE: ONE node type per `nodes/<type>/` crate, wiring ONLY in `graphs/*.yaml`,
-run by `cerulion` verbs. Examples, docs, rustdoc, README and the scaffold must show nothing else:
-multi-node files, `main`, in-code graphs, runtime-API construction (`GraphRuntime`) are for tests ONLY.
+## Before you run anything
 
-## Critical invariants (bugs, not style; gated)
-Code comments cite these as "Principle #N" (`docs/internals/core-scheduler-graph.md`).
+- Never run `cargo test --workspace`. Shared-memory suites can deadlock across test binaries. Read the affected crate's guide even when only running its tests. Run shared-memory binaries one at a time with `-- --test-threads=1`; build the cdylibs named in each test header first.
+- For one core CI shard, run `./tools/scripts/ci_test_shard.sh cerulion_core <shard> 4`. See [the core test map](docs/internals/core-testing.md) for fences and fixture builds.
+- No hardware-in-the-loop runs in agent sessions. Replay executes node code and can drive hardware. Never run bare `cerulion clean` on a shared host; use `--report-only` for inspection.
+- Stop and remove only the processes, device images, browser profiles, and scratch files you created. Record process IDs when you launch them. Keep evidence. After device or browser work, check `adb devices`, `~/.android/avd`, and Chrome processes with `--user-data-dir`. Report other sessions' leftovers with size and age.
 
-- **Zero-copy hot path**: no heap allocation on publish/receive paths. Enforced by
-  `zero_alloc_test`, `zero_copy_hot_path_test` and `tools/scripts/check_hot_path_allocs.sh`;
-  a justified cold-path alloc needs a `// hot-path-alloc-ok: <reason>` line.
-- **Replay = Live**: re-executing a recording is byte-identical to the live run. Never add
-  wall-clock reads, hash-order iteration or randomness to execution paths - use
-  `VirtualClock` and `IndexMap`. Enforced by `replay_test` + the resim CLI's exit gates.
-- **Data is truth / observable state**: no callback encodes meaning; state is observable
-  independently of execution (counters and wire stamps, not log text).
-- **One session per process**: ONE iceoryx2 node, ONE zenoh session. Graph topics are
-  single-writer unless listed in `multi_publisher_topics`.
-- **Bags are MCAP**: recording bags are standard `.mcap` (`cerulion_bag`), not JSONL; the
-  only JSONL artifact is the legacy publish trace (`cerulion trace inspect`).
-- **No fake data** in tests, benchmarks or reports - ever. Tests assert against
-  hand-written oracle vectors, never a run against itself.
-- **NEVER run `cargo test --workspace`** - ~100 test programs at once, and the shared-memory
-  suites can deadlock (`#[serial]` protects only within one program). Every CI test step names
-  its packages. `cargo clippy/build --workspace` are fine: no tests run.
+## Runtime contracts
 
-## Build, lint, test
+- Author examples as workspaces: one node type per `nodes/<type>/` crate, topology only in `graphs/*.yaml`, triggers on node declarations. Launch via the CLI. Runtime construction and multi-node programs belong in tests.
+- Publish and receive with no heap allocations. Justify cold-path exceptions with `// hot-path-alloc-ok: <reason>`. Replay must reproduce the live run byte for byte. Use `VirtualClock` and stable iteration order. Keep wall time and randomness out of execution. Keep one iceoryx2 node and one zenoh session per process.
+- State is observable without callbacks or log parsing. Use counters and wire stamps. Reuse `FailureRegimeLatch` for repeated hot-path failures. Keep tracing messages constant; put runtime values in fields. Use warn for recoverable failures, info for lifecycle, and debug or trace for ordinary operation.
+- Do not fabricate test, benchmark, or report data. Compare tests against independent oracles. Assert downstream delivery; a fire count only proves scheduling. For new behavior cover success, boundaries, adverse inputs, determinism, and refusals. Mutate pure decisions against a committed baseline, never live syscalls or transport. Every mutant must fail a test. See [testing rules](docs/internals/testing-rules.md).
+- Treat macro attributes, CLI flags, YAML, environment variables, defaults, and diagnostics as contracts. Update [user API docs](docs/user-api.md) with behavior changes. Get independent review of the commit for user API changes, new dependencies, or `unsafe`. Edit generator inputs, never generated files. Use a single error enum per crate and map errors to exit codes only at the CLI.
 
-```bash
-cargo build  # default members only
-cargo fmt --all  # CI fails unformatted code in every workspace
-cargo clippy --workspace --all-targets -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps  # docs gate
-```
+## Delivery and privacy
 
-Testing ladder (long builds are normal - don't kill them):
+- Keep files, branch names, and commit messages free of credentials, internal tracker references, private project names, and machine identifiers. Verify the effective Git config before committing. Use the maintainer's GitHub noreply identity for their commits and sign with the configured SSH key. Verify the publishing account with `gh api user`. Preserve human authorship. No generated authorship trailers or session links.
+- Read the issue and dependencies before work. Stack on unmerged dependencies. Plan the files, tests, and risks, then make 3 to 5 verified commits for substantial implementation work. Run formatting, Clippy, and the affected checks for each chunk. Before a push, review correctness and test coverage, fix actionable findings, then re-read the complete diff for regressions and inaccurate comments. Run the docs gate.
+- Before merge, verify required checks, affected serial suites, and latency within about 10% of baseline if applicable. A regression blocks merge. Sweep the entire diff for severe findings from one external review of the current head. Fix them together here; file lesser findings separately with an oracle. Re-read all threads after a substantive push. Enqueue when all gates pass, code quality is 5/5, and all threads are resolved, refuted, or filed. Never force-push or rewrite published history without authorization.
+- Do not drop a finding or remove a shipped claim without a maintainer ruling. PRs target `main` unless stacked, use the squash title as the commit subject, and explain why. Include what changed, exact verification, latency for runtime changes, migration for breaking changes, and a closing issue on the last line if applicable. Split diffs above about 800 lines into independent changes. In a substantial handoff list unexpected decisions and deferrals with their tradeoffs, or say none serious.
 
-1. Per-crate, parallel-safe: `cargo test -p <crate>`. `cerulion_core` is
-   SHARDED in CI - one leg: `./tools/scripts/ci_test_shard.sh cerulion_core <n> 4`.
-2. Shared-memory suites: run each named binary individually with `-- --test-threads=1`;
-   the per-crate `AGENTS.md` lists the serial ones.
-3. Fixture tests `dlopen` prebuilt cdylibs - build them first; each header names its prereqs.
-4. Release-only latency gates (main CI, not PRs): the `--release` `latency_threshold_test`.
-5. Hardware-in-the-loop (robots, lab boxes): never in agent sessions.
+## Shipped surface
 
-Lints live ONCE: `[workspace.lints]` in the root `Cargo.toml`, inherited via
-`[lints] workspace = true` (a manifest gate names any member that does not; an extra lint goes in
-the crate's own source, never a forked table). `dead_code`/`unused_imports`/`unused_variables` =
-**deny** - delete dead code at once. CI's stable is newer than most local ones: write the form the
-strictest clippy accepts (`if let` over `is_some()`+`unwrap()`).
+- Cite the shipped benchmark package for every published benchmark figure. Copy its precision. Edit quoted literals individually and run the tests that read them. Keep ledgers from growing.
 
-## Conventions
+## Rule to enforcer
 
-- Logging: `tracing` structured fields (`topic = %name`); levels error=unrecoverable,
-  warn=recoverable, info=lifecycle, debug=operational, trace=hot path. Fields:
-  `topic`, `schema`, `node_id`, `graph`, `size_bytes`, `seq`, `latency_us`, `error`,
-  `total_failures`. GATED: library crates deny `clippy::print_stdout`/`print_stderr`
-  outside tests (escape = `#[allow]` + reason), `clippy.toml` bans `dbg!` and
-  `process::exit`; a walk fails any message interpolating a runtime value.
-- High-frequency failure paths flood-suppress (loud first-of-regime, counted repeats,
-  recovery line): reuse `FailureRegimeLatch`, never hand-roll one.
-- Errors: one `thiserror` enum per crate; propagate with `?`; exit codes only at the CLI.
-- Tests: behavior names; a fire-count proves scheduling, not delivery; strong pins assert
-  downstream DELIVERY. Five categories per new path: happy, edge, adversarial, determinism
-  (two runs bit-identical), every error arm.
-- Six rules for tests and review threads: `docs/internals/testing-rules.md`.
-- Mutation checks: PURE decision functions only (never live syscall/transport paths),
-  against a COMMITTED baseline; each variant must fail a test.
-- Docs pinned by oracle tests (tutorial YAML, completion hints): a doc edit that fails a
-  test is the gate working: update both. A regression test per finding.
-- Prefer compile-time prevention (types, exhaustive matches, `compile_error!`) over runtime
-  checks; a loud `warn!` at the inference site over a silent "smart" default; kill a
-  misleading name, never document one.
+| Rule | Existing enforcer |
+| --- | --- |
+| Workspace lint inheritance and no library prints | `workspace_lints_manifest_test`, `library_print_ban_test`, Clippy |
+| Constant structured tracing | `tracing_field_discipline_test`; latch use still needs review |
+| No allocation in publish or receive | `check_hot_path_allocs.sh`, `zero_alloc_test`, `zero_copy_hot_path_test` |
+| Replay matches live; bags are MCAP | `replay_test`, `bag_determinism_test`, `replay_cli_test`, upstream MCAP readback in bag tests |
+| Single writer unless `multi_publisher_topics` opts in | Graph validation and transport checks |
+| Stable node boundary | `frozen_layout` and loader checks |
+| Rust formatting and rustdoc | CI format and docs jobs |
+| Shipped surface and agent guide hygiene | `check_public_surface.sh`, `check_agents_md.sh`, `leak_scan.py` |
+| PR and branch naming | `check_pr_title.sh` |
+| Workflow cache caps and pruning | `ci_cache_policy_check.py` |
+| Scoped test routing | `ci_test_coverage_test`, `serial_discipline_test`, nextest fences |
+| One transport per process | `context_transport_test` covers node contexts only |
 
-## Git & PRs
+Prose-only rules with concrete promotion candidates:
 
-- Branches: `<type>/<kebab-slug>`, `type` from the PR-title set (`feat` `fix` `docs` `test`
-  `refactor` `ci` `chore` `perf` `style` `build`); target `main`. NO personal prefix, NO tracker
-  id in the name (it goes in the PR body); gated by `tools/scripts/check_pr_title.sh`.
-- PR titles: `<type>(<scope>)!: <description>`. PRs are SQUASH-merged, so the title becomes
-  the commit message. Commit bodies carry the WHY.
-- PR bodies (product voice, ~40 lines/450 words): a summary paragraph,
-  `## What changed`, `## How to verify` (commands), a latency section for a non-test change under `crates/`,
-  `Closes #N` last on its own line (omit when no issue closes). No questions, process talk, HTML, em or en dashes,
-  internal ids, hostnames or machine paths. Diffs ~800 lines (split above); breaking changes carry migration steps.
-- Stacked PRs (B on unmerged A): base B on A's branch; merge in dependency order
-  (deleting a merged base retargets B; a rename closes it).
-- Plan first: read the issue in full, check dependencies (an unlanded one => stack on it), write the
-  plan (files, tests, risks, chunks), then build. Ask only when a product choice is open.
-- Chunked implementation: 3-5 logical chunks, one commit each, nothing unrelated bundled;
-  gates after EVERY chunk (fmt, clippy `-D warnings`, affected tests incl. serial): a kill
-  or rollback loses one chunk, not the branch.
-- Final gate before merge: affected parallel + serial tests green; fmt + clippy clean; local
-  review clean of HIGH/MEDIUM-actionable; bench within ~10% of baseline (a regression = stop);
-  log + memory updated. MERGE RULE for the EXTERNAL read (the local two-pass review runs before
-  every push and fixes HIGH/MEDIUM there): ONE read per head; SEVERE findings (bug, correctness,
-  data loss, security, broken contract) fixed in-PR in ONE swept push, the rest FILED as a
-  separate issue (one per PR); no PR absorbs another's work. An agent enqueues unasked once required
-  checks pass, code quality is 5/5 and every thread is fixed, refuted or filed.
-- Review discipline: (1) after every major chunk run the two-pass review - pass 1 (correctness,
-  silent failures, type design, test coverage) finds; fix HIGH + MEDIUM-actionable; pass 2
-  (comment accuracy in place of type design) validates the fixes and catches their
-  regressions - never skip it. (2) Push for the external bots only when the gates AND pass 2 are
-  clean. (3) A bot finding is a CLASS, not a line: before pushing, sweep the WHOLE diff for
-  every sibling and fix them all in ONE push. (4) Bots review the latest commit only: after a
-  substantive push confirm a fresh review ran; read ALL of it, including reviews you did not
-  trigger: inline threads (`gh api --paginate repos/<owner>/<repo>/pulls/<PR#>/comments`) and
-  `gh pr view <PR#> --comments`.
-- A behavior change updates its docs (`docs/user-api.md`, `docs/`, the affected `AGENTS.md`)
-  in the same PR. Never force-push or run destructive git unasked.
+| Rule | Proposed check |
+| --- | --- |
+| No root workspace test sweep | Fail lint on root-scoped `cargo test --workspace` in checked-in scripts. Exempt independent workspaces and parser fixtures by path. Keep the local warning. |
+| One transport per process beyond node contexts | Extend the transport lifecycle tests to count real iceoryx2 and zenoh initializations across graph, recorder, and gateway paths in one process. |
+| Reuse flood suppression | Extend `tracing_field_discipline_test` to require a shared latch and a counter-backed repeat test at newly added publish/receive failure sites. |
+| One node type per shipped example crate | Extend `check_public_surface.py` to check node declarations per example crate and reject runtime constructors outside its test targets. |
+| Root Claude shim has one line | Apply the existing scoped shim check to the root and add a self-test with a second line. |
 
-## Working agreements
-
-- Findings during active work: SEVERE fixed in the CURRENT PR, the rest FILED
-  (merge rule above); decide by severity, never offer "now vs. later". DROPPING a finding
-  needs maintainer buy-in. Ledgers burn DOWN, never up. No drive-by or review-driven growth.
-- Be terse; never collapse the rules that produce a default into the value they produce.
-- End substantial turns with two tables - Decisions
-  (`# | change beyond the ask | why | risk & undo | alternatives considered`) and Deferrals
-  (`# | item | where it lives | why deferred | cost`); write "none serious", not
-  padding. "Substantial" = >=2 substantive changes, >=1 commit, or edits beyond a one-line
-  tweak; skip trivia (fmt, lint fixes in your own new code). The bar: would it surprise a
-  reviewer reading the diff? Put them in the reply, never only in a log/PR.
-- The user-facing surface (macro attributes, CLI flags, YAML keys, error text, defaults) is
-  the contract: changes need an independent review, and every special case in a
-  defaulting rule is a future semantic-flip bug - prefer unification.
-- The bar for `unsafe` is high; modest perf wins don't clear it.
-
-## Workspace map (* = has a scoped `AGENTS.md`)
-
-|Area|Crates|
-|---|---|
-|Core runtime (wire, transport, scheduler, graph, codegen)|`cerulion_core`*, `cerulion_codegen` (schema parsing and message codegen, build-dep)|
-|Node-author macros|`cerulion_macros`*|
-|Generated ROS 2 message types|`native_ros2_messages`*|
-|CLI / Android|`cerulion_cli`*, `_cli_engine`*, `_cli_tui`, `_telemetry`, `_android`, `_android_remote` (remote plane an app hosts; unpublished)|
-|Recording: MCAP writer/reader + daemon|`cerulion_bag`*, `cerulion_bagd`*|
-|ROS 2 RMW layer (via `cerulion ros2 run/launch`)|`rmw_cerulion`*|
-|Network & discovery daemons|`cerulion_netd`*, `_dds`*, `_discovery`, `_mdns`|
-|Local workspace engine daemon|`cerulion_wsd`*|
-|Remote access / pairing / accounts|`cerulion_{connectd,remoted*,pairing,accountd,wire,wireclient,link}`, `cerud`|
-|Robot Context Protocol (MCP server)|`cerulion_rcpd`*|
-|Visualization (not in default-members)|`cerulion_viz`* (`lib/*`, `bin/cerulion_vizd`)|
-|Fixtures, benches, examples|`crates/test_fixtures/*`, `benches/`*, `examples/`*|
-
-Unmarked crates have no scoped file: use this page plus the area dossier
-(`network-daemons.md`: `_discovery`/`_mdns`; `remote-access.md` + the
-`cerulion_remoted` file: the remote-access row; fixtures: `crates/cerulion_core/AGENTS.md`).
-
-## Shipped surface (gate: `tools/scripts/check_public_surface.sh`; the calls a script cannot make)
-
-- A user-facing example is a WORKSPACE (the rule above); a single-file multi-node program or
-  runtime-API construction belongs under `tests/` only, never in `examples/` or a doc.
-- No number on a user-facing page without a shipped package behind it: print a figure exactly as
-  the package under `docs/benchmarks/results/` prints it (10.45, never 10.4), or ship the package.
-- Plain English: no tracker ids or typographic dashes. The dash ledger caps old counts;
-  removals need no ledger edit. Never raise a ceiling.
-- A bulk edit never rewrites the inside of a string literal: fix each by hand and run its tests.
-- Shipped text (docs, examples, comments, test comments, strings) tells the user what works, what
-  is experimental, what is not supported and what to do; never how the project was built. Gate
-  class `work-state` refuses that by key: hardware-status, who-decided, plan-step, review-round,
-  session-id, deferred-work, proof-tag, our-machines, candour-voice (patterns:
-  `tools/scripts/public_surface_workstate.txt`). Its ledger burns down; a user-facing page reads zero.
-- Every removal of shipped content is a maintainer ruling: propose it, never decide it in a lane.
-- Docs name only what exists: links resolve, verbs and flags parse, paths post-move
-  (`crates/...`, `tools/scripts/...`); no user-facing page names `AGENTS.md`/`CLAUDE.md`.
-
-## Boundaries
-
-- **Always**: fmt/clippy/doc gates green before any push; docs ride the same PR.
-- **Independent review of the head commit, by another session**: new dependencies
-  (license + real-time fit; `deny.toml` gates CI), user-API surface changes, `unsafe`.
-- **Never**: hand-edit generated sources (`native_ros2_messages` types come from `build.rs`;
-  vendored `.msg` edits via `tools/scripts/refresh_upstream_msg_manifest.sh`); commit
-  credentials; name a machine, address, path, login or person (public;
-  `docs/leak_guard.md`); fabricate data; leave dead code; add a cache save step without
-  its gate and prune.
-
-## Deeper context
-
-- `crates/<crate>/AGENTS.md` - scoped invariants, serial tests, gotchas.
-- `docs/internals/*.md` - contributor dossiers (test maps, module contracts); each crate
-  names its own; `ci-and-gates.md`: the gates.
-- `docs/` - user guides; hosted at https://docs.cerulion.com, index `/llms.txt`.
+State observability, oracle independence, hardware authorization, evidence quality, and review still need human judgment.
