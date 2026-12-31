@@ -409,7 +409,7 @@ The talker and the listener print:
 [INFO] [1795411129.487198388] [listener]: I heard: [Hello World: 10]
 ```
 
-Both nodes also print `WARN rmw_cerulion::api::pubsub: requested QoS depth differs ...` lines at start and one `INFO auto-injecting the Cerulion heap hook ...` line. These are normal. The installer's last line asks you to sign in with `cerulion login`. This trial does not need it.
+Both nodes also print `WARN rmw_cerulion::api::pubsub: requested QoS depth differs ...` lines at start and one `INFO auto-injecting the Cerulion heap hook ...` line. These are normal. This trial does not need sign-in.
 
 Stop both nodes with Ctrl+C, then `exit` both shells. `--rm` removes the container.
 
