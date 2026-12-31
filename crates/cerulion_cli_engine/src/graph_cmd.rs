@@ -7198,6 +7198,8 @@ pub fn graph_run(
             // The recording is a live run like any other: `graph pause` can hold it,
             // and the pause then leaves no gap in the bag.
             #[cfg(unix)]
+            run_id: Some(run_id),
+            #[cfg(unix)]
             pause: create_run_pause_page(
                 run_id,
                 graph_name,
@@ -7770,6 +7772,7 @@ pub fn graph_run_worker_host(
     plan_paths: &[std::path::PathBuf],
     running: Arc<AtomicBool>,
 ) -> CliResult<()> {
+    maybe_watch_parent_stdin_eof(plan_paths, &running);
     match plan_paths {
         [] => {
             return Err(CliError::Validation(
@@ -7855,6 +7858,46 @@ pub fn graph_run_worker_host(
         Some(e) => Err(e),
         None => crate::error::node_fatal_verdict(node_fatal),
     }
+}
+
+/// Stop this worker process if the supervisor's stdin pipe hits EOF (including
+/// when the supervisor is SIGKILLed). Runs only when at least one plan carries
+/// `stop_on_stdin_eof: true`, so standalone worker tests with null stdin are
+/// unaffected.
+fn maybe_watch_parent_stdin_eof(plan_paths: &[std::path::PathBuf], running: &Arc<AtomicBool>) {
+    let should_watch = plan_paths.iter().any(|path| {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<crate::multiprocess::WorkerPlan>(&raw).ok())
+            .is_some_and(|plan| plan.stop_on_stdin_eof)
+    });
+    if !should_watch {
+        return;
+    }
+    let parent_running = Arc::clone(running);
+    let _ = std::thread::Builder::new()
+        .name("cerulion-parent-watch".to_string())
+        .spawn(move || {
+            use std::io::Read;
+            let mut stdin = std::io::stdin();
+            let mut buf = [0u8; 1];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) => {
+                        tracing::warn!("supervisor vanished (stdin EOF); stopping worker");
+                        parent_running.store(false, Ordering::SeqCst);
+                        break;
+                    }
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => {
+                        tracing::warn!(error = %error, "supervisor stdin watch failed; stopping worker");
+                        parent_running.store(false, Ordering::SeqCst);
+                        break;
+                    }
+                }
+            }
+        });
 }
 
 /// Run ONE worker process of a multi-process deployment from
@@ -12700,6 +12743,9 @@ fn graph_run_supervisor(
                     .to_string(),
             )
         })?;
+    for w in &mut plan.workers {
+        w.stop_on_stdin_eof = true;
+    }
     let mut plan_paths: Vec<std::path::PathBuf> = Vec::with_capacity(plan.workers.len());
     for w in &plan.workers {
         // ONE sanitize charset (`sanitize_ns`) for every group-keyed filename;
@@ -12920,6 +12966,7 @@ fn graph_run_supervisor(
     'spawn: for (host, idxs) in crate::multiprocess::host_spawn_order(&plan) {
         let mut command = std::process::Command::new(&self_exe);
         command.args(["graph", "run-worker"]);
+        command.stdin(std::process::Stdio::piped());
         for &idx in &idxs {
             command.arg("--plan").arg(&plan_paths[idx]);
         }
@@ -13129,6 +13176,7 @@ fn graph_run_supervisor(
                 plan_dir: &plan_dir,
                 running: &running,
                 state_tag: armed_tag.as_deref(),
+                run_id,
                 // The mode stamped into every worker plan above:
                 // the bag's `coordination` stamp is its pure map.
                 execution_mode,
@@ -18823,6 +18871,8 @@ struct BagdSpawnSpec<'a> {
     ///
     /// `None` when `CERULION_FLASHBACK=off`.
     flashback_dir: Option<&'a Path>,
+    /// Run identity for binding bagd to the supervisor run lifetime (`--run-id`).
+    run_id: Option<u128>,
 }
 
 /// The `--attach` NAMES, from the ONE place they are spelled.
@@ -18934,6 +18984,10 @@ fn bagd_argv(spec: &BagdSpawnSpec<'_>) -> Vec<std::ffi::OsString> {
     if let Some(directory) = spec.display_out_path.and_then(Path::parent) {
         argv.push("--status-display-dir".into());
         argv.push(directory.into());
+    }
+    if let Some(run_id) = spec.run_id {
+        argv.push("--run-id".into());
+        argv.push(format!("{run_id:#034x}").into());
     }
     argv
 }
@@ -20517,6 +20571,8 @@ struct RecordingRun<'a> {
     embed_config: &'a GraphConfig,
     /// This run's pause page, created by `graph_run`, or `None` when it could not
     /// be (the run is then unpausable and otherwise unchanged).
+    #[cfg(unix)]
+    run_id: Option<u128>,
     #[cfg(unix)]
     pause: Option<Arc<cerulion_core::pause_page::MappedPausePage>>,
 }
@@ -22836,6 +22892,7 @@ struct SupervisorRecordingStart<'a> {
     /// recorder can discover every rank's state ring. `None` when no plane was
     /// armed — the kill switch, the RAM gate, or a run with no id to derive from.
     state_tag: Option<&'a str>,
+    run_id: Option<u128>,
     /// The always-on trace plane this deployment created, for the
     /// departure ring's resolved SHM name. Borrowed rather than owned: the plane
     /// outlives the recording (its ring must survive bagd's final drain), which
@@ -22900,6 +22957,7 @@ fn start_supervisor_recording(
         plan_dir,
         running,
         state_tag,
+        run_id,
         trace_plane,
         execution_mode,
         node_external,
@@ -23007,6 +23065,7 @@ fn start_supervisor_recording(
         // ITS recorder holds the window too. One recorder, not two — the state
         // ring is SPSC.
         flashback_dir: flashback_uniform_dir.as_deref(),
+        run_id,
     })?;
 
     // (5) taps-ready handshake — BEFORE the caller writes GO (see the fn doc).
@@ -23067,6 +23126,8 @@ fn run_graph_recording(run: RecordingRun) -> CliResult<()> {
         run_dir,
         state_arm,
         embed_config,
+        #[cfg(unix)]
+        run_id,
         #[cfg(unix)]
         pause,
     } = run;
@@ -23346,6 +23407,7 @@ fn run_graph_recording(run: RecordingRun) -> CliResult<()> {
         state_tag: capture_plane.as_ref().map(|(tag, _)| tag.as_str()),
         // This recorder holds the window too.
         flashback_dir: flashback_uniform_dir.as_deref(),
+        run_id,
     })?;
     // ---- (7) Wait for bagd's taps-ready handshake BEFORE running step 0 (so
     // step 0's first publish IS in the bag). On timeout / early bagd death this
@@ -26258,6 +26320,7 @@ process_groups:
             schema_catalog_path: None,
             state_tag: None,
             flashback_dir: None,
+            run_id: None,
         };
         let normal = bagd_argv(&spec);
         assert!(!normal.iter().any(|arg| arg == "--status-period-ms"));
@@ -26446,6 +26509,7 @@ process_groups:
             // A `--record` recorder holds the window
             // too, so its argv carries the directory and the label.
             flashback_dir: Some(Path::new("/ws/recordings/flashbacks")),
+            run_id: None,
         });
 
         let expected: Vec<OsString> = [
@@ -26542,6 +26606,7 @@ process_groups:
             schema_catalog_path: None,
             state_tag: None,
             flashback_dir: None,
+            run_id: None,
         });
         assert!(lean.iter().any(|a| a == "--topics-json"), "{lean:?}");
         assert!(!lean.iter().any(|a| a == "--topic"), "{lean:?}");
@@ -26614,6 +26679,7 @@ process_groups:
             schema_catalog_path: None,
             state_tag: None,
             flashback_dir: None,
+            run_id: Some(0x2a),
         });
 
         // The REAL derive, parsed exactly as the spawned `cerulion bagd` child
@@ -26916,6 +26982,7 @@ process_groups:
             schema_catalog_path: None,
             state_tag: Some(&tag),
             flashback_dir: Some(Path::new("/ws/recordings/flashbacks")),
+            run_id: None,
         });
         let handoff = FlashbackHandoff {
             graph_yaml: Some(PathBuf::from("/run/graph.yaml")),
@@ -31078,6 +31145,7 @@ process_groups:
                 schema_catalog_path: inputs.schema_catalog.as_deref(),
                 state_tag: None,
                 flashback_dir: None,
+                run_id: None,
             });
             assert_eq!(argv[1], "--out");
             assert_eq!(argv[2], inputs.paths.out.as_os_str());
@@ -46515,6 +46583,7 @@ mod worker_tests {
             wedge_page: None,
             pause_tag: None,
             host: None,
+            stop_on_stdin_eof: false,
         }
     }
 
@@ -47844,6 +47913,7 @@ mod supervisor_tests {
             wedge_page: None,
             pause_tag: None,
             host: None,
+            stop_on_stdin_eof: false,
         };
         DeploymentPlan {
             workers: vec![worker("a", 0), worker("b", 1)],

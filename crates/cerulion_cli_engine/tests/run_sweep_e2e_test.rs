@@ -892,3 +892,73 @@ impl Drop for HomeGuard {
         }
     }
 }
+
+#[test]
+fn inspect_stale_runs_reports_dead_run_without_removing_and_sweep_spares_live_sibling() {
+    use cerulion_cli_engine::run_sweep::inspect_stale_runs;
+
+    let root = tempfile::tempdir().unwrap();
+    let dead_dir = root
+        .path()
+        .join("dead_run_00000000000000000000000000000001");
+    let live_dir = root
+        .path()
+        .join("live_run_00000000000000000000000000000002");
+    std::fs::create_dir_all(&dead_dir).unwrap();
+    std::fs::create_dir_all(&live_dir).unwrap();
+
+    std::fs::File::create(dead_dir.join("run.lock")).unwrap();
+    let dead_tag = format!("dead_inspect_ring_{}", std::process::id());
+    std::fs::write(
+        dead_dir.join("run.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "run_id": "0x00000000000000000000000000000001",
+            "rings": [{ "tag": dead_tag, "rank": 0 }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let _live_lock = cerulion_cli_engine::run_lock::RunLock::acquire(&live_dir.join("run.lock"))
+        .expect("acquire live run lock");
+    let live_tag = format!("live_inspect_ring_{}", std::process::id());
+    std::fs::write(
+        live_dir.join("run.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "run_id": "0x00000000000000000000000000000002",
+            "rings": [{ "tag": live_tag, "rank": 0 }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let inspected = inspect_stale_runs(root.path());
+    assert_eq!(inspected.dead_runs, 1);
+    assert_eq!(inspected.live_runs, 1);
+    assert!(
+        inspected.shm_names >= 1,
+        "dead run must report declared SHM names, got {}",
+        inspected.shm_names
+    );
+    assert!(
+        dead_dir.exists(),
+        "inspect_stale_runs must not delete dead_dir"
+    );
+    assert!(
+        live_dir.exists(),
+        "inspect_stale_runs must not delete live_dir"
+    );
+
+    let report = sweep_stale_runs(root.path());
+    assert_eq!(report.runs_reclaimed, 1);
+    assert_eq!(report.live_skipped, 1);
+    assert!(!dead_dir.exists(), "sweep must remove dead run directory");
+    assert!(
+        live_dir.exists() && live_dir.join("run.json").exists(),
+        "sweep must never remove files of a live run"
+    );
+
+    let after = inspect_stale_runs(root.path());
+    assert_eq!(after.dead_runs, 0);
+    assert_eq!(after.live_runs, 1);
+}
