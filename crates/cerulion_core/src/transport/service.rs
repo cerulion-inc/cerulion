@@ -128,8 +128,845 @@
 //! - The 16-byte GUID matches `RMW_GID_STORAGE_SIZE` on ROS 2 Iron and
 //!   later (Humble used 24 — not a target).
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
+
+use iceoryx2::port::notifier::Notifier;
+use iceoryx2::port::publisher::Publisher;
+use iceoryx2::service::port_factory::PortFactory as _;
+
+use super::events::PubSubEvent;
+use super::notify_delivery_latch::{
+    ListenerCountTiming, NotifyDeliveryAction, NotifyDeliveryLatch,
+};
+use super::rmw_graph_registry::RmwGraphChangeWatcher;
+use super::CerService;
+
+/// Cap on pre-warmed reply publishers per action send_goal server so a
+/// misbehaving burst of idle clients cannot exhaust the process FD limit.
+const MAX_PREWARMED_REPLY_PUBS_PER_SERVER: usize = 32;
+
+/// Minimum interval between CerService::list scans triggered by graph-change
+/// bursts during bringup.
+const GRAPH_SCAN_DEBOUNCE: Duration = Duration::from_millis(150);
+
+/// Low-rate fallback tick while at least one ServiceServer is alive.
+const PREWARM_FALLBACK_TICK: Duration = Duration::from_secs(5);
+
+/// True when service is a ROS 2 action send_goal service.
+///
+/// Pre-warming reply publishers is strictly scoped to /_action/send_goal to
+/// eliminate first-goal disk stalls while keeping idle cancel_goal,
+/// get_result, parameter, and lifecycle service pairs at zero extra FDs.
+fn is_action_send_goal_service(service: &str) -> bool {
+    let norm = normalize_service(service);
+    norm == "_action/send_goal" || norm.ends_with("/_action/send_goal")
+}
+
+/// Parse the 32-hex-char client GUID from a reply topic matching reply_prefix
+/// (svc/{norm}/reply/).
+fn parse_reply_guid(topic: &str, reply_prefix: &str) -> Option<[u8; 16]> {
+    let hex = topic.strip_prefix(reply_prefix)?;
+    if hex.len() != 32 {
+        return None;
+    }
+    let mut guid = [0u8; 16];
+    for (i, byte) in guid.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(guid)
+}
+
+/// No-listener publisher for a single-writer service reply topic.
+///
+/// Reply topics have history_size == 0, never deliver retained history, and
+/// never use notify elision. Keeping this separate from the ABI-pinned
+/// CerulionPublisher omits the unused server-side event listener (saving 4
+/// kept FDs and 1 .port_tag fsync per client) with zero ABI impact.
+pub(crate) struct ReplyPublisher {
+    topic: Arc<str>,
+    publisher: Publisher<CerService, [u8], ()>,
+    notifier: Notifier<CerService>,
+    event_service: iceoryx2::service::port_factory::event::PortFactory<CerService>,
+    notify_delivery_latch: NotifyDeliveryLatch,
+}
+
+impl ReplyPublisher {
+    pub(crate) fn new(
+        topic: Arc<str>,
+        publisher: Publisher<CerService, [u8], ()>,
+        notifier: Notifier<CerService>,
+        event_service: iceoryx2::service::port_factory::event::PortFactory<CerService>,
+    ) -> Self {
+        Self {
+            topic,
+            publisher,
+            notifier,
+            event_service,
+            notify_delivery_latch: NotifyDeliveryLatch::new(),
+        }
+    }
+
+    /// Publish a pre-built raw wire frame using safe iceoryx2 slice write.
+    fn publish_raw(&self, data: &[u8]) -> TransportResult<usize> {
+        let sample = self.publisher.loan_slice_uninit(data.len()).map_err(|e| {
+            crate::error::TransportError::Loan {
+                topic: self.topic.to_string(),
+                reason: format!("{e}"),
+            }
+        })?;
+        let sample = sample.write_from_slice(data);
+        sample
+            .send()
+            .map_err(|e| crate::error::TransportError::Publish {
+                topic: self.topic.to_string(),
+                reason: format!("{e}"),
+            })
+    }
+
+    /// Wake the client reply subscriber via SentSample.
+    fn notify_sent_sample(&self) -> Result<usize, iceoryx2::port::notifier::NotifierNotifyError> {
+        let result = self
+            .notifier
+            .notify_with_custom_event_id(PubSubEvent::SentSample.into());
+        let triggered = *result.as_ref().unwrap_or(&0);
+        if self.notify_delivery_latch.needs_classification(triggered) {
+            let live_n = self.event_service.dynamic_config().number_of_listeners();
+            match self.notify_delivery_latch.on_notify(
+                triggered,
+                live_n,
+                ListenerCountTiming::AfterNotify,
+            ) {
+                NotifyDeliveryAction::None => {}
+                NotifyDeliveryAction::Warn { undelivered } => {
+                    tracing::warn!(
+                        topic = %self.topic,
+                        triggered,
+                        listeners = live_n,
+                        undelivered,
+                        "SentSample notify on service reply reached fewer listeners than attached"
+                    );
+                }
+                NotifyDeliveryAction::Debug {
+                    undelivered,
+                    suppressed,
+                } => {
+                    tracing::debug!(
+                        topic = %self.topic,
+                        triggered,
+                        listeners = live_n,
+                        undelivered,
+                        suppressed,
+                        "SentSample notify on service reply still failing (suppressed)"
+                    );
+                }
+                NotifyDeliveryAction::Recovered { suppressed } => {
+                    tracing::info!(
+                        topic = %self.topic,
+                        triggered,
+                        listeners = live_n,
+                        suppressed,
+                        "SentSample notify on service reply recovered"
+                    );
+                }
+            }
+        }
+        result
+    }
+}
+
+enum ReplySlot {
+    Creating,
+    Ready(Arc<ReplyPublisher>),
+}
+
+struct ServerReplyState {
+    service: String,
+    request_topic: String,
+    reply_prefix: String,
+    prewarm_enabled: bool,
+    reply_max_slice_len: MaxSliceLen,
+    transport: Arc<TransportManager>,
+    /// The request data service, opened once when the server is created and
+    /// shared so the worker can read its live port counts straight from
+    /// shared memory. `None` when that open failed; the gate then lets the
+    /// scan run and discovery falls back as before.
+    request_ports: Option<
+        Arc<
+            iceoryx2::service::port_factory::publish_subscribe::PortFactory<
+                super::CerService,
+                [u8],
+                (),
+            >,
+        >,
+    >,
+    /// Per-client reply publisher slots, separate from request_sub so
+    /// off-thread pre-warm and departed-client cleanup never hold the server
+    /// lock across disk I/O.
+    slots: Mutex<BTreeMap<[u8; 16], ReplySlot>>,
+    slot_cv: Condvar,
+    /// Highest sequence seen per client (also read/pruned by off-thread
+    /// departed-client cleanup).
+    last_seen_seq: Mutex<BTreeMap<[u8; 16], i64>>,
+    sweep_requested: AtomicBool,
+    sweep_exclude_guid: Mutex<Option<[u8; 16]>>,
+    /// Clients whose response reached no subscriber. The worker drops them
+    /// without probing, as the response path used to do inline.
+    void_reply_guids: Mutex<BTreeSet<[u8; 16]>>,
+}
+
+impl ServerReplyState {
+    fn get_or_create_reply_pub(&self, guid: &[u8; 16]) -> TransportResult<Arc<ReplyPublisher>> {
+        loop {
+            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            match slots.get(guid) {
+                Some(ReplySlot::Ready(pub_arc)) => return Ok(Arc::clone(pub_arc)),
+                Some(ReplySlot::Creating) => {
+                    let _guard = self.slot_cv.wait(slots).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+                None => {
+                    slots.insert(*guid, ReplySlot::Creating);
+                }
+            }
+            drop(slots);
+
+            let topic = reply_topic(&self.service, guid);
+            let created = self.transport.create_reply_publisher(
+                &topic,
+                self.reply_max_slice_len,
+                TopicServiceConfig::for_service_reply(self.transport.subscriber_buffer_size()),
+            );
+
+            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            match created {
+                Ok(publisher) => {
+                    let arc = Arc::new(publisher);
+                    slots.insert(*guid, ReplySlot::Ready(Arc::clone(&arc)));
+                    self.slot_cv.notify_all();
+                    tracing::debug!(
+                        service = %self.service,
+                        topic = %topic,
+                        "service reply publisher created for client"
+                    );
+                    return Ok(arc);
+                }
+                Err(err) => {
+                    slots.remove(guid);
+                    self.slot_cv.notify_all();
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    /// Caller must have verified the sole-server gate (exactly one subscriber
+    /// on the request topic) for this server.
+    fn try_prewarm_guid(&self, guid: &[u8; 16]) {
+        {
+            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            if slots.contains_key(guid) || slots.len() >= MAX_PREWARMED_REPLY_PUBS_PER_SERVER {
+                return;
+            }
+            slots.insert(*guid, ReplySlot::Creating);
+        }
+
+        let topic = reply_topic(&self.service, guid);
+        // Only pre-warm a reply topic whose client is still subscribed.
+        let client_live = self
+            .transport
+            .topic_subscriber_count_checked(&topic)
+            .is_some_and(|n| n > 0);
+        let created = if client_live {
+            Some(self.transport.create_reply_publisher(
+                &topic,
+                self.reply_max_slice_len,
+                TopicServiceConfig::for_service_reply(self.transport.subscriber_buffer_size()),
+            ))
+        } else {
+            None
+        };
+
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        match created {
+            Some(Ok(publisher)) => {
+                slots.insert(*guid, ReplySlot::Ready(Arc::new(publisher)));
+                tracing::debug!(
+                    service = %self.service,
+                    topic = %topic,
+                    "pre-warmed service reply publisher for discovered client"
+                );
+            }
+            Some(Err(err)) => {
+                slots.remove(guid);
+                tracing::debug!(
+                    service = %self.service,
+                    topic = %topic,
+                    error = %err,
+                    "pre-warm skipped for reply topic (will fall back on first reply)"
+                );
+            }
+            None => {
+                slots.remove(guid);
+            }
+        }
+        self.slot_cv.notify_all();
+    }
+
+    fn sweep_departed_clients(&self) {
+        #[cfg(any(test, feature = "test-helpers"))]
+        {
+            *LAST_SWEEP_THREAD.lock().unwrap_or_else(|e| e.into_inner()) = Some((
+                std::thread::current().name().map(str::to_owned),
+                std::thread::current().id(),
+            ));
+            SWEEP_RUNS.fetch_add(1, Ordering::Relaxed);
+        }
+        let void_guids = std::mem::take(
+            &mut *self
+                .void_reply_guids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        let exclude = self
+            .sweep_exclude_guid
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let mut guids: BTreeSet<[u8; 16]> = {
+            let seq = self.last_seen_seq.lock().unwrap_or_else(|e| e.into_inner());
+            seq.keys().copied().collect()
+        };
+        {
+            let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            for (guid, slot) in slots.iter() {
+                if matches!(slot, ReplySlot::Ready(_)) {
+                    guids.insert(*guid);
+                }
+            }
+        }
+        if let Some(arrived) = exclude {
+            guids.remove(&arrived);
+        }
+        let mut departed: Vec<[u8; 16]> = void_guids.iter().copied().collect();
+        for guid in &departed {
+            guids.remove(guid);
+        }
+        if guids.is_empty() && departed.is_empty() {
+            return;
+        }
+
+        let mut unprobed = 0usize;
+        let mut first_unprobed = None;
+        for guid in guids {
+            let topic = reply_topic(&self.service, &guid);
+            match self.transport.topic_subscriber_count_checked(&topic) {
+                Some(0) => {
+                    tracing::debug!(
+                        service = %self.service,
+                        topic = %topic,
+                        "service client departed; its reply publisher is dropped"
+                    );
+                    departed.push(guid);
+                }
+                Some(_) => {}
+                None => {
+                    unprobed += 1;
+                    first_unprobed.get_or_insert(topic);
+                }
+            }
+        }
+        if unprobed > 0 {
+            tracing::warn!(
+                service = %self.service,
+                clients = unprobed,
+                first_topic = first_unprobed.as_deref().unwrap_or(""),
+                "could not probe the reply topics of these service clients for a \
+                 subscriber; their reply publishers are kept"
+            );
+        }
+        if departed.is_empty() {
+            return;
+        }
+        let mut to_drop = Vec::with_capacity(departed.len());
+        {
+            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            for guid in &departed {
+                if matches!(slots.get(guid), Some(ReplySlot::Ready(_))) {
+                    if let Some(slot) = slots.remove(guid) {
+                        to_drop.push(slot);
+                    }
+                }
+            }
+        }
+        {
+            let mut seq = self.last_seen_seq.lock().unwrap_or_else(|e| e.into_inner());
+            for guid in &departed {
+                seq.remove(guid);
+            }
+        }
+        // Drop all departed reply publishers outside locks so unlink syscalls
+        // never block request handling or response sending.
+        drop(to_drop);
+    }
+
+    /// Zero-disk-I/O gate for the `list_topics()` discovery scan: true when
+    /// this server is the sole request subscriber, is below the pre-warm cap,
+    /// and has more request publishers than known clients.
+    ///
+    /// On the 5 s periodic tick, `sweep_departed_clients()` runs first so
+    /// departed clients drop out of `known` before this gate is checked; if
+    /// steady-state `publishers <= known`, `list_topics()` is skipped. The
+    /// lazy fallback on the client's first request still covers any short
+    /// same-count A-leaves/B-joins window between sweeps.
+    fn wants_list_scan(&self) -> bool {
+        let Some(request_ports) = self.request_ports.as_ref() else {
+            return true;
+        };
+        let cfg = request_ports.dynamic_config();
+        let (publishers, subscribers) = (cfg.number_of_publishers(), cfg.number_of_subscribers());
+        if subscribers != 1 {
+            return false;
+        }
+        let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if slots.len() >= MAX_PREWARMED_REPLY_PUBS_PER_SERVER {
+            return false;
+        }
+        let known = slots
+            .values()
+            .filter(|slot| matches!(slot, ReplySlot::Ready(_)))
+            .count();
+        publishers > known
+    }
+
+    /// Sole-server gate read from the already-open request data service.
+    fn is_sole_request_server(&self) -> bool {
+        self.request_ports
+            .as_ref()
+            .is_none_or(|request_ports| request_ports.dynamic_config().number_of_subscribers() == 1)
+    }
+
+    fn known_client_count(&self) -> usize {
+        let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        slots
+            .values()
+            .filter(|slot| matches!(slot, ReplySlot::Ready(_)))
+            .count()
+    }
+
+    fn tracked_client_count(&self) -> usize {
+        self.last_seen_seq
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
+static LAST_SWEEP_THREAD: Mutex<Option<(Option<String>, std::thread::ThreadId)>> = Mutex::new(None);
+#[cfg(any(test, feature = "test-helpers"))]
+static SWEEP_RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Test seam: name and id of the thread that last ran departed-client
+/// cleanup.
+#[cfg(any(test, feature = "test-helpers"))]
+pub fn last_departed_cleanup_thread_for_test() -> Option<(Option<String>, std::thread::ThreadId)> {
+    LAST_SWEEP_THREAD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Test seam: how many times departed-client cleanup has run.
+#[cfg(any(test, feature = "test-helpers"))]
+pub fn departed_cleanup_runs_for_test() -> u64 {
+    SWEEP_RUNS.load(Ordering::Relaxed)
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
+static PREWARM_LIST_SCANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(any(test, feature = "test-helpers"))]
+static PREWARM_DIRTY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(any(test, feature = "test-helpers"))]
+static PREWARM_EVALUATED_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(any(test, feature = "test-helpers"))]
+static LAST_DIRECT_PREWARM_THREAD: Mutex<Option<(Option<String>, std::thread::ThreadId)>> =
+    Mutex::new(None);
+
+/// Test seam: how many `list_topics()` scans the pre-warm worker has run.
+#[cfg(any(test, feature = "test-helpers"))]
+pub fn prewarm_list_scans_for_test() -> u64 {
+    PREWARM_LIST_SCANS.load(Ordering::Relaxed)
+}
+
+/// Test seam: latest pre-warm dirty generation queued on `cer-svc-prewarm`.
+#[cfg(any(test, feature = "test-helpers"))]
+pub fn prewarm_dirty_generation_for_test() -> u64 {
+    PREWARM_DIRTY_GEN.load(Ordering::Acquire)
+}
+
+/// Test seam: latest pre-warm dirty generation whose `wants_list_scan()` gate
+/// evaluation (and any resulting `list_topics()` scan) has completed on
+/// `cer-svc-prewarm`.
+#[cfg(any(test, feature = "test-helpers"))]
+pub fn prewarm_evaluated_generation_for_test() -> u64 {
+    PREWARM_EVALUATED_GEN.load(Ordering::Acquire)
+}
+
+/// Test seam: name and id of the thread that last ran a direct in-process
+/// client pre-warm.
+#[cfg(any(test, feature = "test-helpers"))]
+pub fn last_direct_prewarm_thread_for_test() -> Option<(Option<String>, std::thread::ThreadId)> {
+    LAST_DIRECT_PREWARM_THREAD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// In-process client announcement: (transport pointer key, normalized
+/// request topic, client GUID). The pointer is only compared, never
+/// dereferenced.
+struct DirectPrewarmNotify {
+    transport_key: usize,
+    request_topic: String,
+    guid: [u8; 16],
+}
+
+struct DirectWorkerState {
+    servers: Vec<Weak<ServerReplyState>>,
+    direct: Vec<DirectPrewarmNotify>,
+}
+
+/// Dedicated fast-lane worker for in-process `send_goal` client pre-warming.
+///
+/// Kept on its own thread (`cer-svc-direct`) and lock so intra-process clients
+/// never wait behind an in-flight `list_topics()` discovery scan on
+/// `cer-svc-prewarm`. Spawned lazily on the first `prewarm_enabled` server
+/// registration and parked with zero FDs and only `Weak` refs while idle.
+struct DirectPrewarmWorker {
+    state: Mutex<DirectWorkerState>,
+    cv: Condvar,
+}
+
+impl DirectPrewarmWorker {
+    fn cell() -> &'static OnceLock<Arc<Self>> {
+        static WORKER: OnceLock<Arc<DirectPrewarmWorker>> = OnceLock::new();
+        &WORKER
+    }
+
+    fn get() -> Option<&'static Arc<Self>> {
+        Self::cell().get()
+    }
+
+    fn global() -> &'static Arc<Self> {
+        Self::cell().get_or_init(|| {
+            let worker = Arc::new(DirectPrewarmWorker {
+                state: Mutex::new(DirectWorkerState {
+                    servers: Vec::new(),
+                    direct: Vec::new(),
+                }),
+                cv: Condvar::new(),
+            });
+            let worker_bg = Arc::clone(&worker);
+            let _ = std::thread::Builder::new()
+                .name("cer-svc-direct".to_string())
+                .spawn(move || worker_bg.run());
+            worker
+        })
+    }
+
+    fn register(&self, server: &Arc<ServerReplyState>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.servers.retain(|w| w.strong_count() > 0);
+        state.servers.push(Arc::downgrade(server));
+        self.cv.notify_one();
+    }
+
+    fn notify_client(&self, transport_key: usize, request_topic: String, guid: [u8; 16]) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.servers.retain(|w| w.strong_count() > 0);
+        if state.servers.is_empty() {
+            state.direct.clear();
+            return;
+        }
+        state.direct.push(DirectPrewarmNotify {
+            transport_key,
+            request_topic,
+            guid,
+        });
+        self.cv.notify_one();
+    }
+
+    fn run(self: Arc<Self>) {
+        loop {
+            let (live_servers, direct) = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    state.servers.retain(|w| w.strong_count() > 0);
+                    if state.servers.is_empty() {
+                        state.direct.clear();
+                    }
+                    if !state.direct.is_empty() {
+                        break;
+                    }
+                    state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+                let direct = std::mem::take(&mut state.direct);
+                let live: Vec<_> = state.servers.iter().filter_map(Weak::upgrade).collect();
+                (live, direct)
+            };
+
+            for notify in &direct {
+                for server in &live_servers {
+                    if Arc::as_ptr(&server.transport) as usize != notify.transport_key
+                        || server.request_topic != notify.request_topic
+                    {
+                        continue;
+                    }
+                    if server.is_sole_request_server() {
+                        #[cfg(any(test, feature = "test-helpers"))]
+                        {
+                            *LAST_DIRECT_PREWARM_THREAD
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = Some((
+                                std::thread::current().name().map(str::to_owned),
+                                std::thread::current().id(),
+                            ));
+                        }
+                        server.try_prewarm_guid(&notify.guid);
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct PrewarmWorkerState {
+    servers: Vec<Weak<ServerReplyState>>,
+    wake_generation: u64,
+    prewarm_dirty: bool,
+    #[cfg(any(test, feature = "test-helpers"))]
+    prewarm_dirty_gen: u64,
+}
+
+struct ServicePrewarmWorker {
+    state: Mutex<PrewarmWorkerState>,
+    cv: Condvar,
+}
+
+impl ServicePrewarmWorker {
+    fn global() -> &'static Arc<Self> {
+        static WORKER: OnceLock<Arc<ServicePrewarmWorker>> = OnceLock::new();
+        WORKER.get_or_init(|| {
+            let worker = Arc::new(ServicePrewarmWorker {
+                state: Mutex::new(PrewarmWorkerState {
+                    servers: Vec::new(),
+                    wake_generation: 0,
+                    prewarm_dirty: false,
+                    #[cfg(any(test, feature = "test-helpers"))]
+                    prewarm_dirty_gen: 0,
+                }),
+                cv: Condvar::new(),
+            });
+            let worker_bg = Arc::clone(&worker);
+            let _ = std::thread::Builder::new()
+                .name("cer-svc-prewarm".to_string())
+                .spawn(move || worker_bg.run());
+            worker
+        })
+    }
+
+    fn register(&self, server: &Arc<ServerReplyState>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.servers.push(Arc::downgrade(server));
+        if server.prewarm_enabled {
+            state.prewarm_dirty = true;
+            #[cfg(any(test, feature = "test-helpers"))]
+            {
+                state.prewarm_dirty_gen = state.prewarm_dirty_gen.wrapping_add(1);
+                PREWARM_DIRTY_GEN.store(state.prewarm_dirty_gen, Ordering::Release);
+            }
+        }
+        state.wake_generation = state.wake_generation.wrapping_add(1);
+        self.cv.notify_one();
+    }
+
+    fn wake(&self, prewarm_dirty: bool) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if prewarm_dirty {
+            state.prewarm_dirty = true;
+            #[cfg(any(test, feature = "test-helpers"))]
+            {
+                state.prewarm_dirty_gen = state.prewarm_dirty_gen.wrapping_add(1);
+                PREWARM_DIRTY_GEN.store(state.prewarm_dirty_gen, Ordering::Release);
+            }
+        }
+        state.wake_generation = state.wake_generation.wrapping_add(1);
+        self.cv.notify_one();
+    }
+
+    fn run(self: Arc<Self>) {
+        let mut watchers: BTreeMap<usize, RmwGraphChangeWatcher> = BTreeMap::new();
+        let mut last_list_scan: Option<Instant> = None;
+        let mut last_periodic = Instant::now();
+        let mut seen_gen = 0u64;
+        loop {
+            #[cfg(any(test, feature = "test-helpers"))]
+            let mut dirty_gen = 0u64;
+            let (live_servers, should_prewarm, periodic) = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.servers.retain(|w| w.strong_count() > 0);
+                if state.servers.is_empty() {
+                    // Release all graph watchers while idle so dropped
+                    // TransportManagers are never retained by the singleton.
+                    drop(state);
+                    watchers.clear();
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    while state.servers.is_empty() {
+                        state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                    }
+                    seen_gen = state.wake_generation;
+                    last_periodic = Instant::now();
+                    let prewarm = std::mem::take(&mut state.prewarm_dirty);
+                    #[cfg(any(test, feature = "test-helpers"))]
+                    {
+                        dirty_gen = state.prewarm_dirty_gen;
+                    }
+                    let live: Vec<_> = state.servers.iter().filter_map(Weak::upgrade).collect();
+                    (live, prewarm, false)
+                } else {
+                    if state.wake_generation == seen_gen {
+                        // Wake at the periodic tick, or earlier when a pending
+                        // scan only waits out the rest of the debounce window.
+                        let mut timeout =
+                            PREWARM_FALLBACK_TICK.saturating_sub(last_periodic.elapsed());
+                        if state.prewarm_dirty {
+                            let remaining = last_list_scan
+                                .map(|last| GRAPH_SCAN_DEBOUNCE.saturating_sub(last.elapsed()))
+                                .unwrap_or(Duration::ZERO);
+                            timeout = timeout.min(remaining);
+                        }
+                        if !timeout.is_zero() {
+                            let (guard, _) = self
+                                .cv
+                                .wait_timeout(state, timeout)
+                                .unwrap_or_else(|e| e.into_inner());
+                            state = guard;
+                        }
+                    }
+                    seen_gen = state.wake_generation;
+                    let periodic = last_periodic.elapsed() >= PREWARM_FALLBACK_TICK;
+                    if periodic {
+                        last_periodic = Instant::now();
+                    }
+                    state.servers.retain(|w| w.strong_count() > 0);
+                    let prewarm = std::mem::take(&mut state.prewarm_dirty) || periodic;
+                    #[cfg(any(test, feature = "test-helpers"))]
+                    {
+                        dirty_gen = state.prewarm_dirty_gen;
+                    }
+                    let live: Vec<_> = state.servers.iter().filter_map(Weak::upgrade).collect();
+                    (live, prewarm, periodic)
+                }
+            };
+
+            // Prune watchers for any TransportManager that no longer has a
+            // live send_goal server.
+            let mut active_prewarm_transports: BTreeMap<usize, Arc<TransportManager>> =
+                BTreeMap::new();
+            for server in &live_servers {
+                if server.prewarm_enabled {
+                    let key = Arc::as_ptr(&server.transport) as usize;
+                    active_prewarm_transports
+                        .entry(key)
+                        .or_insert_with(|| Arc::clone(&server.transport));
+                }
+            }
+            watchers.retain(|key, _| active_prewarm_transports.contains_key(key));
+            for (&key, transport) in &active_prewarm_transports {
+                if let std::collections::btree_map::Entry::Vacant(entry) = watchers.entry(key) {
+                    let worker_cb = Arc::clone(&self);
+                    if let Ok(watcher) = transport.watch_rmw_graph_changes(move || {
+                        worker_cb.wake(true);
+                    }) {
+                        entry.insert(watcher);
+                    }
+                }
+            }
+
+            // 1. Departed-client cleanup for all services (off-thread). Runs
+            // first on an explicit request or the 5 s periodic tick so departed
+            // clients drop out of known_client_count before wants_list_scan().
+            for server in &live_servers {
+                let requested = server.sweep_requested.swap(false, Ordering::AcqRel);
+                if requested || periodic {
+                    server.sweep_departed_clients();
+                }
+            }
+
+            // 2. Scoped /_action/send_goal discovery scan for clients that did
+            // not announce in-process (other processes, client before server).
+            if should_prewarm {
+                if active_prewarm_transports.is_empty() {
+                    #[cfg(any(test, feature = "test-helpers"))]
+                    PREWARM_EVALUATED_GEN.store(dirty_gen, Ordering::Release);
+                    continue;
+                }
+                let debounce_ok = last_list_scan
+                    .map(|t| t.elapsed() >= GRAPH_SCAN_DEBOUNCE)
+                    .unwrap_or(true);
+                if !debounce_ok {
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.prewarm_dirty = true;
+                    continue;
+                }
+                let scan_servers: Vec<&Arc<ServerReplyState>> = live_servers
+                    .iter()
+                    .filter(|s| s.prewarm_enabled && s.wants_list_scan())
+                    .collect();
+                if scan_servers.is_empty() {
+                    #[cfg(any(test, feature = "test-helpers"))]
+                    PREWARM_EVALUATED_GEN.store(dirty_gen, Ordering::Release);
+                    continue;
+                }
+                let mut topics_by_transport: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+                for server in &scan_servers {
+                    let key = Arc::as_ptr(&server.transport) as usize;
+                    if let std::collections::btree_map::Entry::Vacant(entry) =
+                        topics_by_transport.entry(key)
+                    {
+                        #[cfg(any(test, feature = "test-helpers"))]
+                        PREWARM_LIST_SCANS.fetch_add(1, Ordering::Relaxed);
+                        if let Ok(topics) = server.transport.list_topics() {
+                            entry.insert(topics);
+                        }
+                    }
+                }
+                #[cfg(any(test, feature = "test-helpers"))]
+                PREWARM_EVALUATED_GEN.store(dirty_gen, Ordering::Release);
+                // Stamp after the scan returns so a slow scan cannot make the
+                // next one immediately eligible.
+                last_list_scan = Some(Instant::now());
+                for server in scan_servers {
+                    let key = Arc::as_ptr(&server.transport) as usize;
+                    let Some(topics) = topics_by_transport.get(&key) else {
+                        continue;
+                    };
+                    if !server.is_sole_request_server() {
+                        continue;
+                    }
+                    for topic in topics {
+                        if let Some(guid) = parse_reply_guid(topic, &server.reply_prefix) {
+                            server.try_prewarm_guid(&guid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 use crate::clock::Clock;
 use crate::error::TransportResult;
@@ -599,71 +1436,50 @@ impl ServiceClient {
 pub struct ServiceServer {
     service: String,
     request_sub: CerulionSubscriber,
-    /// Lazily-created reply publishers, one per client GUID, in
-    /// deterministic (BTreeMap) order. Creation is driven purely by
-    /// request arrival (data), never by timing. A departed client's entry is
-    /// removed ([`Self::forget_departed_clients`]), which depends on whether
-    /// that client's reply subscriber is still attached.
-    reply_pubs: BTreeMap<[u8; 16], CerulionPublisher>,
-    transport: Arc<TransportManager>,
-    reply_max_slice_len: MaxSliceLen,
+    /// Shared reply-publisher table and sequence tracker. Action send_goal
+    /// servers pre-warm no-listener reply publishers off-thread when sole
+    /// subscriber on the request topic; all services sweep departed clients
+    /// off-thread so disk openat/fsync/unlink never stall request take or
+    /// first reply.
+    reply_state: Arc<ServerReplyState>,
     request_schema_hash: u64,
     response_schema_hash: u64,
     clock: Arc<dyn Clock>,
     /// Server-side monotonic counter for response WireHeader sequences
     /// (the authoritative correlation id is the echoed envelope).
     responses_sent: u64,
-    /// Highest sequence seen per client — used to WARN on gaps, which
-    /// are the on-the-wire signature of request loss (the iceoryx2
-    /// subscriber queue is a bounded safe-overflow ring; see the module
-    /// docs' "Loss bounds" section). Detection only — no retransmit.
-    /// Removed with the client's reply publisher.
-    last_seen_seq: BTreeMap<[u8; 16], i64>,
     /// Flood-suppression + unconditional counter for requests
-    /// dropped on the schema-hash gate — the server-side twin of
-    /// [`ServiceClient::response_hash_mismatches`]. One latch per server
-    /// (which binds ONE service name), shared by both request take paths.
+    /// dropped on the schema-hash gate -- the server-side twin of
+    /// ServiceClient::response_hash_mismatches.
     request_hash_mismatches: FailureRegimeLatch,
-    /// The FRAMING-skew twin — the server-side counterpart of
-    /// [`ServiceClient::short_response_frames`]. Separate latch, same
-    /// reason.
+    /// The FRAMING-skew twin -- the server-side counterpart of
+    /// ServiceClient::short_response_frames.
     short_request_frames: FailureRegimeLatch,
 }
 
+impl Drop for ServiceServer {
+    fn drop(&mut self) {
+        // Wake the background worker so it prunes this dead Weak and any
+        // unused graph watcher promptly.
+        ServicePrewarmWorker::global().wake(false);
+    }
+}
+
 impl ServiceServer {
-    /// Send `payload` as the response to the request identified by
-    /// `envelope` (echo the envelope you received from
-    /// [`try_take_one_request`](Self::try_take_one_request) verbatim).
+    /// Send payload as the response to the request identified by envelope.
     ///
-    /// The reply publisher for the client is created lazily on first
-    /// response to that client, so creation follows request data. A response
-    /// that reaches no subscriber drops the client's publisher and sequence
-    /// entry, and the next response to that GUID creates the publisher again.
+    /// Uses a pre-warmed reply publisher when available (/_action/send_goal),
+    /// waiting on an in-flight pre-warm if one is underway or falling back to
+    /// lazy creation otherwise. A response that reaches no subscriber drops
+    /// the client's publisher and sequence entry.
     pub fn send_response(
         &mut self,
         envelope: &ServiceEnvelope,
         payload: &[u8],
     ) -> TransportResult<()> {
-        let publisher = match self.reply_pubs.entry(envelope.client_guid) {
-            std::collections::btree_map::Entry::Vacant(vacant) => {
-                let topic = reply_topic(&self.service, &envelope.client_guid);
-                // Explicit single-writer reply-topic
-                // provisioning (the role is known here, never sniffed from the name).
-                let publisher = self.transport.create_publisher_with_topic_config(
-                    &topic,
-                    self.reply_max_slice_len,
-                    0,
-                    TopicServiceConfig::for_service_reply(self.transport.subscriber_buffer_size()),
-                )?;
-                tracing::debug!(
-                    service = %self.service,
-                    topic = %topic,
-                    "service reply publisher created for new client"
-                );
-                vacant.insert(publisher)
-            }
-            std::collections::btree_map::Entry::Occupied(occupied) => occupied.into_mut(),
-        };
+        let publisher = self
+            .reply_state
+            .get_or_create_reply_pub(&envelope.client_guid)?;
 
         self.responses_sent += 1;
         let frame = build_frame(
@@ -674,30 +1490,43 @@ impl ServiceServer {
             self.responses_sent as u32,
             self.clock.now_ns(),
         )?;
-        // Drain our own listener before notifying — see send_request.
-        publisher.check_subscriber_events();
         let recipients = publisher.publish_raw(&frame)?;
         if recipients == 0 {
-            // Responding into the void: the client's reply subscriber is
-            // gone (or never existed — fabricated envelope). The request
-            // was already consumed, so this client will never see an
-            // answer — say so loudly.
             tracing::warn!(
                 service = %self.service,
                 sequence = envelope.sequence,
                 "service response delivered to ZERO subscribers — client gone?"
             );
         }
-        // Wake a client blocked in a wait — see send_request for why
-        // publish_raw itself does not notify.
         if let Err(e) = publisher.notify_sent_sample() {
             tracing::debug!(service = %self.service, error = ?e, "response notify failed");
         }
+        // Release this call's reference before any later drop.
+        drop(publisher);
         if recipients == 0 {
-            // No subscriber on the reply topic: the client is gone, so its
-            // publisher and sequence entry go too. A later response to the
-            // same GUID creates the publisher again.
-            self.forget_client(&envelope.client_guid);
+            // No subscriber on the reply topic: the client is gone. Hand its
+            // publisher and sequence entry to the background worker instead of
+            // unlinking here, and make sure an earlier new-client sweep does
+            // not skip this GUID.
+            {
+                let mut exclude = self
+                    .reply_state
+                    .sweep_exclude_guid
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if *exclude == Some(envelope.client_guid) {
+                    *exclude = None;
+                }
+            }
+            self.reply_state
+                .void_reply_guids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(envelope.client_guid);
+            self.reply_state
+                .sweep_requested
+                .store(true, Ordering::Release);
+            ServicePrewarmWorker::global().wake(false);
         }
         tracing::debug!(
             service = %self.service,
@@ -709,27 +1538,19 @@ impl ServiceServer {
     }
 
     /// Non-consuming readiness probe: true when a request is queued
-    /// (backs `rmw_wait`).
+    /// (backs rmw_wait).
     pub fn has_pending_request(&self) -> bool {
         self.request_sub.has_pending_sample()
     }
 
-    /// Take AT MOST ONE request — the ONLY request take path (rmw
-    /// take semantics; see
-    /// [`try_take_one_response`](ServiceClient::try_take_one_response)).
-    /// Call it again to take the next; it never coalesces, so nothing
-    /// queued is lost by taking one at a time (Principle #6).
-    ///
-    /// Frames failing validation are skipped LOUDLY and the take
-    /// continues past them, so a corrupt frame cannot wedge it; the two
-    /// per-frame skew classes ride shared flood latches.
+    /// Take AT MOST ONE request -- the ONLY request take path.
     pub fn try_take_one_request<F>(&mut self, mut f: F) -> TransportResult<bool>
     where
         F: FnMut(ServiceEnvelope, &[u8]),
     {
         let service = &self.service;
         let expected_hash = self.request_schema_hash;
-        let last_seen = &mut self.last_seen_seq;
+        let last_seen_mutex = &self.reply_state.last_seen_seq;
         let hash_latch = &mut self.request_hash_mismatches;
         let short_latch = &mut self.short_request_frames;
         let mut delivered = false;
@@ -750,31 +1571,15 @@ impl ServiceServer {
                 match parse_frame(msg.payload()) {
                     Some((envelope, payload)) => {
                         report_envelope_intact(short_latch, FrameDropSite::ServiceRequest, service);
-                        // Loss detection: client sequences are contiguous
-                        // from 1, so a FORWARD gap means requests were
-                        // displaced from the bounded subscriber queue
-                        // between takes. The data to warn is already on the
-                        // wire — losses are detected on the next surviving
-                        // request from that client (a client's TRAILING
-                        // losses are inherently undetectable here). A
-                        // BACKWARD jump is a different story: the client
-                        // restarted (derived GUIDs are reused by design) —
-                        // diagnose it as such, never as queue overflow.
-                        // A client the server has forgotten (no reply
-                        // subscriber left, `forget_departed_clients`) starts
-                        // again from no entry, so its restart reads as new.
-                        //
-                        // BOTH arms must exist here: this is the ONLY
-                        // request take path, so it is the only place either
-                        // diagnostic can be emitted, and a client restart
-                        // would otherwise pass in SILENCE — the backward
-                        // jump satisfies neither `> prev + 1` nor any other
-                        // arm, so nothing at all would be reported.
-                        let prev = match last_seen.insert(envelope.client_guid, envelope.sequence) {
-                            Some(prev) => prev,
-                            None => {
-                                new_client = Some(envelope.client_guid);
-                                0
+                        let prev = {
+                            let mut last_seen =
+                                last_seen_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                            match last_seen.insert(envelope.client_guid, envelope.sequence) {
+                                Some(prev) => prev,
+                                None => {
+                                    new_client = Some(envelope.client_guid);
+                                    0
+                                }
                             }
                         };
                         if envelope.sequence > prev + 1 {
@@ -811,69 +1616,21 @@ impl ServiceServer {
             })?;
             if delivered || !got {
                 if let Some(arrived) = new_client {
-                    self.forget_departed_clients(&arrived);
+                    // Schedule departed-client cleanup on the background worker
+                    // so openat/unlink syscalls never stall request take.
+                    *self
+                        .reply_state
+                        .sweep_exclude_guid
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(arrived);
+                    self.reply_state
+                        .sweep_requested
+                        .store(true, Ordering::Release);
+                    ServicePrewarmWorker::global().wake(false);
                 }
                 return Ok(delivered);
             }
         }
-    }
-
-    /// Removes the reply publisher and the request-sequence entry of every
-    /// client whose reply topic has no subscriber
-    /// ([`TransportManager::topic_subscriber_count_checked`] reads `Some(0)`).
-    /// A client whose reply topic cannot be probed is kept, and the failed
-    /// probes are counted in one warning. The client whose request arrived
-    /// (`arrived`) is not probed, so a client without a reply subscriber keeps
-    /// its entry until a later sweep or a response that reaches no subscriber.
-    /// Runs one iceoryx2 service open per other client the server holds, each
-    /// time a request arrives from a new GUID.
-    fn forget_departed_clients(&mut self, arrived: &[u8; 16]) {
-        let mut guids: Vec<[u8; 16]> = self
-            .last_seen_seq
-            .keys()
-            .filter(|guid| *guid != arrived)
-            .copied()
-            .collect();
-        guids.extend(
-            self.reply_pubs
-                .keys()
-                .filter(|guid| !self.last_seen_seq.contains_key(*guid)),
-        );
-        let mut unprobed = 0usize;
-        let mut first_unprobed = None;
-        for guid in guids {
-            let topic = reply_topic(&self.service, &guid);
-            match self.transport.topic_subscriber_count_checked(&topic) {
-                Some(0) => {
-                    tracing::debug!(
-                        service = %self.service,
-                        topic = %topic,
-                        "service client departed; its reply publisher is dropped"
-                    );
-                    self.forget_client(&guid);
-                }
-                Some(_) => {}
-                None => {
-                    unprobed += 1;
-                    first_unprobed.get_or_insert(topic);
-                }
-            }
-        }
-        if unprobed > 0 {
-            tracing::warn!(
-                service = %self.service,
-                clients = unprobed,
-                first_topic = first_unprobed.as_deref().unwrap_or(""),
-                "could not probe the reply topics of these service clients for a \
-                 subscriber; their reply publishers are kept"
-            );
-        }
-    }
-
-    /// Drops the reply publisher and the request-sequence entry of `guid`.
-    fn forget_client(&mut self, guid: &[u8; 16]) {
-        self.reply_pubs.remove(guid);
-        self.last_seen_seq.remove(guid);
     }
 
     /// The service name.
@@ -884,14 +1641,31 @@ impl ServiceServer {
     /// Number of clients this server holds a reply publisher for: the clients
     /// it has replied to, less those it has forgotten after they departed.
     pub fn known_client_count(&self) -> usize {
-        self.reply_pubs.len()
+        self.reply_state.known_client_count()
+    }
+
+    /// Test seam: live event-service listener count on the reply topic of
+    /// client_guid (1 = client reply_sub only, proving no server listener).
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn reply_event_listener_count_for_test(&self, client_guid: &[u8; 16]) -> Option<usize> {
+        let slots = self
+            .reply_state
+            .slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match slots.get(client_guid) {
+            Some(ReplySlot::Ready(pub_arc)) => {
+                Some(pub_arc.event_service.dynamic_config().number_of_listeners())
+            }
+            _ => None,
+        }
     }
 
     /// Number of clients this server tracks request sequences for: the
     /// clients it has taken a request from, less those it has forgotten
     /// after they departed.
     pub fn tracked_client_count(&self) -> usize {
-        self.last_seen_seq.len()
+        self.reply_state.tracked_client_count()
     }
 
     /// Borrow the request subscriber (rmw wait-set integration: the
@@ -986,6 +1760,15 @@ impl TransportManager {
             self.subscriber_buffer_size(),
         )?;
         tracing::debug!(service = %service, "service client created");
+        if is_action_send_goal_service(service) {
+            if let Some(direct) = DirectPrewarmWorker::get() {
+                direct.notify_client(
+                    Arc::as_ptr(self) as usize,
+                    request_topic(service),
+                    client_guid,
+                );
+            }
+        }
         Ok(ServiceClient {
             service: service.to_string(),
             guid: client_guid,
@@ -1027,17 +1810,48 @@ impl TransportManager {
             self.subscriber_buffer_size(),
         )?;
         tracing::debug!(service = %service, "service server created");
+        let norm = normalize_service(service);
+        let reply_state = Arc::new(ServerReplyState {
+            service: service.to_string(),
+            request_topic: request_topic(service),
+            reply_prefix: format!("svc/{norm}/reply/"),
+            prewarm_enabled: is_action_send_goal_service(service),
+            reply_max_slice_len: max_slice_len,
+            transport: Arc::clone(self),
+            request_ports: {
+                let name: Result<iceoryx2::prelude::ServiceName, _> =
+                    format!("{}/data", request_topic(service))
+                        .as_str()
+                        .try_into();
+                name.ok()
+                    .and_then(|name| {
+                        self.node
+                            .service_builder(&name)
+                            .publish_subscribe::<[u8]>()
+                            .open()
+                            .ok()
+                    })
+                    .map(Arc::new)
+            },
+            slots: Mutex::new(BTreeMap::new()),
+            slot_cv: Condvar::new(),
+            last_seen_seq: Mutex::new(BTreeMap::new()),
+            sweep_requested: AtomicBool::new(false),
+            sweep_exclude_guid: Mutex::new(None),
+            void_reply_guids: Mutex::new(BTreeSet::new()),
+        });
+        if reply_state.prewarm_enabled {
+            DirectPrewarmWorker::global().register(&reply_state);
+        }
+        ServicePrewarmWorker::global().register(&reply_state);
         Ok(ServiceServer {
             service: service.to_string(),
             request_sub,
-            reply_pubs: BTreeMap::new(),
-            transport: Arc::clone(self),
-            reply_max_slice_len: max_slice_len,
+            reply_state,
             request_schema_hash,
             response_schema_hash,
             clock: self.clock_arc(),
             responses_sent: 0,
-            last_seen_seq: BTreeMap::new(),
             request_hash_mismatches: FailureRegimeLatch::new(),
             short_request_frames: FailureRegimeLatch::new(),
         })

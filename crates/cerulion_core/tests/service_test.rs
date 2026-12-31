@@ -527,10 +527,11 @@ fn double_drain_and_dead_client_response() {
     server
         .send_response(&ghost, b"into-the-void")
         .expect("response to dead client is Ok (warned, not an error)");
-    assert_eq!(
-        server.known_client_count(),
-        0,
-        "a response that reaches no subscriber keeps no reply publisher"
+    assert!(
+        wait_until(std::time::Duration::from_secs(2), || server
+            .known_client_count()
+            == 0),
+        "a response that reaches no subscriber keeps no reply publisher (off-thread cleanup)"
     );
 
     // Empty double-drain.
@@ -599,10 +600,13 @@ fn departed_clients_leave_no_reply_publisher_or_sequence_entry_behind() {
     }
     let mut fresh = client(6);
     round_trip(&mut server, &mut fresh);
-    assert_eq!(
-        (server.known_client_count(), server.tracked_client_count()),
-        (2, 2),
-        "the control and the new client only (7 and 7 when departed clients are kept)"
+    assert!(
+        wait_until(std::time::Duration::from_secs(2), || {
+            (server.known_client_count(), server.tracked_client_count()) == (2, 2)
+        }),
+        "off-thread cleanup should leave the control and the new client only, got ({}, {})",
+        server.known_client_count(),
+        server.tracked_client_count()
     );
     // The control is still served after the departed clients were forgotten.
     round_trip(&mut server, &mut control);
@@ -625,11 +629,82 @@ fn departed_clients_leave_no_reply_publisher_or_sequence_entry_behind() {
     server
         .send_response(&envelopes[0], b"pong")
         .expect("a response to a departed client is Ok");
-    assert_eq!(
-        (server.known_client_count(), server.tracked_client_count()),
-        (2, 2),
-        "the departed client's entries are gone, the two live clients' kept"
+    assert!(
+        wait_until(std::time::Duration::from_secs(2), || {
+            (server.known_client_count(), server.tracked_client_count()) == (2, 2)
+        }),
+        "the departed client's entries are gone off-thread, the two live clients' kept, got ({}, {})",
+        server.known_client_count(),
+        server.tracked_client_count()
     );
+}
+
+/// Departed-client cleanup runs on the background worker thread, not on the
+/// thread that takes requests or sends responses.
+#[test]
+fn departed_client_cleanup_runs_on_the_background_worker_thread() {
+    use cerulion_core::transport::service::{
+        departed_cleanup_runs_for_test, last_departed_cleanup_thread_for_test,
+    };
+    let transport = test_transport("cleanup_thread");
+    let service = &unique_service("/cleanup_thread_svc");
+    let mut server = transport
+        .create_service_server(service, SLICE, req_hash(service), resp_hash(service))
+        .expect("server");
+    let caller = std::thread::current().id();
+
+    // A response that reaches no subscriber schedules cleanup.
+    let ghost = ServiceEnvelope {
+        client_guid: derive_client_guid("ghost", service, 0),
+        sequence: 1,
+    };
+    let before = departed_cleanup_runs_for_test();
+    server
+        .send_response(&ghost, b"into-the-void")
+        .expect("response to dead client is Ok");
+    assert!(
+        wait_until(std::time::Duration::from_secs(2), || {
+            departed_cleanup_runs_for_test() > before && server.known_client_count() == 0
+        }),
+        "worker should run the cleanup scheduled by the void response"
+    );
+    let (name, id) = last_departed_cleanup_thread_for_test().expect("cleanup ran");
+    assert_eq!(name.as_deref(), Some("cer-svc-prewarm"));
+    assert_ne!(id, caller, "cleanup must not run on the response thread");
+
+    // A new client's first request schedules cleanup of departed clients.
+    let mut first = transport
+        .create_service_client(
+            service,
+            derive_client_guid("cleanup_cli", service, 1),
+            SLICE,
+            req_hash(service),
+            resp_hash(service),
+        )
+        .expect("first client");
+    first.send_request(b"ping").expect("send");
+    drain_requests(&mut server, |_, _| {}).expect("take");
+    let before = departed_cleanup_runs_for_test();
+    let mut second = transport
+        .create_service_client(
+            service,
+            derive_client_guid("cleanup_cli", service, 2),
+            SLICE,
+            req_hash(service),
+            resp_hash(service),
+        )
+        .expect("second client");
+    second.send_request(b"ping").expect("send");
+    drain_requests(&mut server, |_, _| {}).expect("take");
+    assert!(
+        wait_until(std::time::Duration::from_secs(2), || {
+            departed_cleanup_runs_for_test() > before
+        }),
+        "worker should run the cleanup scheduled by a new client's request"
+    );
+    let (name, id) = last_departed_cleanup_thread_for_test().expect("cleanup ran");
+    assert_eq!(name.as_deref(), Some("cer-svc-prewarm"));
+    assert_ne!(id, caller, "cleanup must not run on the request thread");
 }
 
 /// A failed send must not burn a sequence number —
@@ -1562,4 +1637,426 @@ fn a_healthy_service_pair_is_silent_and_counts_zero() {
             ))
         }
     });
+}
+
+/// Wait up to `timeout` for `cond` to become true, polling every 10 ms.
+fn wait_until(timeout: std::time::Duration, mut cond: impl FnMut() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if cond() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    cond()
+}
+
+/// Option B+C: `/_action/send_goal` pre-warms a no-listener reply publisher
+/// before the first request arrives, while non-`send_goal` services stay lazy.
+#[test]
+fn send_goal_prewarms_no_listener_reply_publisher_and_non_send_goal_does_not() {
+    let transport = test_transport("prewarm_scope");
+    let send_goal = format!("{}/_action/send_goal", unique_service("/nav"));
+    let cancel_goal = format!("{}/_action/cancel_goal", unique_service("/nav"));
+    let plain_svc = unique_service("/plain_lazy");
+
+    let mut sg_server = transport
+        .create_service_server(
+            &send_goal,
+            SLICE,
+            req_hash(&send_goal),
+            resp_hash(&send_goal),
+        )
+        .expect("send_goal server");
+    let cg_server = transport
+        .create_service_server(
+            &cancel_goal,
+            SLICE,
+            req_hash(&cancel_goal),
+            resp_hash(&cancel_goal),
+        )
+        .expect("cancel_goal server");
+    let plain_server = transport
+        .create_service_server(
+            &plain_svc,
+            SLICE,
+            req_hash(&plain_svc),
+            resp_hash(&plain_svc),
+        )
+        .expect("plain server");
+
+    let sg_guid = derive_client_guid("cli", &send_goal, 0);
+    let mut sg_client = transport
+        .create_service_client(
+            &send_goal,
+            sg_guid,
+            SLICE,
+            req_hash(&send_goal),
+            resp_hash(&send_goal),
+        )
+        .expect("send_goal client");
+    let _cg_client = transport
+        .create_service_client(
+            &cancel_goal,
+            derive_client_guid("cli", &cancel_goal, 0),
+            SLICE,
+            req_hash(&cancel_goal),
+            resp_hash(&cancel_goal),
+        )
+        .expect("cancel_goal client");
+    let _plain_client = transport
+        .create_service_client(
+            &plain_svc,
+            derive_client_guid("cli", &plain_svc, 0),
+            SLICE,
+            req_hash(&plain_svc),
+            resp_hash(&plain_svc),
+        )
+        .expect("plain client");
+
+    // Pre-warm must create the send_goal reply publisher before any request.
+    assert!(
+        wait_until(std::time::Duration::from_secs(3), || sg_server
+            .known_client_count()
+            == 1),
+        "send_goal server should pre-warm reply publisher for discovered client"
+    );
+    assert_eq!(sg_server.tracked_client_count(), 0, "no request taken yet");
+    assert_eq!(
+        sg_server.reply_event_listener_count_for_test(&sg_guid),
+        Some(1),
+        "reply event service must have only the client listener (no server listener)"
+    );
+
+    // Wait past one fallback tick to prove non-send_goal services do NOT pre-warm.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(
+        cg_server.known_client_count(),
+        0,
+        "cancel_goal must not pre-warm"
+    );
+    assert_eq!(
+        plain_server.known_client_count(),
+        0,
+        "plain service must not pre-warm"
+    );
+
+    // Round-trip on the pre-warmed send_goal pair works cleanly.
+    sg_client.send_request(b"goal-1").expect("send goal");
+    let mut reqs = Vec::new();
+    drain_requests(&mut sg_server, |e, p| reqs.push((e, p.to_vec()))).expect("take");
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].1, b"goal-1");
+    sg_server
+        .send_response(&reqs[0].0, b"accepted")
+        .expect("reply");
+    let mut resps = Vec::new();
+    drain_responses(&mut sg_client, |_, p| resps.push(p.to_vec())).expect("take reply");
+    assert_eq!(resps, vec![b"accepted".to_vec()]);
+}
+
+/// Duplicate / overlapping servers on `/_action/send_goal` must NOT pre-warm
+/// while more than one server is subscribed to the request topic, avoiding
+/// SingleWriter reply-topic collisions picked by discovery timing.
+#[test]
+fn duplicate_send_goal_servers_skip_prewarm_and_avoid_single_writer_collision() {
+    let transport = test_transport("dup_send_goal");
+    let send_goal = format!("{}/_action/send_goal", unique_service("/dup_nav"));
+
+    let server_a = transport
+        .create_service_server(
+            &send_goal,
+            SLICE,
+            req_hash(&send_goal),
+            resp_hash(&send_goal),
+        )
+        .expect("server_a");
+    let mut server_b = transport
+        .create_service_server(
+            &send_goal,
+            SLICE,
+            req_hash(&send_goal),
+            resp_hash(&send_goal),
+        )
+        .expect("server_b");
+
+    let mut client_c = transport
+        .create_service_client(
+            &send_goal,
+            derive_client_guid("dup_cli", &send_goal, 1),
+            SLICE,
+            req_hash(&send_goal),
+            resp_hash(&send_goal),
+        )
+        .expect("client_c");
+
+    // Wait past one fallback tick: neither server may pre-warm while both live.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(
+        server_a.known_client_count(),
+        0,
+        "server_a must skip pre-warm when duplicate"
+    );
+    assert_eq!(
+        server_b.known_client_count(),
+        0,
+        "server_b must skip pre-warm when duplicate"
+    );
+
+    // Server B handles client C lazily without hitting a SingleWriter collision.
+    client_c.send_request(b"req-c").expect("send c");
+    let mut reqs = Vec::new();
+    drain_requests(&mut server_b, |e, p| reqs.push((e, p.to_vec()))).expect("take b");
+    assert_eq!(reqs.len(), 1);
+    server_b
+        .send_response(&reqs[0].0, b"resp-b")
+        .expect("server_b reply succeeds");
+    let mut resps = Vec::new();
+    drain_responses(&mut client_c, |_, p| resps.push(p.to_vec())).expect("take c");
+    assert_eq!(resps, vec![b"resp-b".to_vec()]);
+
+    // Once server_a exits (overlapping restart complete), server_b is sole
+    // subscriber and pre-warms for a new client D.
+    drop(server_a);
+    let _client_d = transport
+        .create_service_client(
+            &send_goal,
+            derive_client_guid("dup_cli", &send_goal, 2),
+            SLICE,
+            req_hash(&send_goal),
+            resp_hash(&send_goal),
+        )
+        .expect("client_d");
+    assert!(
+        wait_until(std::time::Duration::from_secs(3), || server_b
+            .known_client_count()
+            == 2),
+        "surviving sole server should pre-warm new client D"
+    );
+}
+
+/// Measure CerService::list latency with 500 topics (= 1,000 iceoryx2 services:
+/// 500 /data + 500 /event) on an isolated transport prefix.
+#[test]
+#[ignore = "timing bench: creates 500 topics (1,000 iceoryx2 services); run with --ignored --nocapture"]
+fn cer_service_list_1000_services_timing() {
+    let transport = test_transport("list_1000");
+    let mut pubs = Vec::with_capacity(500);
+    for i in 0..500 {
+        let topic = format!("bench_list_1k/t_{i:04}");
+        let p = transport
+            .create_publisher_simple(&topic, SLICE)
+            .expect("create bench topic");
+        pubs.push(p);
+    }
+    // Warmup scan.
+    let warmup = transport.list_topics().expect("warmup list_topics");
+    assert!(
+        warmup.len() >= 500,
+        "expected >= 500 topics (1,000 iox2 services), got {}",
+        warmup.len()
+    );
+
+    let mut samples_us = Vec::with_capacity(10);
+    for _ in 0..10 {
+        let t0 = std::time::Instant::now();
+        let topics = transport.list_topics().expect("list_topics");
+        let elapsed_us = t0.elapsed().as_micros();
+        assert!(topics.len() >= 500);
+        samples_us.push(elapsed_us);
+    }
+    samples_us.sort_unstable();
+    let min_ms = samples_us[0] as f64 / 1000.0;
+    let med_ms = (samples_us[4] + samples_us[5]) as f64 / 2000.0;
+    let p95_ms = samples_us[9] as f64 / 1000.0;
+    let max_ms = samples_us[9] as f64 / 1000.0;
+    eprintln!(
+        "BENCH CerService::list (500 topics = 1000 iox2 services): min={min_ms:.2} ms med={med_ms:.2} ms p95={p95_ms:.2} ms max={max_ms:.2} ms"
+    );
+    drop(pubs);
+}
+
+/// Poll until the pre-warm worker's `list_topics()` counter stops changing
+/// for `quiet`, bounded by `timeout`. Returns the settled counter.
+fn settled_list_scans(quiet: std::time::Duration, timeout: std::time::Duration) -> u64 {
+    use cerulion_core::transport::service::prewarm_list_scans_for_test;
+    let deadline = std::time::Instant::now() + timeout;
+    let mut last = prewarm_list_scans_for_test();
+    let mut since = std::time::Instant::now();
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let now = prewarm_list_scans_for_test();
+        if now != last {
+            last = now;
+            since = std::time::Instant::now();
+        } else if since.elapsed() >= quiet {
+            break;
+        }
+    }
+    prewarm_list_scans_for_test()
+}
+
+fn send_goal_server(transport: &Arc<TransportManager>, service: &str) -> ServiceServer {
+    transport
+        .create_service_server(service, SLICE, req_hash(service), resp_hash(service))
+        .expect("send_goal server")
+}
+
+fn send_goal_client(transport: &Arc<TransportManager>, service: &str, n: u64) -> ServiceClient {
+    transport
+        .create_service_client(
+            service,
+            derive_client_guid("prewarm_cli", service, n),
+            SLICE,
+            req_hash(service),
+            resp_hash(service),
+        )
+        .expect("send_goal client")
+}
+
+/// An in-process send_goal client is pre-warmed from its direct notify,
+/// without any `list_topics()` scan.
+#[test]
+fn direct_notify_prewarms_in_process_client_without_list_topics() {
+    use cerulion_core::transport::service::{
+        last_direct_prewarm_thread_for_test, prewarm_list_scans_for_test,
+    };
+    let transport = test_transport("direct_notify");
+    let send_goal = format!("{}/_action/send_goal", unique_service("/direct_nav"));
+    let server = send_goal_server(&transport, &send_goal);
+    let before = settled_list_scans(
+        std::time::Duration::from_millis(400),
+        std::time::Duration::from_secs(5),
+    );
+
+    let _client = send_goal_client(&transport, &send_goal, 0);
+    assert!(
+        wait_until(std::time::Duration::from_secs(3), || server
+            .known_client_count()
+            == 1),
+        "direct notify should pre-warm the in-process client"
+    );
+    let (thread_name, _) = last_direct_prewarm_thread_for_test()
+        .expect("direct notify should record its fast-lane worker thread");
+    assert_eq!(
+        thread_name.as_deref(),
+        Some("cer-svc-direct"),
+        "direct notify must run on the dedicated cer-svc-direct fast-lane thread"
+    );
+    assert_eq!(
+        prewarm_list_scans_for_test(),
+        before,
+        "direct notify pre-warm must not run list_topics()"
+    );
+}
+
+/// A send_goal client created before its server is pre-warmed once the
+/// server registers, through the gated discovery scan.
+#[test]
+fn client_created_before_send_goal_server_is_prewarmed_on_registration() {
+    let transport = test_transport("client_first");
+    let send_goal = format!("{}/_action/send_goal", unique_service("/client_first_nav"));
+    let _client = send_goal_client(&transport, &send_goal, 0);
+    let server = send_goal_server(&transport, &send_goal);
+    assert!(
+        wait_until(std::time::Duration::from_secs(3), || server
+            .known_client_count()
+            == 1),
+        "server registered after its client should pre-warm that client"
+    );
+}
+
+/// Once every request publisher is a known client, later wakes skip
+/// `list_topics()`; and a server at the 32-slot cap never scans.
+#[test]
+fn list_topics_gate_skips_when_no_new_publishers_and_at_cap() {
+    use cerulion_core::transport::service::{
+        prewarm_dirty_generation_for_test, prewarm_evaluated_generation_for_test,
+        prewarm_list_scans_for_test,
+    };
+    let transport = test_transport("gate");
+    let send_goal = format!("{}/_action/send_goal", unique_service("/gate_nav"));
+    let server = send_goal_server(&transport, &send_goal);
+    let mut clients = vec![send_goal_client(&transport, &send_goal, 0)];
+    assert!(wait_until(std::time::Duration::from_secs(3), || server
+        .known_client_count()
+        == 1));
+
+    // pub_count <= known: a new server registration wakes the worker, which
+    // evaluates wants_list_scan() and skips list_topics().
+    let settle_gen = prewarm_dirty_generation_for_test();
+    assert!(
+        wait_until(std::time::Duration::from_secs(3), || {
+            prewarm_evaluated_generation_for_test() >= settle_gen
+        }),
+        "pre-warm worker should finish initial gate evaluation"
+    );
+    let before = prewarm_list_scans_for_test();
+    let other = format!("{}/_action/send_goal", unique_service("/gate_other_nav"));
+    let _other_server = send_goal_server(&transport, &other);
+    let target_gen = prewarm_dirty_generation_for_test();
+    assert!(
+        wait_until(std::time::Duration::from_secs(3), || {
+            prewarm_evaluated_generation_for_test() >= target_gen
+        }),
+        "pre-warm worker should evaluate the gate after _other_server registration"
+    );
+    assert_eq!(
+        prewarm_list_scans_for_test(),
+        before,
+        "gate must skip list_topics() when publishers <= known clients"
+    );
+
+    // Fill to the cap. The request topic admits 16 publishers, so pre-warm
+    // 16 clients, drop them (their slots stay until the 5 s sweep tick),
+    // and pre-warm 16 more within that window.
+    for n in 1..16 {
+        clients.push(send_goal_client(&transport, &send_goal, n));
+    }
+    assert!(
+        wait_until(std::time::Duration::from_secs(5), || server
+            .known_client_count()
+            == 16),
+        "expected 16 pre-warmed clients, got {}",
+        server.known_client_count()
+    );
+    clients.clear();
+    for n in 16..32 {
+        clients.push(send_goal_client(&transport, &send_goal, n));
+    }
+    assert!(
+        wait_until(std::time::Duration::from_secs(3), || server
+            .known_client_count()
+            == 32),
+        "server should pre-warm up to the cap, got {}",
+        server.known_client_count()
+    );
+    let settle_gen = prewarm_dirty_generation_for_test();
+    assert!(
+        wait_until(std::time::Duration::from_secs(3), || {
+            prewarm_evaluated_generation_for_test() >= settle_gen
+        }),
+        "pre-warm worker should settle before cap check"
+    );
+    let before = prewarm_list_scans_for_test();
+    // Drop one live client and add another: publishers > known live, but the
+    // server still holds 32 slots, so the cap must skip the scan.
+    clients.pop();
+    clients.push(send_goal_client(&transport, &send_goal, 32));
+    let third = format!("{}/_action/send_goal", unique_service("/gate_third_nav"));
+    let _third_server = send_goal_server(&transport, &third);
+    let target_gen = prewarm_dirty_generation_for_test();
+    assert!(
+        wait_until(std::time::Duration::from_secs(3), || {
+            prewarm_evaluated_generation_for_test() >= target_gen
+        }),
+        "pre-warm worker should evaluate the gate at cap"
+    );
+    assert_eq!(server.known_client_count(), 32, "cap holds at 32");
+    assert_eq!(
+        prewarm_list_scans_for_test(),
+        before,
+        "gate must skip list_topics() when the server is at the cap"
+    );
+    drop(clients);
 }
