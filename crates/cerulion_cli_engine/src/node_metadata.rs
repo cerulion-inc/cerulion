@@ -636,12 +636,9 @@ fn try_parse_macro_node(source: &str, node_type: &str) -> CliResult<Option<NodeM
         }
     }
 
-    // Mirror `cerulion_macros::codegen`'s policy precedence: the
-    // node-level attribute wins; otherwise a SINGLE
-    // `#[input(trigger)]` field synthesizes `DataTrigger`. Two or
-    // more trigger fields without a `sync_window_ms` attr is a
-    // macro-time error, but here we just skip the synthesis to
-    // mirror the macro's runtime: it'd produce no policy at all.
+    // An explicit policy wins over inference from a single trigger field.
+    // Without an explicit policy, multiple triggers stay unresolved here and
+    // the compiler diagnoses them when it expands the macro.
     let policy = macro_attr.and_then(macro_attr_to_policy).or_else(|| {
         if multiple_triggers {
             None
@@ -871,7 +868,11 @@ fn try_parse_raw_ffi_node(source: &str, node_type: &str) -> CliResult<Option<Nod
             node_type, e
         ))
     })?;
-    let policy = info.policy.and_then(PolicyJson::into_macro_policy);
+    let policy = info
+        .policy
+        .unwrap_or_default()
+        .try_into_macro_policy()
+        .map_err(|e| CliError::Validation(format!("node '{node_type}' INFO_BYTES JSON: {e}")))?;
     let throttle_ms = info.throttle_ms;
     let tick_within_ms = info.tick_within_ms;
     let (inputs, outputs) = (info.inputs, info.outputs);
@@ -2639,6 +2640,60 @@ mod tests {
     }
 
     #[test]
+    fn macro_policy_inference_matches_canonical_trigger_rules() {
+        let plain = "#[input] plain: Vector3";
+        let one_trigger = "#[input(trigger)] event: Vector3";
+        let two_triggers = "#[input(trigger)] a: Vector3, #[input(trigger)] b: Vector3";
+        for (attrs, fields, expected) in [
+            (
+                "period_ms = 1_234u64",
+                plain,
+                Some(MacroPolicy::Period { period_ms: 1_234 }),
+            ),
+            ("external", plain, Some(MacroPolicy::External)),
+            // Explicit sync stays in the metadata even with one trigger. The
+            // runtime may degrade it to a data trigger during graph build.
+            (
+                "sync_window_ms = 25",
+                one_trigger,
+                Some(MacroPolicy::Sync { window_ms: 25 }),
+            ),
+            (
+                "sync_window_ms = 25",
+                two_triggers,
+                Some(MacroPolicy::Sync { window_ms: 25 }),
+            ),
+            (
+                "unbounded_sync",
+                one_trigger,
+                Some(MacroPolicy::UnboundedSync),
+            ),
+            (
+                "unbounded_sync",
+                two_triggers,
+                Some(MacroPolicy::UnboundedSync),
+            ),
+            (
+                "throttle_ms = 7",
+                one_trigger,
+                Some(MacroPolicy::DataTrigger {
+                    input_name: "event".into(),
+                }),
+            ),
+            // The CLI leaves incomplete declarations unresolved. The macro
+            // diagnoses them if the author tries to compile the node.
+            ("", plain, None),
+            ("", two_triggers, None),
+        ] {
+            let source = format!("#[cerulion_node({attrs})] struct PolicyProbe {{ {fields} }}");
+            let parsed = try_parse_macro_node(&source, "policy_probe")
+                .unwrap()
+                .unwrap();
+            assert_eq!(parsed.policy, expected, "{source}");
+        }
+    }
+
+    #[test]
     fn parse_macro_node_with_input_and_output() {
         let tmp = TempDir::new().unwrap();
         let src = r#"
@@ -3975,6 +4030,80 @@ pub extern "C" fn cerulion_node_info() -> *const std::ffi::c_char {
         assert_eq!(metadata.outputs.len(), 2);
         assert_eq!(metadata.outputs[0].name, "processed");
         assert_eq!(metadata.outputs[1].name, "meta");
+    }
+
+    #[test]
+    fn raw_ffi_info_rejects_conflicting_trigger_policies() {
+        use serde_json::json;
+
+        for (policy, fields) in [
+            (
+                json!({"period_ms": 10, "sync_window_ms": 30}),
+                ["period_ms", "sync_window_ms"],
+            ),
+            (
+                json!({"period_ms": 10, "external": true}),
+                ["period_ms", "external"],
+            ),
+            (
+                json!({"unbounded_sync": true, "data_trigger": {"input_name": "count"}}),
+                ["unbounded_sync", "data_trigger"],
+            ),
+        ] {
+            let mut json =
+                json!({"inputs": ["count"], "outputs": [], "policy": policy}).to_string();
+            json.push('\0');
+            let src = format!("// CERULION:INFO_START\nstatic INFO_BYTES: &[u8] = b{json:?};\n// CERULION:INFO_END");
+            let err =
+                try_parse_raw_ffi_node(&src, "raw_counter").expect_err("conflicting variants");
+            let CliError::Validation(message) = err else {
+                panic!("expected a validation error, got {err}");
+            };
+            assert!(
+                message.contains("raw_counter") && message.contains("INFO_BYTES"),
+                "{message}"
+            );
+            assert!(
+                message.contains("conflicting trigger policy fields"),
+                "{message}"
+            );
+            for field in fields {
+                assert!(message.contains(field), "{message}");
+            }
+        }
+    }
+
+    #[test]
+    fn raw_ffi_info_rejects_invalid_trigger_policy_values() {
+        use serde_json::json;
+
+        for (policy, diagnostic) in [
+            (json!({"period_ms": 0}), "period_ms must be > 0"),
+            (json!({"sync_window_ms": 0}), "sync_window_ms must be > 0"),
+            (
+                json!({"data_trigger": {"input_name": ""}}),
+                "data_trigger.input_name must be non-empty",
+            ),
+            (
+                json!({"data_trigger": {"input_name": "   "}}),
+                "data_trigger.input_name must be non-empty",
+            ),
+        ] {
+            let mut json =
+                json!({"inputs": ["count"], "outputs": [], "policy": policy}).to_string();
+            json.push('\0');
+            let src = format!("// CERULION:INFO_START\nstatic INFO_BYTES: &[u8] = b{json:?};\n// CERULION:INFO_END");
+            let err = try_parse_raw_ffi_node(&src, "raw_counter").expect_err("invalid policy");
+            let CliError::Validation(message) = err else {
+                panic!("expected a validation error, got {err}");
+            };
+            assert!(
+                message.contains(&format!("invalid trigger policy field: {diagnostic}"))
+                    && message.contains("raw_counter")
+                    && message.contains("INFO_BYTES"),
+                "{message}"
+            );
+        }
     }
 
     #[test]

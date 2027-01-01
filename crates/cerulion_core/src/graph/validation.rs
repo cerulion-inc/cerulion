@@ -209,6 +209,47 @@ pub fn validate_graph(config: &GraphConfig) -> TransportResult<()> {
     validate_graph_with(config, ValidationOptions::default())
 }
 
+/// An owned configuration that passed [`validate_graph`] with its default checks.
+///
+/// This validates the configuration itself. Checks requiring loaded node metadata
+/// still run when the graph is built.
+#[derive(Debug, Clone)]
+pub struct ValidatedGraphConfig(GraphConfig);
+
+impl ValidatedGraphConfig {
+    /// Borrow the validated configuration.
+    pub fn as_config(&self) -> &GraphConfig {
+        &self.0
+    }
+
+    /// Return the underlying configuration for ownership or editing.
+    pub fn into_inner(self) -> GraphConfig {
+        self.0
+    }
+}
+
+impl TryFrom<GraphConfig> for ValidatedGraphConfig {
+    type Error = TransportError;
+
+    fn try_from(config: GraphConfig) -> TransportResult<Self> {
+        validate_graph(&config)?;
+        Ok(Self(config))
+    }
+}
+
+impl std::ops::Deref for ValidatedGraphConfig {
+    type Target = GraphConfig;
+
+    fn deref(&self) -> &Self::Target {
+        self.as_config()
+    }
+}
+
+/// Validate an owned graph configuration and retain its validated status.
+pub fn validate_graph_config(config: GraphConfig) -> TransportResult<ValidatedGraphConfig> {
+    ValidatedGraphConfig::try_from(config)
+}
+
 /// [`validate_graph`] with individual checks selectable. See
 /// [`ValidationOptions`] for the one relaxable check and who relaxes it, and
 /// for the one fact a multi-process worker is told about its sibling groups.
@@ -1318,6 +1359,21 @@ fn resolve_node_period_ms<'a>(
 mod tests {
     use super::*;
     use crate::graph::parse_graph;
+
+    #[test]
+    fn validated_graph_config_retains_the_config_and_refuses_invalid_topology() {
+        let config = parse_graph("prefix: demo\nnodes: [{id: timer, type: counter}]").unwrap();
+        let checked = validate_graph_config(config).expect("one declared node is valid");
+        assert_eq!(checked.as_config().prefix, "demo");
+        assert_eq!(checked.nodes[0].id, "timer");
+
+        let mut config = checked.into_inner();
+        config.nodes.clear();
+        let err = ValidatedGraphConfig::try_from(config).expect_err("an empty graph is invalid");
+        assert!(
+            matches!(err, TransportError::GraphError { reason } if reason.contains("at least one node"))
+        );
+    }
 
     /// The PURE half of the output-schema check: which `schema:`
     /// values are well-formed NAMES.

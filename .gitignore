@@ -1,6 +1,7 @@
 # Build artifacts
 target/
 **/target/
+/out/
 
 # The per-dependency license inventory `cargo about` renders from the locked
 # dependency graph into every release archive and Debian package. A build

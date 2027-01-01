@@ -4,6 +4,7 @@
 use cerulion_rcp::{
     Command, CommandFrame, FrameError, IndexMap, JointResult, JointSample, JointTarget,
     MotionState, Observation, ObservedStop, Outcome, OutcomeKind, StopMotion, StopStatus,
+    ValidatedCommandFrame,
 };
 
 fn jmap<V, const N: usize>(e: [(&str, V); N]) -> IndexMap<String, V> {
@@ -136,6 +137,12 @@ fn command_frame_variants_round_trip_exact_oracle_bytes() {
         let parsed = CommandFrame::parse(oracle).expect(oracle);
         assert_eq!(parsed, expected, "oracle: {oracle}");
         assert_eq!(parsed.to_json().expect(oracle), oracle);
+
+        let checked = ValidatedCommandFrame::parse(oracle).expect(oracle);
+        assert_eq!(checked.call_id, expected.call_id);
+        assert_eq!(checked.as_frame(), &expected);
+        assert_eq!(checked.to_json().expect(oracle), oracle);
+        assert_eq!(ValidatedCommandFrame::try_from(expected), Ok(checked));
     }
 
     // Explicit null stop_generation omits the key on write; reordered keys keep targets order.
@@ -149,6 +156,31 @@ fn command_frame_variants_round_trip_exact_oracle_bytes() {
     let reordered = r#"{"args":{"stop_generation":5,"targets":{"z_joint":{"speed":2,"position":-1},"a_joint":{"position":0,"speed":1}}},"tool":"move_joints","call_id":100}"#;
     let canonical = r#"{"call_id":100,"tool":"move_joints","args":{"targets":{"z_joint":{"position":-1.0,"speed":2.0},"a_joint":{"position":0.0,"speed":1.0}},"stop_generation":5}}"#;
     assert_eq!(rewrite(reordered), canonical);
+}
+
+#[test]
+fn invalid_command_frames_cannot_construct_validated_frames() {
+    let empty = r#"{"call_id":1,"tool":"move_joints","args":{"targets":{},"stop_generation":0}}"#;
+    assert_eq!(
+        ValidatedCommandFrame::parse(empty),
+        Err(FrameError::EmptyTargets)
+    );
+    assert_eq!(
+        ValidatedCommandFrame::try_new(move_cmd(1, IndexMap::new(), 0)),
+        Err(FrameError::EmptyTargets)
+    );
+    assert_eq!(
+        ValidatedCommandFrame::try_from(move_cmd(1, jmap([("j1", jt(f64::NAN, 1.0))]), 0)),
+        Err(FrameError::NonFinite {
+            field: "targets.j1.position".into()
+        })
+    );
+
+    let checked =
+        ValidatedCommandFrame::try_new(move_cmd(1, jmap([("j1", jt(0.0, 1.0))]), 0)).unwrap();
+    let mut frame = checked.into_inner();
+    frame.call_id = 1 << 53;
+    assert!(ValidatedCommandFrame::try_from(frame).is_err());
 }
 
 #[test]

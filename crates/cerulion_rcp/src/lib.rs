@@ -252,6 +252,56 @@ impl CommandFrame {
     }
 }
 
+/// A command frame checked once by [`CommandFrame::validate`].
+///
+/// Borrow the frame for read access, or take it back for editing and validation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValidatedCommandFrame(CommandFrame);
+
+impl ValidatedCommandFrame {
+    /// Parse and validate a JSON command frame.
+    pub fn parse(json: &str) -> Result<Self, FrameError> {
+        CommandFrame::parse(json).map(Self)
+    }
+
+    /// Validate a command frame built in memory.
+    pub fn try_new(frame: CommandFrame) -> Result<Self, FrameError> {
+        frame.validate()?;
+        Ok(Self(frame))
+    }
+
+    /// Borrow the validated frame.
+    pub fn as_frame(&self) -> &CommandFrame {
+        &self.0
+    }
+
+    /// Return the underlying frame for ownership or editing.
+    pub fn into_inner(self) -> CommandFrame {
+        self.0
+    }
+
+    /// Serialize to compact deterministic JSON without repeating frame validation.
+    pub fn to_json(&self) -> Result<String, FrameError> {
+        Ok(serde_json::to_string(self.as_frame())?)
+    }
+}
+
+impl TryFrom<CommandFrame> for ValidatedCommandFrame {
+    type Error = FrameError;
+
+    fn try_from(frame: CommandFrame) -> Result<Self, Self::Error> {
+        Self::try_new(frame)
+    }
+}
+
+impl std::ops::Deref for ValidatedCommandFrame {
+    type Target = CommandFrame;
+
+    fn deref(&self) -> &Self::Target {
+        self.as_frame()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Outcome frames
 // ---------------------------------------------------------------------------

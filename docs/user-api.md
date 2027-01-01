@@ -2558,6 +2558,11 @@ parallel `policy:` block that overrode the macro; that path is
 gone; a node that needs different policies in different graphs
 should be different node types.
 
+Rust callers that build or parse a `GraphConfig` can pass it to
+`cerulion_core::graph::validate_graph_config` to obtain a read-only
+`ValidatedGraphConfig`. This applies the default configuration checks;
+checks that need loaded node metadata still run when building the graph.
+
 A graph is named by its FILE: `graphs/perception.yaml` is the graph
 `perception`, and that stem is what every surface uses: the run directory,
 the bag filename stem, the trace/state ring tags, Flashback capture names and
@@ -3312,7 +3317,11 @@ by walking the `#[cerulion_node]` struct's `#[input]` / `#[output]`
 field attrs and the node-level macro attribute, and for legacy `--raw-ffi`
 nodes by reading the `// CERULION:INFO_START` JSON marker block
 (its optional `policy:` field carries the same five-variant shape
-the macro emits). `cerulion node info` and `cerulion node list`
+the macro emits). The CLI and the cdylib loader reject JSON metadata that
+populates multiple trigger policy variants, naming the conflicting fields.
+They also reject zero `period_ms` or `sync_window_ms` and an empty or
+whitespace-only `data_trigger.input_name`.
+`cerulion node info` and `cerulion node list`
 print this derived metadata with a `POLICY` column showing the
 trigger; `cerulion node modify` mutates the source in place
 (splicing new fields into the macro struct, or regenerating the
