@@ -167,11 +167,11 @@ def test_held_frames_stay_in_publisher_shm(fixture_bin, session):
             np.testing.assert_array_equal(
                 array, np.frombuffer(pattern(size, sequence), dtype=np.uint8)
             )
-        del array
+        array = None
         del arrays
         for frame in frames:
             frame.release()
-        del frame
+        frame = None
         del frames
         _request_frames(proc, 2)
         remaining = _receive_frames(subscriber, 2)

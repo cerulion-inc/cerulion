@@ -128,7 +128,7 @@ _GRAMMAR = [
     (bytes, '{"kind":"bytes"}'),
     ("bytes", '{"kind":"bytes"}'),
     (list[int], '{"kind":"list","element":{"kind":"i64"}}'),
-    (list["u8"], '{"kind":"list","element":{"kind":"u8"}}'),  # pyright: ignore[reportUndefinedVariable]
+    (list["u8"], '{"kind":"list","element":{"kind":"u8"}}'),  # pyright: ignore[reportUndefinedVariable]  # noqa: F821
     (
         cerulion.Array[float, 3],
         '{"kind":"array","element":{"kind":"f64"},"len":3}',
@@ -163,7 +163,7 @@ _GRAMMAR = [
     ),
     (cerulion.NdArray["bool", (0, 4)], '{"kind":"nd_array","dtype":"bool","shape":[0,4]}'),
     (
-        list[Optional[cerulion.Array["u8", 2]]],
+        list[Optional[cerulion.Array["u8", 2]]],  # noqa: F821
         '{"kind":"list","element":{"kind":"option","inner":'
         '{"kind":"array","element":{"kind":"u8"},"len":2}}}',
     ),

@@ -97,14 +97,14 @@ def rpc(url, method, params, query, n=1, timeout=900):
     except urllib.error.HTTPError as exc:
         kind, body = exc.headers.get("content-type", ""), exc.read().decode("utf-8", "replace")
     except (urllib.error.URLError, OSError) as exc:
-        sys.exit(f"hv: {url}/mcp cannot be reached ({exc}); run `hv.py doctor`")
+        raise SystemExit(f"hv: {url}/mcp cannot be reached ({exc}); run `hv.py doctor`") from exc
     try:
         if kind.startswith("text/event-stream"):
             docs = [json.loads(line[5:]) for line in body.splitlines() if line.startswith("data:")]
         else:
             docs = [json.loads(body)] if body.strip() else []
     except ValueError:
-        sys.exit(f"hv: the answer to {method} is not JSON: {body[:400]}")
+        raise SystemExit(f"hv: the answer to {method} is not JSON: {body[:400]}") from None
     answer = next((d for d in docs if d.get("id") == n), None)
     if answer is None:
         sys.exit(f"hv: no answer to {method} from {url}/mcp{query}: {body[:400]}")

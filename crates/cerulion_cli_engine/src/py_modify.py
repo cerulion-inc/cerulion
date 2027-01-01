@@ -96,6 +96,8 @@ class Source:
                 break
             depth += (token in {"(", "[", "{"}) - (token in {")", "]", "}"})
             arg_tokens.append((a, b))
+        else:
+            raise ValueError("cannot find the end of the keyword argument")
         end = arg_tokens[-1][1]
         if token == ",":
             end = b

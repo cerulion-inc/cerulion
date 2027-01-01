@@ -520,6 +520,8 @@ def collect(args, stack):
         previous = load(out / "command.json")
         if isinstance(previous, dict) != (args.inputs is not None):
             raise ValueError("Cannot switch between --inputs and --build-id. Start a fresh run.")
+    else:
+        run = previous = None
     if args.inputs is not None:
         inventory, identity, versions = declared_inputs(args, previous if args.resume else None)
         args.build_id = digest(identity)

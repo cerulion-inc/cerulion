@@ -1,11 +1,8 @@
 import re
+import sys
 from importlib.metadata import version
 from pathlib import Path
-
-try:
-    import tomllib
-except ModuleNotFoundError:  # Python 3.10
-    tomllib = None  # type: ignore[assignment]
+from typing import cast
 
 _SEMVER_PRERELEASE = re.compile(
     r"^(?P<base>\d+\.\d+\.\d+)-(?P<tag>alpha|a|beta|b|rc|dev)\.(?P<num>\d+)$"
@@ -22,10 +19,15 @@ def _normalize_cargo_version(raw: str) -> str:
 
 
 def _read_cargo_package(manifest: Path) -> dict[str, str]:
-    if tomllib is not None:
+    if sys.version_info >= (3, 11):
+        import tomllib
+
         with manifest.open("rb") as file:
-            package = tomllib.load(file).get("package", {})
-        return package if isinstance(package, dict) else {}
+            table: object = tomllib.load(file).get("package")
+        if not isinstance(table, dict):
+            return {}
+        fields = cast(dict[str, object], table)
+        return {key: value for key in ("name", "version") if isinstance(value := fields.get(key), str)}
     in_package = False
     package: dict[str, str] = {}
     for line in manifest.read_text(encoding="utf-8").splitlines():

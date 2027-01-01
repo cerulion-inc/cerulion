@@ -473,9 +473,9 @@ def load_ledger(root):
 
 
 LEDGER_HEADER = """# Dash ledger for tools/scripts/check_public_surface.sh (class shipped-text).
-# `<count> <path>`: the ceiling for typographic dashes (U+2013, U+2014)
-# in each shipped file. Missing rows allow none. Removing dashes or deleting
-# a file does not require a ledger edit. Never raise a ceiling.
+# `<count> <path>`: the count of typographic dashes (U+2013, U+2014)
+# in each shipped file. Missing rows allow none. Lower or remove a row when
+# its count drops. Never raise a ceiling.
 # `check_public_surface.sh --regenerate-dash-ledger` rewrites the ceilings
 # from the tree for a dedicated cleanup.
 """

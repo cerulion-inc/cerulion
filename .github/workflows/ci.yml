@@ -571,15 +571,12 @@ jobs:
 
           lane_public_surface() {
             ./tools/scripts/check_public_surface.sh --self-test
-            ./tools/scripts/check_public_surface.sh
             ./tools/scripts/render_humble_rmw_readme.sh --check
             python3 tools/scripts/build_media_theme_variants.py --check
             python3 -B docs/media/charts/build_harness_charts.py --check
             python3 -B tools/scripts/check_added_lines.py --self-test
             ./tools/scripts/check_hot_path_allocs.sh --self-test
-            ./tools/scripts/check_hot_path_allocs.sh
             ./tools/scripts/check_agents_md.sh --self-test
-            ./tools/scripts/check_agents_md.sh
           }
 
           lane_scripts() {
@@ -601,7 +598,6 @@ jobs:
               fi
             fi
             ruby --version
-            ruby tools/ci/check_rust_stable.rb
             ./tools/scripts/test_render_homebrew_formula.sh
             ./tools/scripts/stage_harness.sh --self-test
             ./tools/scripts/test_wait_for_crates_io.sh
@@ -617,31 +613,17 @@ jobs:
             python3 -I tools/scripts/test_android_release_docs.py
           }
 
-          lane_shellcheck_and_routing() {
-            shellcheck --version
-            files=$(find tools/scripts tools/hooks tools/ci -type f \( -name '*.sh' -o -path 'tools/hooks/*' \) | sort)
-            count=$(printf '%s\n' "$files" | grep -c . || true)
-            expected=0
-            while IFS= read -r f; do
-              [ -f "$f" ] && [ ! -L "$f" ] && expected=$((expected + 1))
-            done < <(git ls-files 'tools/scripts/*.sh' 'tools/hooks/*' 'tools/ci/*.sh' | sort -u)
-            if [ "$count" -ne "$expected" ] || [ "$count" -eq 0 ]; then
-              echo "::error::shellcheck swept ${count} script(s) but git tracks ${expected}: the find is not reaching the trees"
-              exit 1
-            fi
-            # shellcheck disable=SC2086  # $files is a newline list of paths, split on purpose
-            shellcheck -x -P SCRIPTDIR $files
-            echo "shellchecked ${count} script(s)"
-
+          lane_routing() {
             bash tools/scripts/ci_cache_prune.sh --self-test
             bash tools/scripts/ci_cache_trim_target.sh --self-test
             python3 tools/scripts/ci_cache_policy_check.py --self-test
-            python3 tools/scripts/ci_cache_policy_check.py .github/workflows
             python3 -B tools/scripts/ci_queue_reuse.py --check-workflow
             python3 -B tools/scripts/test_ci_queue_reuse.py
 
             python3 -B tools/scripts/leak_scan.py --self-test
-            python3 -B tools/scripts/leak_scan.py tree --no-private --offline
+            python3 -B tools/scripts/check_debt_ratchet.py --self-test
+            python3 -B tools/scripts/check_python_hygiene.py --self-test
+            python3 -B tools/scripts/verdict.py --contract-selftest
 
             python3 -B tools/scripts/ci_selected_packages.py --self-test
             python3 -B tools/scripts/ci_built_tests.py --self-test
@@ -656,7 +638,7 @@ jobs:
             python3 -B tools/scripts/ci_test_router.py --self-test
           }
 
-          lanes=(installer public_surface scripts shellcheck_and_routing)
+          lanes=(installer public_surface scripts routing)
           pids=()
           ( set -euo pipefail; lane_installer ) > "$log_dir/installer.log" 2>&1 &
           pids+=("$!")
@@ -664,7 +646,7 @@ jobs:
           pids+=("$!")
           ( set -euo pipefail; lane_scripts ) > "$log_dir/scripts.log" 2>&1 &
           pids+=("$!")
-          ( set -euo pipefail; lane_shellcheck_and_routing ) > "$log_dir/shellcheck_and_routing.log" 2>&1 &
+          ( set -euo pipefail; lane_routing ) > "$log_dir/routing.log" 2>&1 &
           pids+=("$!")
 
           failed=0
@@ -684,23 +666,39 @@ jobs:
           done
           exit "$failed"
 
-      # PULL REQUESTS ONLY, and `fetch-depth: 0` above is what makes their base
-      - name: Added lines carry no typographic dash
+      - name: Install Rust toolchain
+        uses: ./.github/actions/setup-rust
+        with:
+          components: rustfmt
+
+      - name: Read the pull request verdict base
+        id: verdict-base
         if: github.event_name == 'pull_request'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: python3 -B tools/scripts/check_added_lines.py --base "$BASE_SHA"
+        run: |
+          set -euo pipefail
+          if git rev-parse --verify --quiet HEAD^2 >/dev/null \
+              && parent=$(git rev-parse --verify HEAD^1) \
+              && git merge-base --is-ancestor "$BASE_SHA" "$parent"; then
+            BASE_SHA="$parent"
+          fi
+          printf 'sha=%s\n' "$BASE_SHA" >> "$GITHUB_OUTPUT"
 
-      # Bare `actionlint` lints every workflow in `.github/workflows`; it is not
-      # given a file list, so a workflow added tomorrow is covered without
-      # editing this step (the same default-cover argument as the viz lanes).
-      - name: Workflows pass actionlint
+      - name: Run the static verdict
+        env:
+          BASE_SHA: ${{ steps.verdict-base.outputs.sha || github.event.merge_group.base_sha || github.event.before }}
         run: |
           set -euo pipefail
           ./tools/scripts/install_actionlint.sh
-          export PATH="$HOME/.local/bin:$PATH"
-          actionlint -version
-          actionlint
+          python3 -m venv "$RUNNER_TEMP/lint-pyvenv"
+          "$RUNNER_TEMP/lint-pyvenv/bin/pip" install -q 'ruff==0.17.8' 'pyright==1.1.414'
+          export PATH="$RUNNER_TEMP/lint-pyvenv/bin:$HOME/.local/bin:$PATH"
+          args=()
+          if [ -n "$BASE_SHA" ] && [ "$BASE_SHA" != 0000000000000000000000000000000000000000 ]; then
+            args+=(--base-ref "$BASE_SHA")
+          fi
+          ./tools/scripts/verdict.sh --fast --strict-toolchain --require-python-tools "${args[@]}"
 
       # THE SHARD PARTITION AND ITS SELECTION READER. `--check` proves the
       - name: Shard partition and selection check
@@ -9360,6 +9358,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Install Rust toolchain
+        uses: ./.github/actions/setup-rust
+        with:
+          components: clippy
+
       # The pinned tool tarballs the `tool-tarballs` job verified and saved.
       # On a miss the install below downloads, as it does with no cache.
       - name: Tool tarball cache key
@@ -9381,6 +9384,8 @@ jobs:
 
       - name: Run cargo-deny
         run: cargo deny --config tools/release/deny.toml check advisories licenses bans sources
+      - name: Prove compiler and dependency refusals
+        run: python3 -B tools/scripts/check_clippy_bans.py --self-test
       # The Python client's own workspace and lockfile, under the same policy.
       - name: Run cargo-deny (crates/cerulion_py)
         run: cargo deny --manifest-path crates/cerulion_py/Cargo.toml --config tools/release/deny.toml check advisories licenses bans sources

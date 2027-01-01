@@ -764,6 +764,8 @@ def _strip_outer_parens(text):
                 depth -= 1
                 if depth == 0:
                     break
+        else:
+            break
         if index != len(text) - 1:
             return text
         text = text[1:-1].strip()

@@ -1,0 +1,32 @@
+{
+  "rust_lint_suppressions": {
+    "baseline": "lint/baselines/rust_lint_suppressions.json",
+    "scope": ["crates/", "examples/", "benches/"],
+    "generated_exclusions": ["crates/rmw_cerulion/src/ffi/vendored_bindings.rs"],
+    "remediation": "Remove the allow or expect attribute by fixing the suppressed lint, then run check_debt_ratchet.py --ratchet-down."
+  },
+  "hot_path_known_allocs": {
+    "baseline": "lint/baselines/hot_path_known_allocs.json",
+    "scope": ["crates/cerulion_core/src/", "crates/cerulion_tf/src/"],
+    "generated_exclusions": [],
+    "remediation": "Remove the heap allocation from the hot path, then run check_debt_ratchet.py --ratchet-down."
+  },
+  "hot_path_unmatched_allocs": {
+    "baseline": "lint/baselines/hot_path_unmatched_allocs.json",
+    "scope": ["crates/cerulion_core/src/", "crates/cerulion_tf/src/"],
+    "generated_exclusions": [],
+    "remediation": "Remove the stale annotation or move it to the allocating line, then run check_debt_ratchet.py --ratchet-down."
+  },
+  "public_surface_dash_ledger": {
+    "baseline": "tools/scripts/public_surface_dash_ledger.txt",
+    "scope": [""],
+    "generated_exclusions": [],
+    "remediation": "Replace typographic dashes with punctuation allowed by check_public_surface.sh and remove invalid ledger rows."
+  },
+  "public_surface_workstate_ledger": {
+    "baseline": "tools/scripts/public_surface_workstate_ledger.txt",
+    "scope": [""],
+    "generated_exclusions": [],
+    "remediation": "Describe the shipped behavior and lower or remove the corresponding ledger row."
+  }
+}

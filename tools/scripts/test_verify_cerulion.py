@@ -181,9 +181,9 @@ class ProcessCleanupTest(unittest.TestCase):
                 time.sleep(0.01)
             sys.exit(1)
         """)
+        marker = self.root / "member.pid"
         for mode in ("term", "ignore"):
             with self.subTest(mode=mode):
-                marker = self.root / "member.pid"
                 marker.unlink(missing_ok=True)
                 with cancel_on_signal() as cancellation:
                     with self.assertRaisesRegex(RuntimeError, "supervision failed"):

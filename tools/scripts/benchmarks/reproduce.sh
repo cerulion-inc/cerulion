@@ -190,6 +190,8 @@ fi
 # ---------------------------------------------------------------------------
 # Machine identity (canonical impl: tools/scripts/benchmarks/lib/machine_hash.sh).
 # ---------------------------------------------------------------------------
+# The launcher symlink is one directory above this script.
+# shellcheck source-path=SCRIPTDIR/benchmarks
 # shellcheck source=lib/machine_hash.sh
 source "$SCRIPT_DIR/lib/machine_hash.sh"
 
