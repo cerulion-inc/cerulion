@@ -51,6 +51,8 @@ jobs:
     timeout-minutes: 345
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # `GH_TOKEN` is the run's own token, scoped by the permissions above. A
       # dispatch made with it starts a new run, which other events made with it

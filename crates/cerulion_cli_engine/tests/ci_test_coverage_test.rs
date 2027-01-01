@@ -5518,7 +5518,8 @@ fn marker_step_only_prints(step: &[&str]) -> bool {
 ///
 /// Such a job lands on Linux for a change that reaches no package, so a step
 /// left ungated there runs a step written for macOS on the wrong runner, or a
-/// test against a build that never ran. And when the classifier FAILED, a leg
+/// test against a build that never ran. The first step may check the classifier
+/// result using the same shell builtin on either runner. Without that check, a leg
 /// is red only where some condition reaches `fromJSON('')`: a marker reaches
 /// it on every leg, and without one a leg whose per-package gates all sit
 /// behind another leg's selector skips every step and reports green.
@@ -5558,11 +5559,16 @@ fn routed_job_complaints(text: &str) -> (usize, Vec<String>) {
             }
         }
         let mut markers = 0usize;
-        for step in step_blocks(block) {
+        for (index, step) in step_blocks(block).into_iter().enumerate() {
             let name = step_name_of(&step)
                 .or_else(|| step.first().map(|line| line.trim().to_string()))
                 .unwrap_or_default();
             match step_if_of(&step) {
+                Ok(None)
+                    if index == 0
+                        && !step_carries_key(&step, "uses:")
+                        && run_script_of(&step).as_deref().map(str::trim)
+                            == Some(r#"test "${{ needs.changes.result }}" = success"#) => {}
                 Ok(Some(cond)) if is_selection_marker_condition(&cond) => {
                     if marker_step_only_prints(&step) {
                         markers += 1;
@@ -5657,8 +5663,13 @@ fn a_routed_job_is_named_for_an_ungated_step_a_missing_marker_or_another_route()
     let needs = "    needs: [changes]\n";
     let with_step = |extra: &str| workflow(needs, route, &format!("{clean_steps}{extra}{marker}"));
 
-    let (routed, found) =
-        routed_job_complaints(&workflow(needs, route, &format!("{clean_steps}{marker}")));
+    let guard = "      - name: Require changed-path classification\n        \
+                 run: test \"${{ needs.changes.result }}\" = success\n";
+    let (routed, found) = routed_job_complaints(&workflow(
+        needs,
+        route,
+        &format!("{guard}{clean_steps}{marker}"),
+    ));
     assert_eq!(routed, 1, "the routed job is judged");
     assert_eq!(
         found,
@@ -5682,6 +5693,7 @@ fn a_routed_job_is_named_for_an_ungated_step_a_missing_marker_or_another_route()
     // Every step shape that can run on the Linux leg of a code-free change.
     for (label, extra) in [
         ("no condition", stray.to_string()),
+        ("a late classifier check", guard.replace("Require changed-path classification", "stray")),
         ("a status call alone", "      - name: stray\n        if: ${{ always() }}\n        run: true\n".to_string()),
         (
             "the gate behind a top-level `||`",

@@ -79,6 +79,8 @@ jobs:
             runs_on: ubuntu-22.04-arm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Self-test the output checks
         run: tools/scripts/test_verify_rmw_release_build.sh

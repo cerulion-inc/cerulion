@@ -268,7 +268,8 @@ def cmd_test(ns):
     steps, good = [], True
     if py:
         steps.append(("unit tests, " + version + " without an MCP SDK",
-                      [py, "-I", "-B", "-m", "unittest", "discover", "-s", tests], h.parent))
+                      [py, "-I", "-B", str(REPO / "tools/scripts/run_harness_tests.py"),
+                       "--harness-dir", str(h)], h.parent))
     else:
         good = report(False, "unit tests", "no clean Python; see hv.py doctor")
     venv = h / "venv" / "bin" / "python"

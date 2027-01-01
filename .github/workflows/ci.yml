@@ -65,6 +65,7 @@ jobs:
       # this job, apart from the workspace resolve below.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
           filter: blob:none
 
@@ -155,6 +156,7 @@ jobs:
           ./tools/scripts/ci_changed_paths.sh < "$RUNNER_TEMP/changed.txt" \
             > "$RUNNER_TEMP/classes.txt"
           cat "$RUNNER_TEMP/classes.txt"
+          python3 -B tools/scripts/ci_check_changes_outputs.py --classes-file "$RUNNER_TEMP/classes.txt"
           packaging=$(sed -n 's/^packaging=//p' "$RUNNER_TEMP/classes.txt")
           code=$(sed -n 's/^code=//p' "$RUNNER_TEMP/classes.txt")
           docs=$(sed -n 's/^docs=//p' "$RUNNER_TEMP/classes.txt")
@@ -162,16 +164,6 @@ jobs:
           python_macos=$(sed -n 's/^python_macos=//p' "$RUNNER_TEMP/classes.txt")
           android=$(sed -n 's/^android=//p' "$RUNNER_TEMP/classes.txt")
           timer=$(sed -n 's/^timer=//p' "$RUNNER_TEMP/classes.txt")
-          # FAIL CLOSED on a class the classifier did not produce. An absent
-          # output is the empty string in every job that consults it: `== 'true'`
-          # is then false on every event, and `fromJSON('')` is an expression
-          # error that fails the step rather than running it.
-          for value in "$packaging" "$code" "$docs" "$pkgs" "$python_macos" "$android" "$timer"; do
-            if [ -z "$value" ]; then
-              echo "the classifier produced no value for a required class" >&2
-              exit 1
-            fi
-          done
           # Each name written LITERALLY, because that is the evidence
           # `cerulion_cli_engine::ci_test_coverage_test` grounds a gated step on:
           # an output whose declaration names a step that writes no such name is
@@ -187,8 +179,9 @@ jobs:
             echo "timer=$timer"
           } >> "$GITHUB_OUTPUT"
 
-          if grep -Fxq 'full_workspace=true' "$RUNNER_TEMP/classes.txt"; then
-            echo "full_workspace=true" >> "$GITHUB_OUTPUT"
+          full_workspace=$(sed -n 's/^full_workspace=//p' "$RUNNER_TEMP/classes.txt")
+          if [ -n "$full_workspace" ]; then
+            echo "full_workspace=$full_workspace" >> "$GITHUB_OUTPUT"
           fi
 
       # Some successful test steps filter packages inside the command.
@@ -223,7 +216,11 @@ jobs:
     # compression-bound job.
     timeout-minutes: 45
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
@@ -554,6 +551,7 @@ jobs:
       # would then refuse rather than read an empty diff.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       # Run the independent self-tests and static gates across four parallel
@@ -635,6 +633,9 @@ jobs:
             ./tools/scripts/ci_test_shard.sh --check cerulion_core 9
 
             ./tools/scripts/ci_changed_paths.sh --self-test
+            python3 -B tools/scripts/ci_check_changes_outputs.py --self-test
+            python3 -B tools/scripts/check_workflows.py --self-test
+            python3 -B tools/scripts/run_harness_tests.py --self-test
             python3 -B tools/scripts/ci_test_router.py --self-test
           }
 
@@ -724,6 +725,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: ./.github/actions/setup-rust
@@ -780,6 +783,8 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -850,6 +855,8 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -930,6 +937,8 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Log the runner's CPU and memory
         run: |
@@ -1024,7 +1033,11 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install node compiler
         uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
@@ -1071,6 +1084,8 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Log the runner's CPU and memory
         run: |
@@ -1180,8 +1195,11 @@ jobs:
       actions: write
     timeout-minutes: 45
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
 
@@ -1322,6 +1340,8 @@ jobs:
       actions: write
     timeout-minutes: 45
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       # The NDK download and unzip do not need the checkout, so start them first
       # and join before the build.
       - name: Install Android NDK (background)
@@ -1330,6 +1350,7 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
 
@@ -1496,8 +1517,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
 
@@ -1579,8 +1603,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
 
@@ -1680,8 +1707,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
 
@@ -1784,8 +1814,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
 
@@ -1897,7 +1930,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -1960,7 +1997,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -2082,11 +2123,17 @@ jobs:
     steps:
       - name: Require every part to succeed
         env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
           QUEUE_REUSED: ${{ github.event_name == 'push' && needs.changes.outputs.queue_reused || '' }}
           P0: ${{ needs.period-park-x86-clippy.result }}
           P1: ${{ needs.period-park-x86-tests.result }}
         run: |
-          set -euo pipefail; bad=""
+          set -euo pipefail
+          if [ "$CHANGES_RESULT" != success ]; then
+            echo "::error::changed paths classifier failed: changes=$CHANGES_RESULT"
+            exit 1
+          fi
+          bad=""
           for p in "period-park-x86-clippy=$P0" "period-park-x86-tests=$P1"; do echo "$p"; [ "${p#*=}" = success ] || { [ "${p#*=}" = skipped ] && [[ "$QUEUE_REUSED" == *"|${p%=*}|"* ]]; } || bad="$bad $p"; done
           [ -z "$bad" ] || { echo "::error::period-park-x86 parts failed:$bad"; exit 1; }
 
@@ -2099,7 +2146,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -2157,7 +2208,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -2211,7 +2266,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -2266,12 +2325,18 @@ jobs:
     steps:
       - name: Require every part to succeed
         env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
           QUEUE_REUSED: ${{ github.event_name == 'push' && needs.changes.outputs.queue_reused || '' }}
           P0: ${{ needs.period-park-aarch64-clippy.result }}
           P1: ${{ needs.period-park-aarch64-on.result }}
           P2: ${{ needs.period-park-aarch64-off.result }}
         run: |
-          set -euo pipefail; bad=""
+          set -euo pipefail
+          if [ "$CHANGES_RESULT" != success ]; then
+            echo "::error::changed paths classifier failed: changes=$CHANGES_RESULT"
+            exit 1
+          fi
+          bad=""
           for p in "period-park-aarch64-clippy=$P0" "period-park-aarch64-on=$P1" "period-park-aarch64-off=$P2"; do echo "$p"; [ "${p#*=}" = success ] || { [ "${p#*=}" = skipped ] && [[ "$QUEUE_REUSED" == *"|${p%=*}|"* ]]; } || bad="$bad $p"; done
           [ -z "$bad" ] || { echo "::error::period-park-aarch64 parts failed:$bad"; exit 1; }
 
@@ -2292,7 +2357,11 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -2474,7 +2543,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -2524,7 +2597,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -2578,11 +2655,17 @@ jobs:
     steps:
       - name: Require every part to succeed
         env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
           QUEUE_REUSED: ${{ github.event_name == 'push' && needs.changes.outputs.queue_reused || '' }}
           P0: ${{ needs.demos-go2-clippy.result }}
           P1: ${{ needs.demos-go2-tests.result }}
         run: |
-          set -euo pipefail; bad=""
+          set -euo pipefail
+          if [ "$CHANGES_RESULT" != success ]; then
+            echo "::error::changed paths classifier failed: changes=$CHANGES_RESULT"
+            exit 1
+          fi
+          bad=""
           for p in "demos-go2-clippy=$P0" "demos-go2-tests=$P1"; do echo "$p"; [ "${p#*=}" = success ] || { [ "${p#*=}" = skipped ] && [[ "$QUEUE_REUSED" == *"|${p%=*}|"* ]]; } || bad="$bad $p"; done
           [ -z "$bad" ] || { echo "::error::demos-go2 parts failed:$bad"; exit 1; }
 
@@ -2598,8 +2681,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
@@ -2722,7 +2808,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -2793,7 +2883,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -2864,7 +2958,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -2935,7 +3033,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -3011,7 +3113,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -3082,7 +3188,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -3153,7 +3263,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -3224,7 +3338,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -3260,11 +3378,17 @@ jobs:
     steps:
       - name: Require every part to succeed
         env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
           QUEUE_REUSED: ${{ github.event_name == 'push' && needs.changes.outputs.queue_reused || '' }}
           P0: ${{ needs.test-linux-core-0.result }}
           P1: ${{ needs.test-linux-core-4.result }}
         run: |
-          set -euo pipefail; bad=""
+          set -euo pipefail
+          if [ "$CHANGES_RESULT" != success ]; then
+            echo "::error::changed paths classifier failed: changes=$CHANGES_RESULT"
+            exit 1
+          fi
+          bad=""
           for p in "test-linux-core-0=$P0" "test-linux-core-4=$P1"; do echo "$p"; [ "${p#*=}" = success ] || { [ "${p#*=}" = skipped ] && [[ "$QUEUE_REUSED" == *"|${p%=*}|"* ]]; } || bad="$bad $p"; done
           [ -z "$bad" ] || { echo "::error::test-linux-0 parts failed:$bad"; exit 1; }
 
@@ -3277,12 +3401,18 @@ jobs:
     steps:
       - name: Require every part to succeed
         env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
           QUEUE_REUSED: ${{ github.event_name == 'push' && needs.changes.outputs.queue_reused || '' }}
           P0: ${{ needs.test-linux-core-1.result }}
           P1: ${{ needs.test-linux-core-5.result }}
           P2: ${{ needs.test-linux-core-waivers.result }}
         run: |
-          set -euo pipefail; bad=""
+          set -euo pipefail
+          if [ "$CHANGES_RESULT" != success ]; then
+            echo "::error::changed paths classifier failed: changes=$CHANGES_RESULT"
+            exit 1
+          fi
+          bad=""
           for p in "test-linux-core-1=$P0" "test-linux-core-5=$P1" "test-linux-core-waivers=$P2"; do echo "$p"; [ "${p#*=}" = success ] || { [ "${p#*=}" = skipped ] && [[ "$QUEUE_REUSED" == *"|${p%=*}|"* ]]; } || bad="$bad $p"; done
           [ -z "$bad" ] || { echo "::error::test-linux-1 parts failed:$bad"; exit 1; }
 
@@ -3295,11 +3425,17 @@ jobs:
     steps:
       - name: Require every part to succeed
         env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
           QUEUE_REUSED: ${{ github.event_name == 'push' && needs.changes.outputs.queue_reused || '' }}
           P0: ${{ needs.test-linux-core-2.result }}
           P1: ${{ needs.test-linux-core-6.result }}
         run: |
-          set -euo pipefail; bad=""
+          set -euo pipefail
+          if [ "$CHANGES_RESULT" != success ]; then
+            echo "::error::changed paths classifier failed: changes=$CHANGES_RESULT"
+            exit 1
+          fi
+          bad=""
           for p in "test-linux-core-2=$P0" "test-linux-core-6=$P1"; do echo "$p"; [ "${p#*=}" = success ] || { [ "${p#*=}" = skipped ] && [[ "$QUEUE_REUSED" == *"|${p%=*}|"* ]]; } || bad="$bad $p"; done
           [ -z "$bad" ] || { echo "::error::test-linux-2 parts failed:$bad"; exit 1; }
 
@@ -3312,11 +3448,17 @@ jobs:
     steps:
       - name: Require every part to succeed
         env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
           QUEUE_REUSED: ${{ github.event_name == 'push' && needs.changes.outputs.queue_reused || '' }}
           P0: ${{ needs.test-linux-core-3.result }}
           P1: ${{ needs.test-linux-core-7.result }}
         run: |
-          set -euo pipefail; bad=""
+          set -euo pipefail
+          if [ "$CHANGES_RESULT" != success ]; then
+            echo "::error::changed paths classifier failed: changes=$CHANGES_RESULT"
+            exit 1
+          fi
+          bad=""
           for p in "test-linux-core-3=$P0" "test-linux-core-7=$P1"; do echo "$p"; [ "${p#*=}" = success ] || { [ "${p#*=}" = skipped ] && [[ "$QUEUE_REUSED" == *"|${p%=*}|"* ]]; } || bad="$bad $p"; done
           [ -z "$bad" ] || { echo "::error::test-linux-3 parts failed:$bad"; exit 1; }
 
@@ -3332,9 +3474,12 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: needs.changes.outputs.code == 'true'
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
@@ -3459,9 +3604,12 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: needs.changes.outputs.code == 'true'
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
@@ -3543,9 +3691,12 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: needs.changes.outputs.code == 'true'
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
@@ -3627,9 +3778,12 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: needs.changes.outputs.code == 'true'
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
@@ -3713,12 +3867,15 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - name: Download the checkout
         id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: needs.changes.outputs.code == 'true'
         continue-on-error: true
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
       # Partial checkout fetches missing blobs after the action's fetch retry.
@@ -3726,6 +3883,7 @@ jobs:
         if: ${{ !cancelled() && needs.changes.outputs.code == 'true' && steps.checkout.outcome == 'failure' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
@@ -3807,9 +3965,12 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: needs.changes.outputs.code == 'true'
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
@@ -3891,9 +4052,12 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: needs.changes.outputs.code == 'true'
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
@@ -3975,9 +4139,12 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: needs.changes.outputs.code == 'true'
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
@@ -4059,9 +4226,12 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: needs.changes.outputs.code == 'true'
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
@@ -4143,9 +4313,12 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: needs.changes.outputs.code == 'true'
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
@@ -4229,9 +4402,12 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: needs.changes.outputs.code == 'true'
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
@@ -4275,13 +4451,19 @@ jobs:
     steps:
       - name: Require every part to succeed
         env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
           QUEUE_REUSED: ${{ github.event_name == 'push' && needs.changes.outputs.queue_reused || '' }}
           P0: ${{ needs.test-macos-core-0.result }}
           P1: ${{ needs.test-macos-core-3.result }}
           P2: ${{ needs.test-macos-core-6.result }}
           P3: ${{ needs.test-macos-core-lib.result }}
         run: |
-          set -euo pipefail; bad=""
+          set -euo pipefail
+          if [ "$CHANGES_RESULT" != success ]; then
+            echo "::error::changed paths classifier failed: changes=$CHANGES_RESULT"
+            exit 1
+          fi
+          bad=""
           echo "test-macos-core-lib=$P3"; [ "$P3" = success ] || { [ "$P3" = skipped ] && [[ "$QUEUE_REUSED" == *"|test-macos-core-lib|"* ]]; } || bad="$bad test-macos-core-lib=$P3"
           for p in "test-macos-core-0=$P0" "test-macos-core-3=$P1" "test-macos-core-6=$P2"; do echo "$p"; [ "${p#*=}" = success ] || { [ "${{ github.event_name }}" = pull_request ] && [ "${p#*=}" = skipped ]; } || { [ "${p#*=}" = skipped ] && [[ "$QUEUE_REUSED" == *"|${p%=*}|"* ]]; } || bad="$bad $p"; done
           [ -z "$bad" ] || { echo "::error::test-macos-0 parts failed:$bad"; exit 1; }
@@ -4295,13 +4477,19 @@ jobs:
     steps:
       - name: Require every part to succeed
         env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
           QUEUE_REUSED: ${{ github.event_name == 'push' && needs.changes.outputs.queue_reused || '' }}
           P0: ${{ needs.test-macos-core-1.result }}
           P1: ${{ needs.test-macos-core-4.result }}
           P2: ${{ needs.test-macos-core-7.result }}
           P3: ${{ needs.test-macos-core-waivers.result }}
         run: |
-          set -euo pipefail; bad=""
+          set -euo pipefail
+          if [ "$CHANGES_RESULT" != success ]; then
+            echo "::error::changed paths classifier failed: changes=$CHANGES_RESULT"
+            exit 1
+          fi
+          bad=""
           echo "test-macos-core-waivers=$P3"; [ "$P3" = success ] || { [ "$P3" = skipped ] && [[ "$QUEUE_REUSED" == *"|test-macos-core-waivers|"* ]]; } || bad="$bad test-macos-core-waivers=$P3"
           for p in "test-macos-core-1=$P0" "test-macos-core-4=$P1" "test-macos-core-7=$P2"; do echo "$p"; [ "${p#*=}" = success ] || { [ "${{ github.event_name }}" = pull_request ] && [ "${p#*=}" = skipped ]; } || { [ "${p#*=}" = skipped ] && [[ "$QUEUE_REUSED" == *"|${p%=*}|"* ]]; } || bad="$bad $p"; done
           [ -z "$bad" ] || { echo "::error::test-macos-1 parts failed:$bad"; exit 1; }
@@ -4315,12 +4503,18 @@ jobs:
     steps:
       - name: Require every part to succeed
         env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
           QUEUE_REUSED: ${{ github.event_name == 'push' && needs.changes.outputs.queue_reused || '' }}
           P0: ${{ needs.test-macos-core-2.result }}
           P1: ${{ needs.test-macos-core-5.result }}
           P2: ${{ needs.test-macos-core-8.result }}
         run: |
-          set -euo pipefail; bad=""
+          set -euo pipefail
+          if [ "$CHANGES_RESULT" != success ]; then
+            echo "::error::changed paths classifier failed: changes=$CHANGES_RESULT"
+            exit 1
+          fi
+          bad=""
           echo "test-macos-core-2=$P0"; [ "$P0" = success ] || { [ "$P0" = skipped ] && [[ "$QUEUE_REUSED" == *"|test-macos-core-2|"* ]]; } || bad="$bad test-macos-core-2=$P0"
           for p in "test-macos-core-5=$P1" "test-macos-core-8=$P2"; do echo "$p"; [ "${p#*=}" = success ] || { [ "${{ github.event_name }}" = pull_request ] && [ "${p#*=}" = skipped ]; } || { [ "${p#*=}" = skipped ] && [[ "$QUEUE_REUSED" == *"|${p%=*}|"* ]]; } || bad="$bad $p"; done
           [ -z "$bad" ] || { echo "::error::test-macos-2 parts failed:$bad"; exit 1; }
@@ -4338,7 +4532,11 @@ jobs:
       # is reused.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
@@ -4408,7 +4606,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -4461,7 +4663,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -4512,7 +4718,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -4559,7 +4769,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -4606,7 +4820,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -4665,7 +4883,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -4724,7 +4946,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -4769,7 +4995,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -4819,7 +5049,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -4872,7 +5106,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -4928,7 +5166,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -4984,7 +5226,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -5036,7 +5282,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -5091,7 +5341,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -5168,7 +5422,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -5234,7 +5492,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -5401,7 +5663,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -5436,7 +5702,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -5471,7 +5741,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -5506,7 +5780,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -5551,7 +5829,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -5601,7 +5883,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -5636,7 +5922,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -5742,7 +6032,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -5866,7 +6160,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -5913,6 +6211,7 @@ jobs:
     steps:
       - name: Require every part to succeed
         env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
           QUEUE_REUSED: ${{ github.event_name == 'push' && needs.changes.outputs.queue_reused || '' }}
           P0: ${{ needs.crate-linux-cli.result }}
           P1: ${{ needs.crate-linux-cli-resim.result }}
@@ -5940,7 +6239,12 @@ jobs:
           P23: ${{ needs.crate-linux-misc-b.result }}
           P24: ${{ needs.crate-linux-umbrella.result }}
         run: |
-          set -euo pipefail; bad=""
+          set -euo pipefail
+          if [ "$CHANGES_RESULT" != success ]; then
+            echo "::error::changed paths classifier failed: changes=$CHANGES_RESULT"
+            exit 1
+          fi
+          bad=""
           for p in "crate-linux-cli=$P0" "crate-linux-cli-resim=$P1" "crate-linux-cli-oracle=$P2" "crate-linux-cli-viz=$P3" "crate-linux-cli-harness=$P4" "crate-linux-cli-engine=$P5" "crate-linux-cli-engine-replay=$P6" "crate-linux-node-links=$P7" "crate-linux-netd=$P8" "crate-linux-netd-units=$P9" "crate-linux-netd-wan=$P10" "crate-linux-bagd=$P11" "crate-linux-rmw=$P12" "crate-linux-bag-small=$P13" "crate-linux-heaphook=$P14" "crate-linux-android=$P15" "crate-linux-node-macro-ui=$P16" "crate-linux-node-macro-cdylib=$P17" "crate-linux-iroh-remoted=$P18" "crate-linux-iroh-robot-reg=$P19" "crate-linux-iroh-other=$P20" "crate-linux-iroh-android-remote=$P21" "crate-linux-misc-a=$P22" "crate-linux-misc-b=$P23" "crate-linux-umbrella=$P24"; do echo "$p"; [ "${p#*=}" = success ] || { [ "${p#*=}" = skipped ] && [[ "$QUEUE_REUSED" == *"|${p%=*}|"* ]]; } || bad="$bad $p"; done
           [ -z "$bad" ] || { echo "::error::crate-tests-linux parts failed:$bad"; exit 1; }
 
@@ -5953,8 +6257,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
@@ -6003,8 +6310,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
@@ -6053,8 +6363,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
@@ -6104,8 +6417,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
@@ -6162,8 +6478,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
@@ -6224,8 +6543,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
@@ -6275,8 +6597,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
@@ -6358,8 +6683,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
@@ -6451,8 +6779,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
@@ -6502,8 +6833,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
@@ -6556,8 +6890,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
@@ -6618,8 +6955,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
@@ -6683,8 +7023,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
@@ -6741,8 +7084,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
@@ -6800,8 +7146,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
@@ -6858,8 +7207,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
@@ -6958,8 +7310,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
@@ -7016,8 +7371,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
@@ -7073,8 +7431,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
@@ -7130,7 +7491,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Release installer and bash 3.2 hook self-tests
@@ -7147,8 +7512,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
@@ -7214,8 +7582,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
@@ -7306,8 +7677,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
@@ -7364,8 +7738,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
@@ -7515,8 +7892,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
@@ -7648,8 +8028,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
@@ -7705,6 +8088,7 @@ jobs:
     steps:
       - name: Require every part to succeed
         env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
           QUEUE_REUSED: ${{ github.event_name == 'push' && needs.changes.outputs.queue_reused || '' }}
           P0: ${{ needs.crate-macos-cli.result }}
           P1: ${{ needs.crate-macos-cli-oracle.result }}
@@ -7733,7 +8117,12 @@ jobs:
           P24: ${{ needs.crate-macos-misc-b.result }}
           P25: ${{ needs.crate-macos-umbrella.result }}
         run: |
-          set -euo pipefail; bad=""
+          set -euo pipefail
+          if [ "$CHANGES_RESULT" != success ]; then
+            echo "::error::changed paths classifier failed: changes=$CHANGES_RESULT"
+            exit 1
+          fi
+          bad=""
           for p in "crate-macos-s1-daemon-units=$P6" "crate-macos-misc-a=$P23"; do echo "$p"; [ "${p#*=}" = success ] || { [ "${p#*=}" = skipped ] && [[ "$QUEUE_REUSED" == *"|${p%=*}|"* ]]; } || bad="$bad $p"; done
           for p in "crate-macos-cli=$P0" "crate-macos-cli-oracle=$P1" "crate-macos-cli-viz=$P2" "crate-macos-vizd-units=$P3" "crate-macos-cli-harness=$P4" "crate-macos-cli-engine-units=$P5" "crate-macos-cli-engine=$P7" "crate-macos-cli-engine-replay=$P8" "crate-macos-node-links=$P9" "crate-macos-netd=$P10" "crate-macos-netd-wan=$P11" "crate-macos-bagd=$P12" "crate-macos-rmw=$P13" "crate-macos-viz-lib=$P14" "crate-macos-vizd=$P15" "crate-macos-vizd-e2e=$P16" "crate-macos-node-macro-ui=$P17" "crate-macos-node-macro-cdylib=$P18" "crate-macos-installer=$P19" "crate-macos-iroh-remoted=$P20" "crate-macos-iroh-other=$P21" "crate-macos-iroh-android-remote=$P22" "crate-macos-misc-b=$P24" "crate-macos-umbrella=$P25"; do echo "$p"; [ "${p#*=}" = success ] || { [ "${{ github.event_name }}" = pull_request ] && [ "${p#*=}" = skipped ]; } || { [ "${p#*=}" = skipped ] && [[ "$QUEUE_REUSED" == *"|${p%=*}|"* ]]; } || bad="$bad $p"; done
           [ -z "$bad" ] || { echo "::error::crate-tests-macos parts failed:$bad"; exit 1; }
@@ -7749,7 +8138,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Log the runner's CPU and memory
         run: |
@@ -7830,8 +8223,12 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       PYO3_PYTHON: python3
     steps:
+      - name: Require changed-path classification
+        working-directory: .
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
 
@@ -7933,8 +8330,12 @@ jobs:
       # pyo3 must link the Python-node fixtures against the SAME interpreter
       PYO3_PYTHON: python3
     steps:
+      - name: Require changed-path classification
+        working-directory: .
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
 
@@ -8098,8 +8499,12 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
       PYO3_PYTHON: python3
     steps:
+      - name: Require changed-path classification
+        working-directory: .
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
 
@@ -8236,8 +8641,7 @@ jobs:
   # builds, checked on Linux alone. Nothing in it compiles; the checks are
   # shellcheck and the standard library's test runner, both on the runner image,
   # so the job installs and fetches nothing and takes seconds.
-  # step says so and passes. With one, it shellchecks every tracked `*.sh` under
-  # the folder and runs every tracked `test_*.py` under it, at any depth, one
+  # Shellcheck and the shared test runner only read tracked inputs.
   harness:
     name: Harness (Linux)
     runs-on: ubuntu-latest
@@ -8247,74 +8651,21 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Harness scripts and tests
         run: |
           set -euo pipefail
-          git ls-files -z -- harness > "$RUNNER_TEMP/harness-files.lst"
-          tracked=$(tr -cd '\0' < "$RUNNER_TEMP/harness-files.lst" | wc -c)
-          tracked=$((tracked))
-          if [ "$tracked" -eq 0 ]; then
-            echo "harness: no tracked file under harness/, nothing to check"
-            exit 0
-          fi
-          judged=0
           git ls-files -z -- ':(glob)harness/**/*.sh' > "$RUNNER_TEMP/harness-scripts.lst"
-          scripts=$(tr -cd '\0' < "$RUNNER_TEMP/harness-scripts.lst" | wc -c)
-          scripts=$((scripts))
-          if [ "$scripts" -gt 0 ]; then
+          if [ -s "$RUNNER_TEMP/harness-scripts.lst" ]; then
             shellcheck --version
             xargs -0 shellcheck -x < "$RUNNER_TEMP/harness-scripts.lst"
-            echo "harness: shellchecked ${scripts} script(s)"
-            judged=$((judged + scripts))
           fi
-          git ls-files -z -- ':(glob)harness/**/test_*.py' > "$RUNNER_TEMP/harness-tests.lst"
-          tests=$(tr -cd '\0' < "$RUNNER_TEMP/harness-tests.lst" | wc -c)
-          tests=$((tests))
-          if [ "$tests" -gt 0 ]; then
-            python3 --version
-            # One module per tracked file, loaded by path under a name built
-            # from that path, so two files sharing a base name stay apart. The
-            # file's own folder goes on `sys.path` first, as `discover` would
-            # put it.
-            python3 -B - "$RUNNER_TEMP/harness-tests.lst" <<'PY'
-          import importlib.util
-          import os
-          import sys
-          import unittest
-
-          with open(sys.argv[1], encoding="utf-8") as listing:
-              paths = [p for p in listing.read().split("\0") if p]
-          suite = unittest.TestSuite()
-          empty = []
-          for path in paths:
-              sys.path.insert(0, os.path.dirname(os.path.abspath(path)))
-              name = path[: -len(".py")].replace("/", ".")
-              spec = importlib.util.spec_from_file_location(name, path)
-              module = importlib.util.module_from_spec(spec)
-              sys.modules[name] = module
-              spec.loader.exec_module(module)
-              found = unittest.defaultTestLoader.loadTestsFromModule(module)
-              print(f"harness: {path} holds {found.countTestCases()} test(s)")
-              if found.countTestCases() == 0:
-                  empty.append(path)
-              suite.addTests(found)
-          if empty:
-              print("::error::tracked test file(s) holding no test: " + ", ".join(empty))
-              sys.exit(1)
-          result = unittest.TextTestRunner(stream=sys.stdout, verbosity=2).run(suite)
-          if result.testsRun != suite.countTestCases():
-              print(f"::error::collected {suite.countTestCases()} test(s) and ran {result.testsRun}")
-              sys.exit(1)
-          sys.exit(0 if result.wasSuccessful() else 1)
-          PY
-            judged=$((judged + tests))
-          fi
-          if [ "$judged" -eq 0 ]; then
-            echo "::error::harness/ tracks ${tracked} file(s) and this step judged no script and no test"
-            exit 1
-          fi
+          python3 -I -B tools/scripts/run_harness_tests.py
 
   test-latency:
     name: Latency Threshold (Linux)
@@ -8331,6 +8682,8 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Log the runner's CPU and memory
         run: |
@@ -8440,6 +8793,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Log the runner's CPU and memory
         run: |
@@ -8545,6 +8900,8 @@ jobs:
     continue-on-error: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # See PINNED_NIGHTLY in the top-level env block.
       - name: Install the current nightly toolchain
@@ -8623,6 +8980,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # Same toolchain as the fuzz job: see PINNED_NIGHTLY in the top-level
       # env block. A nightly that ships without `miri` fails HERE, before any
@@ -8709,6 +9068,8 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Log the runner's CPU and memory
         run: |
@@ -8804,6 +9165,8 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Log the runner's CPU and memory
         run: |
@@ -8909,7 +9272,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # The iroh tree needs link headroom on the stock runner.
       - name: Free disk space
@@ -8969,8 +9336,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
 
@@ -9038,7 +9408,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -9108,8 +9482,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
@@ -9170,7 +9547,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
@@ -9226,11 +9607,17 @@ jobs:
     steps:
       - name: Require every part to succeed
         env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
           QUEUE_REUSED: ${{ github.event_name == 'push' && needs.changes.outputs.queue_reused || '' }}
           P0: ${{ needs.viz-vizd-shard.result }}
           P1: ${{ needs.viz-vizd-e2e.result }}
         run: |
-          set -euo pipefail; bad=""
+          set -euo pipefail
+          if [ "$CHANGES_RESULT" != success ]; then
+            echo "::error::changed paths classifier failed: changes=$CHANGES_RESULT"
+            exit 1
+          fi
+          bad=""
           for p in "viz-vizd-shard=$P0" "viz-vizd-e2e=$P1"; do echo "$p"; [ "${p#*=}" = success ] || { [ "${p#*=}" = skipped ] && [[ "$QUEUE_REUSED" == *"|${p%=*}|"* ]]; } || bad="$bad $p"; done
           [ -z "$bad" ] || { echo "::error::viz-vizd parts failed:$bad"; exit 1; }
 
@@ -9245,6 +9632,8 @@ jobs:
     continue-on-error: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: ./.github/actions/setup-rust
@@ -9287,6 +9676,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Tool tarball cache key
         id: tool-tarballs-key
@@ -9323,6 +9714,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: ./.github/actions/setup-rust
@@ -9357,6 +9750,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: ./.github/actions/setup-rust
@@ -9403,7 +9798,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install Rust toolchain
         uses: ./.github/actions/setup-rust
       - name: Build heaphook shared library and probes
@@ -9474,7 +9873,11 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
     steps:
+      - name: Require changed-path classification
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install Rust toolchain
         uses: ./.github/actions/setup-rust
       - name: Build release heaphook

@@ -5,4 +5,4 @@
 - Keep install and run-cell in their own process group with no stdin. Forward termination to that group. Make output absolute before switching directories; do not import the invoking directory. Only MCP may reach sim stdout.
 - Treat `measured/` as immutable benchmark input. A source change requires new snapshot IDs. Keep data digest-pinned and fetched/build artifacts untracked. Use Bash 3.2-compatible scripts and standard-library Python tests with no simulator or network.
 
-Run `python3 -B -m unittest discover -s harness/tests`. For CLI changes also run `cargo test -p cerulion_cli_engine --lib harness_cmd` and `cargo test -p cerulion_cli --test login_gate_e2e_test -- --test-threads=1`. For live sim or benchmark verification, use [verify-harness](../.claude/skills/verify-harness/SKILL.md).
+From the repository root, run `python3 -I -B tools/scripts/run_harness_tests.py`. For CLI changes also run `cargo test -p cerulion_cli_engine --lib harness_cmd` and `cargo test -p cerulion_cli --test login_gate_e2e_test -- --test-threads=1`. For live sim or benchmark verification, use [verify-harness](../.claude/skills/verify-harness/SKILL.md).

@@ -99,6 +99,8 @@ jobs:
         else .issue | objects | select(has("body")) | .body // "" | strings end
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Scanner self-test
         run: python3 -B tools/scripts/leak_scan.py --self-test
