@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Load and run every tracked harness test file using only the standard library."""
 
 import argparse
 import importlib.util
@@ -43,7 +42,6 @@ def run_tests(harness):
         if path.resolve() != path:
             print(f"run_harness_tests: refusing symlinked test {relative}", file=sys.stderr)
             return 1
-        # Use a unique module name even when two paths have the same stem.
         name = f"_harness_test_{index}"
         spec = importlib.util.spec_from_file_location(name, path)
         if spec is None or spec.loader is None:
@@ -51,7 +49,6 @@ def run_tests(harness):
             return 1
         module = importlib.util.module_from_spec(spec)
         sys.modules[name] = module
-        # Keep the test's folder available for sibling imports, as discover does.
         sys.path.insert(0, str(path.parent))
         try:
             spec.loader.exec_module(module)
@@ -118,7 +115,7 @@ def self_test():
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description='Run offline harness unit tests')
     parser.add_argument("--harness-dir", type=Path, default=ROOT / "harness")
     parser.add_argument("--python", help="relaunch in an isolated process under this Python")
     parser.add_argument("--self-test", action="store_true")

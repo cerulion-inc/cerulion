@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Validate changed-path classifier outputs before publishing them to GitHub."""
 
 import argparse
 import json
@@ -15,12 +14,11 @@ REQUIRED = ("packaging", "code", "docs", "pkgs", "python_macos", "android", "tim
 OPTIONAL = ("full_workspace",)
 CLASSES = REQUIRED + OPTIONAL
 PACKAGE = re.compile(r"[A-Za-z0-9_-]+")
-# The classifier keeps these three human-readable diagnostics on stdout.
 DIAGNOSTIC = re.compile(r"selection: (?:reason=|python-macos |android ).*")
 
 
 class InvalidOutputs(ValueError):
-    """The classifier did not produce its promised outputs."""
+    pass
 
 
 def read_classes(path):
@@ -59,7 +57,6 @@ def validate(values):
         raise InvalidOutputs("pkgs must not repeat package names")
     if packages != sorted(packages):
         raise InvalidOutputs("pkgs must be sorted by package name")
-    # The selector uses standard JSON spacing. Also accept the compact form.
     if values["pkgs"] not in (json.dumps(packages), json.dumps(packages, separators=(",", ":"))):
         raise InvalidOutputs("pkgs must be canonical single-line JSON")
     if (values["code"] == "true") != bool(packages):
@@ -103,8 +100,6 @@ def self_test():
         classes, output, metadata = (Path(tmp) / name for name in ("classes.txt", "output.txt", "metadata.json"))
         producer = Path(__file__).with_name("ci_changed_paths.sh")
         for event, members, expected in producer_cases:
-            # Use the producer's metadata input to exercise the real shell and
-            # selector without requiring a Cargo toolchain for the self-test.
             metadata.write_text(json.dumps({
                 "version": 1, "workspace_members": list(members),
                 "packages": [{"id": name, "name": name} for name in members],
@@ -139,7 +134,7 @@ def self_test():
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description='Check required workflow classifier outputs')
     parser.add_argument("--classes-file", type=Path, help="classifier stdout")
     parser.add_argument("--github-output", type=Path, help="append only after every class validates")
     parser.add_argument("--self-test", action="store_true")

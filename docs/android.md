@@ -709,7 +709,9 @@ on, `recorded` counts the ticks recorded while armed, lost ones included,
 and `capacity` is the number of ticks the runtime keeps:
 
 ```json
-"fire_telemetry": {"armed": false, "recorded": 0, "capacity": 4096}
+{
+  "fire_telemetry": {"armed": false, "recorded": 0, "capacity": 4096}
+}
 ```
 
 The `recorder` summary is available after stop and includes message, channel,
@@ -815,7 +817,7 @@ For a debuggable app, copy its recording to the host. `status` names the
 written file in `record_path`; substitute its basename:
 
 ```sh
-adb exec-out run-as com.cerulion.sample cat files/bags/<record_path basename> > recording.mcap
+adb exec-out run-as com.cerulion.sample cat files/bags/<record-basename> > recording.mcap
 ```
 
 Listen endpoints, connect locators and the robot name are fixed for the
@@ -1091,7 +1093,9 @@ start completes, and `stop` stops it before any other component.
 While it serves, `status` reports it:
 
 ```json
-"remote": {"endpoint_id": "8a1f...", "bound_sockets": ["0.0.0.0:51234"]}
+{
+  "remote": {"endpoint_id": "8a1f...", "bound_sockets": ["0.0.0.0:51234"]}
+}
 ```
 
 An unspecified address (`0.0.0.0` or `[::]`) means every interface: a desk
@@ -1105,7 +1109,9 @@ A plane that does not stop stays in `status.remote` with its stop error, so
 the app and a desk can see why remote access is down:
 
 ```json
-"remote": {"endpoint_id": "8a1f...", "bound_sockets": ["0.0.0.0:51234"], "stop_error": "the endpoint did not close"}
+{
+  "remote": {"endpoint_id": "8a1f...", "bound_sockets": ["0.0.0.0:51234"], "stop_error": "the endpoint did not close"}
+}
 ```
 
 This also applies when the plane does not stop at a restart, or in the
@@ -1118,7 +1124,9 @@ says that remote is off because an earlier plane did not stop. This is also
 true when the stop of another runtime has failed while that start binds:
 
 ```json
-"remote": {"endpoint_id": "8a1f...", "bound_sockets": ["0.0.0.0:51234"], "stop_error": "the endpoint did not close", "off_reason": "remote is off for this run: an earlier remote plane in this process did not stop and may still answer under this device key; restart the app process to host the plane again"}
+{
+  "remote": {"endpoint_id": "8a1f...", "bound_sockets": ["0.0.0.0:51234"], "stop_error": "the endpoint did not close", "off_reason": "remote is off for this run: an earlier remote plane in this process did not stop and may still answer under this device key; restart the app process to host the plane again"}
+}
 ```
 
 Remote off applies once a stop has failed. While the stop of another runtime

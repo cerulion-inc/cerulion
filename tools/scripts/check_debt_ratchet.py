@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Compare measured lint debt with the working ledger and a Git commit."""
 
 import argparse
 from collections import Counter
@@ -14,6 +13,7 @@ import sys
 import tempfile
 from unittest.mock import patch
 
+import check_no_prose_comments as prose
 import check_public_surface as surface
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -24,13 +24,14 @@ KNOWN = "hot_path_known_allocs"
 UNMATCHED = "hot_path_unmatched_allocs"
 DASH = "public_surface_dash_ledger"
 WORDS = "public_surface_workstate_ledger"
+PROSE = "prose_comments"
 RUST_SCOPE = ("crates/", "examples/", "benches/")
 HOT_SCOPE = ("crates/cerulion_core/src/", "crates/cerulion_tf/src/")
 VENDORED = "crates/rmw_cerulion/src/ffi/vendored_bindings.rs"
 
 
 class CannotRun(Exception):
-    """A required input could not be used."""
+    pass
 
 
 def git(root, *args, missing_ok=False):
@@ -83,11 +84,19 @@ def blob(root, rev, path):
 
 
 def blobs(root, rev, paths):
-    """Read exact commit blobs in one Git invocation, with byte-length framing."""
-    paths = sorted(paths)
-    batch = [path for path in paths if "\n" not in path]
+    objects = {}
+    if paths:
+        for entry in git(root, "ls-tree", "-rz", rev).split(b"\0"):
+            if not entry:
+                continue
+            metadata, name = entry.split(b"\t", 1)
+            mode, kind, oid = metadata.split()
+            path = os.fsdecode(name)
+            if mode != b"120000" and kind == b"blob" and path in paths:
+                objects[path] = oid
+    batch = sorted(objects)
     if batch:
-        requests = b"".join(os.fsencode(f"{rev}:{path}") + b"\n" for path in batch)
+        requests = b"".join(objects[path] + b"\n" for path in batch)
         run = subprocess.run(["git", "cat-file", "--batch"], cwd=root,
                              input=requests, capture_output=True)
         if run.returncode:
@@ -105,14 +114,10 @@ def blobs(root, rev, paths):
             cursor = end + 1
         if cursor != len(data):
             raise CannotRun(f"git cat-file at {rev} returned unexpected trailing bytes")
-    for path in paths:
-        if "\n" in path:
-            yield path, blob(root, rev, path)
 
 
 @dataclass(frozen=True)
 class Object:
-    """Keep JSON object pairs so duplicate keys cannot overwrite each other."""
 
     pairs: list
 
@@ -145,7 +150,7 @@ def registry_object(value):
 def load_rules(root):
     data = registry_object(read_json((root / REGISTRY).read_bytes(), REGISTRY))
     scopes = {RUST: RUST_SCOPE, KNOWN: HOT_SCOPE, UNMATCHED: HOT_SCOPE,
-              DASH: ("",), WORDS: ("",)}
+              DASH: ("",), WORDS: ("",), PROSE: ("",)}
     if data.keys() != scopes.keys():
         raise CannotRun(f"{REGISTRY}: restore the required rules {', '.join(scopes)}")
     result = {}
@@ -153,7 +158,7 @@ def load_rules(root):
         entry = registry_object(data[name])
         baseline = (f"tools/scripts/{name}.txt" if name in (DASH, WORDS)
                     else f"lint/baselines/{name}.json")
-        exclusions = (VENDORED,) if name == RUST else ()
+        exclusions = (VENDORED,) if name == RUST else prose.EXCLUDED if name == PROSE else ()
         if (entry.keys() != {"baseline", "scope", "generated_exclusions", "remediation"}
                 or entry["baseline"] != baseline or entry["scope"] != list(scope)
                 or entry["generated_exclusions"] != list(exclusions)
@@ -164,7 +169,6 @@ def load_rules(root):
 
 
 def rust_tokens(source):
-    """Lex only tokens needed by attributes, keeping literals opaque."""
     i, end = 0, len(source)
     while i < end:
         c = source[i]
@@ -202,7 +206,6 @@ def rust_tokens(source):
                 i = end if close == -1 else close + len(stop)
                 yield "<literal>"
                 continue
-            # Raw identifiers can name attributes too.
             if j == i + 1 and j < end and (source[j].isalpha() or source[j] == "_"):
                 start, i = j, j + 1
                 c = source[j]
@@ -230,7 +233,6 @@ def rust_tokens(source):
                 i = j + 1
                 yield "<literal>"
             else:
-                # A lifetime or label is not a character literal.
                 yield "'"
         elif c.isalnum() or c == "_":
             while i < end and (source[i].isalnum() or source[i] == "_"
@@ -257,7 +259,6 @@ def rust_suppressions(source, forbidden=None):
     count = 0
 
     def arguments(opening):
-        """Yield the first token of each nonempty top-level argument."""
         first, end = opening + 1, ends[opening]
         j = first
         while j < end:
@@ -283,7 +284,6 @@ def rust_suppressions(source, forbidden=None):
             first = metas.pop()
             name = tokens[first]
             if name == "$":
-                # A macro may expand this splice to a lint suppression.
                 count += 1
                 continue
             if tokens[first + 1:first + 2] != ["("] or first + 1 not in ends:
@@ -297,7 +297,7 @@ def rust_suppressions(source, forbidden=None):
                     if forbidden is not None and tokens[arg] == "warnings" and tokens[arg + 1] != ":":
                         forbidden.add(name)
             elif name == "cfg_attr":
-                next(args, None)  # The first argument is the condition.
+                next(args, None)
                 metas.extend(args)
     return count
 
@@ -334,8 +334,6 @@ def hot_counts(root, strict=True):
 
 
 def historical_hot(root, rev, files):
-    # Run the historical classifier with the historical Rust inputs. The
-    # isolated directory cannot pick up a new working file or exclusion.
     with tempfile.TemporaryDirectory(prefix="debt-hot-", dir="/tmp") as temporary:
         target = Path(temporary)
         inputs = {path for path in files if path.startswith(HOT_SCOPE) and path.endswith(".rs")}
@@ -373,6 +371,8 @@ def measure(root, tracked, rules):
         if source is not None and ("\u2013" in source or "\u2014" in source):
             if count := surface.dash_surface(path, source)[0]:
                 result[DASH][(path, "")] = count
+    result[PROSE] = {(path, ""): len(hits) for path, hits in
+                     prose.measure(root, tracked | files_from_git(root, untracked=True)).items()}
     return result, {key for key, _, _ in patterns}, ok
 
 
@@ -381,6 +381,8 @@ def read_rows(rule, raw, label, keys):
         data = read_json(raw, label)
         if not isinstance(data, Object):
             raise CannotRun(f"{label}: {rule.name}: use a JSON object of paths and counts")
+        if rule.name == PROSE and [path for path, _ in data.pairs] != sorted(path for path, _ in data.pairs):
+            raise CannotRun(f"{label}: sort the prose ledger by path")
         return [((path, ""), count) for path, count in data.pairs]
     rows = []
     for number, line in enumerate(raw.decode("utf-8").splitlines(), 1):
@@ -452,6 +454,9 @@ def check(root, ref, ratchet_down):
                      if file in base_files and rule.covers(file)}
             ceiling = {(file, ""): rust_suppressions(data.decode("utf-8"))
                        for file, data in blobs(root, base, paths)}
+        elif name == PROSE:
+            paths = {file for file, _ in working.keys() | actual.keys() if file in base_files and prose.kind(file)}
+            ceiling = {(file, ""): len(prose.findings(file, data)) for file, data in blobs(root, base, paths)}
         elif name in (KNOWN, UNMATCHED):
             if prior_hot is None:
                 prior_hot = historical_hot(root, base, base_files)
@@ -459,7 +464,6 @@ def check(root, ref, ratchet_down):
         else:
             raise CannotRun(f"{path}: {name}: missing from base {base}; fetch a base with the ledger")
         can_write = ratchet_down and name not in (DASH, WORDS)
-        # A removed tracked source can be pruned along with its debt row.
         valid_paths = tracked | (base_files | head_files) if can_write else tracked
         if not validate(rule, rows, valid_paths, ceiling, None, actual, "working"):
             ok = False
@@ -494,7 +498,7 @@ def check(root, ref, ratchet_down):
     return 0
 
 
-def self_test():
+def self_test(*, only_prose=False):
     source = r"""
         #[allow(dead_code)]
         #![expect(unused)]
@@ -544,6 +548,10 @@ def self_test():
         hot_file = "crates/cerulion_core/src/graph/sample.rs"
         rust_ledger = f"lint/baselines/{RUST}.json"
         hot_ledger = f"lint/baselines/{KNOWN}.json"
+        prose_file = "sample.sh"
+        prose_link = "sample-link.sh"
+        prose_ledger = prose.BASELINE
+        comment = "# fixture prose\n"
         unmatched_ledger = f"lint/baselines/{UNMATCHED}.json"
         dash_ledger = f"tools/scripts/{DASH}.txt"
         words_ledger = f"tools/scripts/{WORDS}.txt"
@@ -575,7 +583,10 @@ def self_test():
             git(root, "clean", "-fd")
 
         git(root, "init", "-q")
-        template = {script, REGISTRY, HOT_SCRIPT, "tools/scripts/check_public_surface.py"}
+        template = {script, REGISTRY, HOT_SCRIPT, "tools/scripts/check_public_surface.py",
+                    "tools/scripts/check_no_prose_comments.py", "tools/scripts/source_lexers.py",
+                    "tools/scripts/leak_scan.py"}
+        put(".gitignore", "/tools/scripts/leak_scan.py\n")
         for path in sorted(template):
             target = root / path
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -585,6 +596,8 @@ def self_test():
         put(word_file, wording + "\n")
         put(dash_file, f"Sentence {dash} next.\n")
         put(rust_file, suppression * 2)
+        put(prose_file, comment)
+        (root / prose_link).symlink_to(comment.rstrip())
         put(remove_file, suppression)
         for scope in ("cerulion_core/src/transport", "cerulion_core/src/graph",
                       "cerulion_core/src/graph/node_plugin_abi", "cerulion_core/src/graph/node_host_abi",
@@ -597,6 +610,8 @@ def self_test():
         save()
         git(root, "tag", "bootstrap")
         put(rust_ledger, json.dumps({rust_file: 2, remove_file: 1}))
+        hot_prose_count = len(prose.findings(HOT_SCRIPT, (root / HOT_SCRIPT).read_bytes()))
+        put(prose_ledger, json.dumps({prose_file: 1, HOT_SCRIPT: hot_prose_count}, sort_keys=True))
         put(hot_ledger, json.dumps({hot_file: 1}))
         put(unmatched_ledger, json.dumps({hot_file: 1}))
         save()
@@ -604,8 +619,15 @@ def self_test():
         git(root, "tag", "base")
         expect(0, "clean")
         expect(0, "clean bootstrap", base="bootstrap")
+        (root / prose_link).unlink()
+        put(prose_link, comment)
+        put(prose_ledger, json.dumps({prose_file: 1, prose_link: 1, HOT_SCRIPT: hot_prose_count}, sort_keys=True))
+        expect(1, "symlink target cannot establish a prose ceiling", base="bootstrap",
+               mentions=(prose_link, "base=0"))
+        reset()
 
         bumps = [
+            (prose_file, comment * 2, prose_ledger, json.dumps({prose_file: 2, HOT_SCRIPT: hot_prose_count}, sort_keys=True), PROSE),
             (rust_file, suppression * 3, rust_ledger, json.dumps({rust_file: 3, remove_file: 1}), RUST),
             (hot_file, allocation * 2 + unmatched, hot_ledger, json.dumps({hot_file: 2}), KNOWN),
             (hot_file, allocation + unmatched * 2, unmatched_ledger,
@@ -616,16 +638,23 @@ def self_test():
         for file, content, ledger, rows, name in bumps:
             put(file, content)
             put(ledger, rows)
-            if name in (RUST, KNOWN, UNMATCHED):
+            if name in (RUST, KNOWN, UNMATCHED, PROSE):
                 expect(1, f"{name} bootstrap increase", base="bootstrap", mentions=(name, file))
             save()
             expect(1, f"{name} coordinated increase", mentions=(name, file, "ledger count increased"))
-            if name in (RUST, KNOWN, UNMATCHED):
+            if name in (RUST, KNOWN, UNMATCHED, PROSE):
                 expect(1, f"{name} committed bootstrap increase", base="bootstrap", mentions=(name, file))
             reset()
+            if name == PROSE:
+                put(prose_file, "")
+                expect(1, "stale prose count", mentions=(PROSE, prose_file, "actual=0"))
+                reset()
+                put("new.sh", comment)
+                expect(1, "untracked prose", mentions=(PROSE, "new.sh", "base=0"))
+                reset()
+                if only_prose:
+                    return 0
 
-        # The Git base permits two suppressions; a saved reduction in HEAD
-        # is also binding when working changes restore the second one.
         put(rust_file, suppression)
         put(rust_ledger, json.dumps({rust_file: 1, remove_file: 1}))
         save()
@@ -651,9 +680,11 @@ def self_test():
         new_file = "crates/new.rs"
         put(new_file, "#[allow(dead_code)]\nfn new() {}\n")
         expect(1, "untracked Rust suppression", mentions=(RUST, new_file, "actual=1"))
-        put(".gitignore", new_file + "\n")
+        gitignore = root / ".gitignore"
+        ignore_rules = gitignore.read_text(encoding="utf-8")
+        put(".gitignore", ignore_rules + new_file + "\n")
         expect(0, "ignored Rust file")
-        (root / ".gitignore").unlink()
+        put(".gitignore", ignore_rules)
         git(root, "add", new_file)
         put(rust_ledger, json.dumps({rust_file: 2, remove_file: 1, new_file: 1}))
         expect(1, "new baseline path", mentions=(RUST, new_file, "base=0"))
@@ -699,7 +730,7 @@ def self_test():
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description='Check measured lint debt against the working ledger and Git base')
     parser.add_argument("--base-ref", help="Git commit that limits the working ledger")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--ratchet-down", action="store_true", help="lower JSON counts to measured counts")
@@ -707,7 +738,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         return self_test() if args.self_test else check(ROOT, args.base_ref, args.ratchet_down)
-    except (CannotRun, surface.CannotRun, OSError, ValueError) as exc:
+    except (CannotRun, surface.CannotRun, OSError, ValueError, SyntaxError) as exc:
         print(f"check_debt_ratchet: cannot run: {exc}", file=sys.stderr)
         return 2
 

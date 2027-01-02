@@ -11,22 +11,15 @@ document; when a row and the file's own header disagree, the header wins; fix th
   program). Run per crate, and shared-memory binaries individually.
 - `cargo test -p cerulion_core` runs binaries one after another, but each binary's tests
   run on parallel threads; that is exactly what the `tt1` rows cannot tolerate.
-- CI SHARDS this crate 4 ways on Linux and 3 ways on macOS.
-  `./tools/scripts/ci_test_shard.sh cerulion_core <n> <count>` enumerates `tests/*.rs` at
-  depth 1 and takes every file whose position is `index mod count`, so a new test file
-  joins a shard with nothing to edit, with ONE named exception: the script PINS
-  `macro_compile_fail_test` to shard `PINNED_SHARD % count` (2 of 4 on Linux, 2 of 3 on
-  macOS) and holds it out of the rotation. The blocking trybuild suite it held is now the
-  `node_macro_ui` package, whose tests run in that same shard's nextest invocation
-  (`--with node_macro_ui`); the pin keeps every
-  other file on the shard the package map was balanced against. `PINNED_TEST` in that
-  script is where the bar for adding a second pinned name lives. `--check` proves the
-  pin landed where declared, and that the partition is total and disjoint. The script execs
-  `cargo nextest run --profile ci` (install: `tools/scripts/install_nextest.sh`). It does
-  NOT pass `--test-threads=1`, and the absence is deliberate: nextest gives each test its
-  own PROCESS, and what genuinely cannot run beside a sibling is fenced BY NAME in
-  `.config/nextest.toml` instead. Every shard (four on Linux, three on macOS) is the
-  pre-merge bar; one shard is a targeted smoke check.
+- CI shards this crate 8 ways on Linux and 9 ways on macOS.
+  `./tools/scripts/ci_test_shard.sh cerulion_core <shard> <count>` sorts top-level
+  integration tests and assigns them by `index mod count`. It keeps
+  `macro_compile_fail_test` out of rotation at `PINNED_SHARD % count` to preserve
+  the file-to-shard balance. `node_macro_ui` runs in its own CI step in
+  [the workflow](../../.github/workflows/ci.yml). The shard script's `--check`
+  verifies the pin and proves the partition is total and disjoint. Shards run
+  under nextest, which runs each test in its own process and applies serial
+  fences from `.config/nextest.toml`. Run every shard for merge verification.
 - Most binaries here mint a per-test SHM root (`init_for_test` / `generate_isolated_config`
   / `build_for_test`) and share no namespace with anything, so they run in parallel under
   nextest. The `tt1` rows below are the ones that genuinely cannot: under nextest that is
@@ -65,7 +58,7 @@ cargo test -p cerulion_core --test <name> -- --test-threads=1
 
 # One CI shard, exactly as CI runs it (execs `cargo nextest run --profile ci`;
 # install nextest with tools/scripts/install_nextest.sh):
-./tools/scripts/ci_test_shard.sh cerulion_core 0 4
+./tools/scripts/ci_test_shard.sh cerulion_core 0 8
 
 # Release-only latency gates:
 cargo test -p cerulion_core --test latency_threshold_test --release -- --test-threads=1

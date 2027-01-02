@@ -19,7 +19,7 @@ is a contract: changes need a review of the head commit by a session that did no
 | `src/crate_root.rs` | The crate root every generated runtime path starts with, resolved once per compilation from the consuming package's `Cargo.toml`, and the missing-dependency diagnostic. Its module doc is the authority on the rule. |
 
 The macro crate is deliberately **schema-blind**. Fixed-vs-variable field resolution
-lives in `cerulion_core`'s schema codegen (`crates/cerulion_core/src/codegen/generator/`),
+lives in `cerulion_core`'s schema codegen (`crates/cerulion_codegen/src/generator/`),
 which emits a uniform fallible write shim per schema field
 (`__cer_assign_<field>` / `__cer_fill_from_<field>`) on each generated `<Name>Shm`
 type. The rewriter targets shims by port name alone and never inspects the schema, so

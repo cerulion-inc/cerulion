@@ -122,7 +122,7 @@ are held per PROCESS and retired when the last holder goes away:
 | What you run | Mirror held | Remote topics complete? |
 |---|---|---|
 | `cerulion viz --robot NAME` | by the long-lived `cerulion-vizd` daemon | **yes**, and it stays that way |
-| `cerulion topic echo/info/hz /some/topic` | only while that command runs | only during that command |
+| `cerulion topic echo /some/topic`, `cerulion topic info /some/topic`, or `cerulion topic hz /some/topic` | only while that command runs | only during that command |
 | `cerulion topic list` | none: it is a service-directory scan plus a liveliness gather, and demands nothing | no |
 | nothing | none | **no** |
 

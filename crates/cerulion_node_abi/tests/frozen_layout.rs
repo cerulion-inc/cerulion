@@ -63,8 +63,6 @@ fn verify_layout<T: IStable>(
 }
 
 macro_rules! frozen {
-    // Stabby reports a function's signature as fields. A function pointer
-    // has no struct field offsets; its signature is still covered by its ID.
     (BootstrapFn, $id:literal, $size:literal, $align:literal;) => {
         verify_layout::<BootstrapFn>(
             "BootstrapFn",

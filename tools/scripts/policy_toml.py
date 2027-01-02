@@ -1,5 +1,3 @@
-"""Read repository policy using tomllib, with a restricted Python 3.10 reader."""
-
 import json
 import re
 
@@ -18,10 +16,6 @@ BARE = re.compile(r"[A-Za-z0-9_-]+")
 
 
 class PolicyReader:
-    """The subset used by the policy files: tables, arrays, scalars and comments.
-
-    Unrecognized syntax is an error. This reader is only used on Python 3.10.
-    """
 
     def __init__(self, source):
         source = source.replace("\r\n", "\n")

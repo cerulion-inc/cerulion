@@ -475,8 +475,6 @@ fn check_deny_toml_doors(
     }
 
     let mut errors = Vec::new();
-    // cargo-deny also accepts legacy graph settings at the document root.
-    // Check both scopes so neither can prune edges before the bans run.
     let graph = match root.get("graph") {
         Some(toml::Value::Table(graph)) => Some(graph),
         Some(_) => {
@@ -499,7 +497,7 @@ fn check_deny_toml_doors(
                         errors.push(format!("`{prefix}{key}` must be false"));
                     }
                 }
-                "features" | "all-features" => {} // These can only add features.
+                "features" | "all-features" => {}
                 _ if !prefix.is_empty() => {
                     errors.push(format!("unexpected graph key `{prefix}{key}`"));
                 }

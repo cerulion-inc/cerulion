@@ -28,5 +28,11 @@
     "scope": [""],
     "generated_exclusions": [],
     "remediation": "Describe the shipped behavior and lower or remove the corresponding ledger row."
+  },
+  "prose_comments": {
+    "baseline": "lint/baselines/prose_comments.json",
+    "scope": [""],
+    "generated_exclusions": ["Cargo.lock", "crates/cerulion_py/Cargo.lock", "examples/*/Cargo.lock", "harness/measured/", "harness/provenance/", "**/vendored_bindings.rs"],
+    "remediation": "Remove internal prose or express the constraint in code, then run check_debt_ratchet.py --ratchet-down."
   }
 }

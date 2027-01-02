@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Run the repository verdict gates and write a machine-readable report."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -123,7 +122,6 @@ def shellcheck_files(root):
     tracked = git(root, "ls-files", "-z", "--", *globs)
     expected = {path for path in os.fsdecode(tracked).split("\0") if path
                 and (root / path).is_file() and not (root / path).is_symlink()}
-    # The entry point can be invoked before its new wrapper has entered the index.
     wrapper = "tools/scripts/verdict.sh"
     if wrapper in found and git(root, "ls-files", "--others", "--exclude-standard", "--", wrapper):
         expected.add(wrapper)
@@ -206,6 +204,8 @@ def fast_checks(base, require_python_tools):
         python_gate("workflow_hygiene", "check_workflows.py", requires=("ruby",), inconclusive=(2,)),
         python_gate("ci_cache_policy", "ci_cache_policy_check.py", ".github/workflows"),
         gate("rust_stable_pin", "ruby", "tools/ci/check_rust_stable.rb"),
+        python_gate("doc_oracle", "check_doc_oracle.py", requires=("git", "ruby", "bash"), inconclusive=(2,)),
+        python_gate("prose_comments", "check_no_prose_comments.py", requires=("git",), inconclusive=(2,)),
         python_gate("debt_ratchet", "check_debt_ratchet.py", "--base-ref", base or "origin/main",
                     requires=("git", *HOT_TOOLS), inconclusive=(2,)),
         python_gate("python_hygiene", "check_python_hygiene.py",
@@ -247,6 +247,8 @@ def self_checks():
         python_gate("workflow_hygiene", "check_workflows.py", flag, requires=("ruby",), inconclusive=(2,)),
         python_gate("changes_output_contract", "ci_check_changes_outputs.py", flag, inconclusive=(2,)),
         python_gate("harness_test_runner", "run_harness_tests.py", flag, requires=("git",), inconclusive=(2,)),
+        python_gate("doc_oracle", "check_doc_oracle.py", flag, requires=("git", "ruby", "bash"), inconclusive=(2,)),
+        python_gate("prose_comments", "check_no_prose_comments.py", flag, requires=("git",), inconclusive=(2,)),
         python_gate("debt_ratchet", "check_debt_ratchet.py", flag,
                     requires=("git", *HOT_TOOLS), inconclusive=(2,)),
         python_gate("clippy_bans", "check_clippy_bans.py", flag,
@@ -296,7 +298,6 @@ def strict_toolchain_selftest(root):
     output = root / "report.json"
     flags = ["--fast", "--strict-toolchain", "--json-out", str(output)]
     for non_rust_exit, expected in ((0, 2), (1, 1)):
-        # Run real toolchain detection, dispatch, and reporting with cheap gate commands.
         checks = [gate(name, sys.executable, "-c", "raise SystemExit(99)") for name in RUST_CHECKS]
         checks.append(gate("public_surface", sys.executable, "-c", f"raise SystemExit({non_rust_exit})"))
         with patch.dict(os.environ, {"PATH": str(root), "CI": ""}), patch.multiple(
@@ -351,8 +352,8 @@ def contract_selftest():
     return 0
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+def build_parser():
+    parser = argparse.ArgumentParser(description="Run the local verification gates")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--fast", "--lint", action="store_const", const="fast", dest="mode",
                        help="run the static checks")
@@ -366,7 +367,11 @@ def main(argv=None):
     parser.add_argument("--require-python-tools", action="store_true", help="require Ruff and Pyright (also set by CI)")
     parser.add_argument("--online", action="store_true", help="include cargo-deny advisories")
     parser.add_argument("--contract-selftest", action="store_true", help=argparse.SUPPRESS)
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
     if args.contract_selftest:
         return contract_selftest()
 
@@ -383,7 +388,6 @@ def main(argv=None):
               f"({'required' if require_python_tools else 'optional; missing tools will be skipped'})",
               flush=True)
     if args.mode != "selftest":
-        # The public surface and debt gates each scan the tree in parallel.
         workers = max(1, min(8, (os.cpu_count() or 2) // 2))
         env.setdefault("CHECK_PUBLIC_SURFACE_JOBS", str(workers))
     errors, results = {}, {}
@@ -430,8 +434,6 @@ def main(argv=None):
         if log and (report["exit_code"] or args.mode == "selftest"):
             print(log, flush=True)
 
-    # Build commands share a Cargo target lock. Run those serially while the
-    # independent static checks and temporary compiler fixture run in parallel.
     build_names = {"clippy_default", "rustdoc", "arch_contracts"}
 
     def builds():

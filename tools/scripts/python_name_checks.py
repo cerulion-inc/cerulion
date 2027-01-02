@@ -1,9 +1,3 @@
-"""Offline F821 and F823 checks for the maintained Python sources.
-
-The walk follows lexical scopes and local control flow. It does not infer
-values across calls or guess what a dynamic import adds to a namespace.
-"""
-
 import ast
 import builtins
 import io
@@ -55,7 +49,6 @@ def nonempty_literal(expr):
 
 
 class Bindings(ast.NodeVisitor):
-    """Collect lexical declarations without treating nested locals as our own."""
 
     def __init__(self, kind, scopes, parent=None):
         self.kind, self.scopes, self.parent = kind, scopes, parent
@@ -166,7 +159,6 @@ def noqa_lines(data):
 
 
 class Names(ast.NodeVisitor):
-    """Walk in evaluation order; intersect the locals on paths that can join."""
 
     def __init__(self, bindings, emit, deferred, parent=None, *, late=False, bound=()):
         self.bindings, self.kind = bindings, bindings.kind
@@ -245,7 +237,6 @@ class Names(ast.NodeVisitor):
                 if name in known or (env.kind == "module" and scope.star):
                     return
                 if env.kind == "class" and name in scope.names and name not in scope.nonlocals:
-                    # A class local read before its assignment falls back to globals.
                     while env.parent is not None:
                         late |= env.late
                         env = env.parent
@@ -505,7 +496,6 @@ class Names(ast.NodeVisitor):
         failed = self.join(*self.throws)
         self.throws = [failed] if failed is not None else []
         if node.handlers:
-            # A typed handler might not catch the exception.
             if any(handler.type is None for handler in node.handlers):
                 self.throws.clear()
         paths = [self.fork(node.orelse, normal)]
@@ -567,7 +557,6 @@ def check_names(tree, data):
     scopes = {}
     module = Bindings("module", scopes)
     module.visit(tree)
-    # An explicit global store can supply a name to a separate function.
     for scope in scopes.values():
         module.names.update(scope.names & scope.globals)
     deferred = sys.version_info >= (3, 14) or any(

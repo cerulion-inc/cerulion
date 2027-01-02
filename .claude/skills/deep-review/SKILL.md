@@ -43,8 +43,8 @@ Launch **4 agents in parallel** (single message, 4 Agent tool calls):
 
 **Agent prompt guidelines for pass 1:**
 - Tell each agent to run `git diff` to see the changes
-- Include the project's code rules (from CLAUDE.md): no `.unwrap()` in lib code,
-  `dead_code = "deny"`, structured tracing fields, no `#[allow(clippy::...)]` suppressions
+- Check `Cargo.toml` workspace lints, disallowed APIs in `clippy.toml`, structured tracing fields, and
+  the `lint/rules.json` ratchets for untracked `allow` or `expect` suppressions. Run `./tools/scripts/verdict.sh --fast`.
 - Tell each agent which files changed and what the changes are about
 - Ask each agent to focus on its specialty: don't duplicate work across agents
 

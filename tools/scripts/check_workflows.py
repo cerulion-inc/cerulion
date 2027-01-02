@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Check GitHub workflow and composite action policy using parsed YAML."""
 
 import argparse
 import json
@@ -12,9 +11,6 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[2]
-# Psych otherwise decodes YAML 1.1 words like "on" and "off" as booleans.
-# Use GitHub's YAML spelling, and reject duplicate keys rather than silently
-# checking the last declaration. The restricted loader never constructs classes.
 YAML_TO_JSON = r"""
 class GitHubScalarScanner < Psych::ScalarScanner
   def tokenize(value)
@@ -101,6 +97,8 @@ STATUS_CALLS = {"always", "cancelled", "failure", "success"}
 CHANGES_GATE = re.compile(r"needs \. changes \. (?:result == 'success'|outputs \. [a-z_][a-z0-9_-]* == 'true')")
 GUARD_ECHO_TEXT = re.compile(r"[&|;`<>\\]|\$\(")
 BALANCED_ECHO_QUOTES = re.compile(r'''(?:[^'"\n]|'[^'\n]*'|"[^"\n]*")*''')
+ROUTING_LANE = re.compile(r"^([ \t]*)lane_routing\(\)[ \t]*\{[ \t]*\n(.*?)^\1\}", re.M | re.S)
+ROUTING_SELFTESTS = ("check_doc_oracle.py", "check_no_prose_comments.py")
 MISSING = object()
 
 
@@ -148,8 +146,6 @@ def default_shell(scope, fallback=MISSING):
 
 
 def top_level_conjuncts(tokens):
-    # An OR outside parentheses can let the entire condition pass without
-    # the changes gate. Ignore operators in strings, groups, and indexes.
     groups = []
     parts = []
     start = 0
@@ -191,8 +187,6 @@ def has_changes_guard(job, workflow):
             not isinstance(condition, str) or not ALWAYS.fullmatch(expression(condition))
         ):
             continue
-        # Require an executable guard at the start of the script. An env
-        # reference, an echo, or an exit buried after other logic is not proof.
         script = re.sub(r"\A[ \t\n]*(?:set -euo pipefail[ \t]*;?[ \t]*\n)?", "", script)
         sources = [r'\$\{\{\s*(?i:' + CHANGES_RESULT.pattern + r')\s*\}\}']
         env = ci_get(step, "env")
@@ -212,7 +206,6 @@ def has_changes_guard(job, workflow):
                 continue
             if match[1] is None:
                 return True
-            # Reject line continuations and open quotes that could swallow exit 1.
             echo = match[1].rstrip().removesuffix(">&2")
             if not GUARD_ECHO_TEXT.search(echo) and BALANCED_ECHO_QUOTES.fullmatch(echo):
                 return True
@@ -245,6 +238,18 @@ def inspect_steps(node, where, issues):
     if isinstance(steps, list):
         for index, step in enumerate(steps, 1):
             inspect_mapping(step, f"{where}.steps[{index}]", issues)
+
+
+def inspect_routing(job, where, issues):
+    commands = set()
+    for step in ci_get(job, "steps", []):
+        script = ci_get(step, "run")
+        if isinstance(script, str) and (match := ROUTING_LANE.search(script)):
+            commands.update(line.strip() for line in match[2].splitlines())
+    for script in ROUTING_SELFTESTS:
+        command = f"python3 -B tools/scripts/{script} --self-test"
+        if command not in commands:
+            issues.append(f"{where}: run {command} in lane_routing")
 
 
 def check(root):
@@ -294,6 +299,8 @@ def check(root):
                         or not isinstance(ci_get(job, "steps", []), list)):
                     print(f"check_workflows: {job_path}: invalid needs or steps", file=sys.stderr)
                     return 2
+                if name == "lint-gates":
+                    inspect_routing(job, job_path, issues)
                 if not any(need.lower() == "changes" for need in needs):
                     continue
                 condition = expression(str(ci_get(job, "if", "")))
@@ -301,9 +308,6 @@ def check(root):
                 calls = {name for name, arg in zip(tokens, tokens[1:]) if name in STATUS_CALLS and arg == "("}
                 if not calls:
                     continue
-                # Required aggregates must report failure rather than skip.
-                # Other single-need jobs may require a positive classifier
-                # result or output across the entire condition.
                 if "always" in calls:
                     guarded = ALWAYS.fullmatch(condition) and has_changes_guard(job, value)
                 else:
@@ -326,6 +330,10 @@ def self_test():
     sha = "a" * 40
     checkout = f"      - uses: actions/checkout@{sha}\n"
     clean = "jobs:\n  a:\n    steps:\n" + checkout + "        with: {persist-credentials: false}\n"
+    doc_test = "python3 -B tools/scripts/check_doc_oracle.py --self-test"
+    prose_test = "python3 -B tools/scripts/check_no_prose_comments.py --self-test"
+    routing = ("  lint-gates:\n    steps:\n      - run: |\n          lane_routing() {\n"
+               f"            {doc_test}\n            {prose_test}\n          }}\n          lane_routing\n")
     fan_in = """  sum:
     needs: [changes, a]
     if: ${{ always() }}
@@ -447,6 +455,13 @@ def self_test():
          1, "jobs.sum: fail the job"),
         ("fan-in step shell takes precedence", workflow_shell
          + valid_fan_in.replace("        run: |", "        SHELL: bash\n        run: |"), 0, "checked 1 workflow"),
+        ("routing self-tests", clean + routing, 0, "checked 1 workflow"),
+        ("missing doc self-test", clean + routing.replace(doc_test, ":"),
+         1, f"run {doc_test} in lane_routing"),
+        ("quoted prose self-test", clean + routing.replace(prose_test, f"echo '{prose_test}'"),
+         1, f"run {prose_test} in lane_routing"),
+        ("doc self-test outside routing", clean + routing.replace(doc_test, ":") + f"          {doc_test}\n",
+         1, f"run {doc_test} in lane_routing"),
         ("invalid YAML", "jobs: [\n", 2, "cannot parse YAML"),
         ("duplicate key", clean.replace("false}", "false, persist-credentials: true}"), 2, "duplicate key"),
         ("missing Ruby", clean, 2, "using Ruby"),
@@ -480,7 +495,7 @@ def self_test():
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description='Check GitHub Actions workflow policy')
     parser.add_argument("--repo", type=Path, default=ROOT)
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()

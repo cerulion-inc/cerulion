@@ -730,7 +730,7 @@ DegenerateQuaternion
 
 ## Replay-testing a policy
 
-[`examples/policy_replay/`](../crates/cerulion_py/examples/policy_replay/)
+[Policy replay example](../crates/cerulion_py/examples/policy_replay/)
 holds a helper and a pytest template that replay a recorded bag through a
 policy and assert its actions against the recorded ones. Copy both files next
 to your tests. `recorded_steps(bag, observation_topics, action_topic, *,

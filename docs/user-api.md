@@ -3450,7 +3450,7 @@ it takes three steps, not one:
 
 1. Drop the `.msg` file under `crates/native_ros2_messages/msg/<package>/<Name>.msg`.
 2. If the schema is **variable**, add a tier arm to
-   `crates/cerulion_core/src/codegen/generator/wire_impl.rs::variable_schema_max_slice_len`.
+   `crates/cerulion_codegen/src/generator/wire_impl.rs::variable_schema_max_slice_len`.
    This is mandatory, not conditional: the silent 128 MiB catch-all is reserved
    for user-defined schemas, and codegen **panics** on a variable schema from an
    in-repo package that has no arm. A brand-new package also needs an
@@ -3481,7 +3481,7 @@ for every other consumer edge the reason it keeps the queued path. The two add u
 consumer edge in the graph. It sits in the levels report because a fused hop is a level boundary
 the executor would not have to cross, so the chains read directly off the levels above them:
 
-```bash
+```console
 $ cd examples/perception && cerulion graph levels perception
 graph: perception  prefix: percep
 levels source: derived (trigger-aware Kahn levelization)
@@ -3500,7 +3500,7 @@ chains: 1 fusable, 2 hop(s), 0 of 2 consumer edge(s) queued
 
 An edge that keeps the queued path says why, edge by edge:
 
-```bash
+```console
 $ cd examples/go2 && cerulion graph levels teleop
 graph: teleop  prefix: go2
 levels source: derived (trigger-aware Kahn levelization)
@@ -3549,15 +3549,17 @@ differently, because an unpartitioned graph derives a partition by default on Un
 the run directory's `run.json`:
 
 ```json
-"chains": {
-  "fusable_chains": 1,
-  "fusable_hops": 2,
-  "consumer_edges": 4,
-  "longest_chain_nodes": 3,
-  "queued_by_reason": [{ "reason": "fan-out", "edges": 2 }],
-  "chains": [{ "nodes": ["cam", "rect", "det"],
-               "topics": ["/percep/cam/out", "/percep/rect/out"],
-               "head_level": 0 }]
+{
+  "chains": {
+    "fusable_chains": 1,
+    "fusable_hops": 2,
+    "consumer_edges": 4,
+    "longest_chain_nodes": 3,
+    "queued_by_reason": [{ "reason": "fan-out", "edges": 2 }],
+    "chains": [{ "nodes": ["cam", "rect", "det"],
+                 "topics": ["/percep/cam/out", "/percep/rect/out"],
+                 "head_level": 0 }]
+  }
 }
 ```
 
@@ -4516,7 +4518,7 @@ Read by `cerulion ros2 run` / `ros2 launch` and by `graph run` for a graph's
 | `CERULION_RMW_RESUME_PREROLL` | Pre-roll in seconds for a ROS time target without a usable anchor. Defaults to 15. |
 | `CERULION_RMW_ADOPT_TAKE` | Read by `rmw_cerulion` in the ROS 2 CHILD: `1` arms adopt-take for every subscription whose type is forgeable: a plain take serves the shared-memory bytes IN PLACE and the application's own `free()` of each sequence releases the sample. `0`/unset disarms; any other value warns once and disarms. A `cerulion`-staged ROS 2 child never has it set: `cerulion ros2 run|launch --adopt-take` REFUSES (exit 69, because the `ros2` CLI closes the inherited descriptor the hook rides), and setting this variable yourself on those verbs is refused too (exit 2) rather than honoured as a request nothing validated. Set it on a node you launch DIRECTLY, with the hook preloaded. Armed but with the hook inactive in the process, adopt-take stays OFF with one warn, never a silent copy behind a flag that promised adoption. |
 | `CERULION_RMW_ADOPT_TAKE_BUDGET` | Read by `rmw_cerulion` in the ROS 2 CHILD: a positive integer capping how many samples ONE subscription may hold adopted at once (each adopted take holds its sample until the application frees the forged pointers). Unset uses the built-in borrow budget; a value that is not a positive integer (or not valid UTF-8) warns and uses the default (once per subscription that reads it, not once per process: creates are rare and each is its own report). Raising it past the topic's provisioned borrow capacity does not raise that capacity, and a take beyond it is a REFUSAL, not a copy: `rmw_take` returns success with `taken = false`, the frame stays queued (nothing is consumed and nothing is delivered), and the refusal is counted and reported. It self-heals (freeing any one adopted message lets the next take succeed), so a caller that holds messages faster than it frees them sees empty takes rather than degraded ones. |
-| `CERULION_HEAPHOOK_DEBUG` | When truthy (set, non-empty, not `0`), `libcerulion_heaphook.so` writes a one-line load breadcrumb to stderr naming its ABI version and whether it won `malloc` resolution (`cerulion heap hook loaded: abi vN won_malloc=1`). Diagnostic only: a stock ROS 2 process installs no `tracing` subscriber, so this raw line is how you confirm the preloaded hook actually loaded. The load breadcrumb is off by default; a real allocator loss always warns, including with debug disabled. |
+| `CERULION_HEAPHOOK_DEBUG` | When truthy (set, non-empty, not `0`), `libcerulion_heaphook.so` writes a one-line load breadcrumb to stderr naming its ABI version and whether it won `malloc` resolution (**cerulion heap hook loaded: abi vN won_malloc=1**). Diagnostic only: a stock ROS 2 process installs no `tracing` subscriber, so this raw line is how you confirm the preloaded hook actually loaded. The load breadcrumb is off by default; a real allocator loss always warns, including with debug disabled. |
 
 The winner check follows the loaded `malloc` definition. A non-PIE Python
 interpreter, including Python 3.8 on Ubuntu 20.04 and Python 3.12 in ROS 2 Jazzy,
@@ -4858,7 +4860,7 @@ refusals. The verbs are additive: the protocol version stays 1, and a daemon
 without them answers `unknown_verb`.
 
 Every engine writer of a workspace file holds that same lock across its
-check-and-write: `cerulion node create/delete/modify`, `node stage`,
+check-and-write: `cerulion node create`, `cerulion node delete`, `cerulion node modify`, `node stage`,
 `graph create`, `graph partition`, `graph run`'s auto-partition persist,
 `ros2 attach`'s consent batch, `ros2 migrate --write`'s write batch,
 `schema create/delete`, and every WSD mutation.

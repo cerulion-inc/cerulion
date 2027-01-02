@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Exercise the workspace compiler and dependency bans with negative fixtures."""
 
 import argparse
 import json
@@ -38,11 +37,11 @@ OFFLINE = {"CARGO_NET_OFFLINE": "true", "CARGO_TERM_COLOR": "never"}
 
 
 class CannotRun(Exception):
-    """A required tool or policy input is unavailable."""
+    pass
 
 
 class PolicyFailure(Exception):
-    """A readable policy no longer enforces a required ban."""
+    pass
 
 
 def run(cwd, command, env=None):
@@ -115,7 +114,6 @@ def lint_policy(data):
 
 
 def mutated_deny(source):
-    # Work from the TOML object, then change only the matching wrapper array.
     data = loads(source)
     config = data.get("bans", {})
     deny = config.get("deny", []) if isinstance(config, dict) else []
@@ -157,7 +155,6 @@ def check(clippy_path, workspace_path, deny_config, env=None):
     for tool in ("cargo", "cargo-clippy", "cargo-deny"):
         if not shutil.which(tool, path=env.get("PATH", os.defpath)):
             raise CannotRun(f"{tool} is missing; install it for the pinned toolchain")
-    # A rustup shim can resolve on PATH without its component being installed.
     cargo = Path(shutil.which("cargo", path=env.get("PATH", os.defpath)))
     rustup = cargo.with_name("rustup")
     if rustup.exists() and os.path.samefile(cargo, rustup):
@@ -275,7 +272,7 @@ def self_test():
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description='Verify Clippy bans with isolated Rust fixtures')
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--clippy-config", type=Path, default=ROOT / "clippy.toml",
                         help=argparse.SUPPRESS)

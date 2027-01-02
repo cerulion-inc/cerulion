@@ -636,9 +636,6 @@ fn try_parse_macro_node(source: &str, node_type: &str) -> CliResult<Option<NodeM
         }
     }
 
-    // An explicit policy wins over inference from a single trigger field.
-    // Without an explicit policy, multiple triggers stay unresolved here and
-    // the compiler diagnoses them when it expands the macro.
     let policy = macro_attr.and_then(macro_attr_to_policy).or_else(|| {
         if multiple_triggers {
             None
@@ -2651,8 +2648,6 @@ mod tests {
                 Some(MacroPolicy::Period { period_ms: 1_234 }),
             ),
             ("external", plain, Some(MacroPolicy::External)),
-            // Explicit sync stays in the metadata even with one trigger. The
-            // runtime may degrade it to a data trigger during graph build.
             (
                 "sync_window_ms = 25",
                 one_trigger,
@@ -2680,8 +2675,6 @@ mod tests {
                     input_name: "event".into(),
                 }),
             ),
-            // The CLI leaves incomplete declarations unresolved. The macro
-            // diagnoses them if the author tries to compile the node.
             ("", plain, None),
             ("", two_triggers, None),
         ] {

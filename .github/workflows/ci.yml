@@ -620,6 +620,8 @@ jobs:
 
             python3 -B tools/scripts/leak_scan.py --self-test
             python3 -B tools/scripts/check_debt_ratchet.py --self-test
+            python3 -B tools/scripts/check_doc_oracle.py --self-test
+            python3 -B tools/scripts/check_no_prose_comments.py --self-test
             python3 -B tools/scripts/check_python_hygiene.py --self-test
             python3 -B tools/scripts/verdict.py --contract-selftest
 

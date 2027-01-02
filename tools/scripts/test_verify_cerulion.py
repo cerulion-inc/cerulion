@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Exercise verifier cleanup through real subprocesses."""
 import inspect
 import os
 import signal
@@ -192,8 +191,6 @@ class ProcessCleanupTest(unittest.TestCase):
                             child.wait(timeout=10)
                 self.assert_stopped(int(marker.read_text()))
 
-        # Once the first census finds a member, losing the next census must
-        # still stop the group. The child ignores TERM to require the fallback.
         marker.unlink()
         probe = textwrap.dedent("""
             import subprocess, sys

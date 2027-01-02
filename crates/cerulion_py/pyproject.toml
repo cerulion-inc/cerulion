@@ -58,6 +58,5 @@ select = ["E9", "F63", "F7", "F82", "E722", "B006"]
 [tool.pyright]
 pythonVersion = "3.10"
 typeCheckingMode = "strict"
-# These modules pass strict checking without a built native extension.
 include = ["python/cerulion/_events.py", "python/cerulion/_version.py"]
 exclude = ["**/harness/measured", "**/harness/provenance"]

@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Check maintained Python syntax, names, default arguments, and package exports."""
 
 import argparse
 import ast
@@ -84,7 +83,6 @@ def runtime_exports(module, body=None):
             if len(node.args) == 1 and not node.keywords:
                 return evaluate(node.args[0], seen)
         if isinstance(node, ast.IfExp):
-            # The stub covers both the pure Python and native wheel surfaces.
             return evaluate(node.body, seen) | evaluate(node.orelse, seen)
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
             return evaluate(node.left, seen) | evaluate(node.right, seen)
@@ -426,7 +424,7 @@ def self_test():
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description='Check Python source hygiene')
     parser.add_argument("--require-external-tools", action="store_true")
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--root", type=Path, default=ROOT, help=argparse.SUPPRESS)
