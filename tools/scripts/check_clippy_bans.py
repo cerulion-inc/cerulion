@@ -271,7 +271,7 @@ def self_test():
     return 0
 
 
-def main():
+def build_parser():
     parser = argparse.ArgumentParser(description='Verify Clippy bans with isolated Rust fixtures')
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--clippy-config", type=Path, default=ROOT / "clippy.toml",
@@ -279,6 +279,11 @@ def main():
     parser.add_argument("--workspace-config", type=Path, default=ROOT / "Cargo.toml",
                         help=argparse.SUPPRESS)
     parser.add_argument("--deny-config", type=Path, default=ROOT / DENY, help=argparse.SUPPRESS)
+    return parser
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
     try:
         return self_test() if args.self_test else check(args.clippy_config, args.workspace_config, args.deny_config)

@@ -343,8 +343,7 @@ pub const BANNED: &[BannedSymbol] = &[
 /// contract-invalid states UNREPRESENTABLE — they fail the build, not a
 /// runtime test:
 ///
-/// 1. **Every row is a strict two-segment tail.** The matcher
-///    ([`match_deny`] / [`match_warn`]) only ever compares a 2-segment
+/// 1. **Every row is a strict two-segment tail.** The matcher compares a 2-segment
 ///    `tail`, so a row with a different `segments.len()` could never match
 ///    (silently dead). Asserting `== 2` makes a mis-sized row a build error.
 /// 2. **No IO-class row is a `Deny`.** IO-class severity is owned by
@@ -388,8 +387,7 @@ const _: () = {
 
 /// Look up the banned-symbol row whose **strict last-two** segments match
 /// `tail` (a slice of the callee path's segment idents). Returns the first
-/// matching `Deny` row if any (those drive compile errors); a caller wanting
-/// warn-class rows should iterate [`BANNED`] directly or call [`match_warn`].
+/// matching `Deny` row if any (those drive compile errors).
 ///
 /// `tail` must be the LAST segments of the callee path (the matcher in
 /// `impl_macro.rs` slices off the last two). A row matches only when its
@@ -400,16 +398,7 @@ pub fn match_deny(tail: &[String]) -> Option<&'static BannedSymbol> {
     })
 }
 
-/// Look up the warn-class row matching `tail`, if any. Provided for the
-/// deferred core half (which will re-walk node source at the CLI and surface
-/// warn-class hits at graph load); the macro half does NOT call this — it emits
-/// deny errors only (see module docs).
-///
-/// `#[allow(dead_code)]`: exercised by this module's unit tests and reserved
-/// for the deferred core half. It is the warn-side twin of
-/// [`match_deny`] and stays here so the matching recipe lives in ONE place for
-/// both halves; the macro half intentionally does not call it.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn match_warn(tail: &[String]) -> Option<&'static BannedSymbol> {
     BANNED.iter().find(|sym| {
         sym.class == LintClass::Warn

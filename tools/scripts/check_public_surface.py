@@ -167,6 +167,11 @@ def in_docs_set(rel):
 
 
 
+RUST_BOUNDARY = re.compile(r"""//|/\*|["']|b(?=[r"])|r(?=[#"])""")
+RUST_RAW_OPEN = re.compile(r'b?r(#*)"')
+RUST_BLANK = re.compile(r"[^\n]")
+
+
 def lex_rust(src, keep_strings=False):
     n = len(src)
     out = list(src)
@@ -175,16 +180,13 @@ def lex_rust(src, keep_strings=False):
     line = 1
 
     def blank(a, b):
-        for k in range(a, b):
-            if out[k] != "\n":
-                out[k] = " "
+        out[a:b] = RUST_BLANK.sub(" ", src[a:b])
 
-    while i < n:
+    while match := RUST_BOUNDARY.search(src, i):
+        start = match.start()
+        line += src.count("\n", i, start)
+        i = start
         c = src[i]
-        if c == "\n":
-            line += 1
-            i += 1
-            continue
         if src.startswith("//", i):
             j = src.find("\n", i)
             j = n if j < 0 else j
@@ -207,7 +209,7 @@ def lex_rust(src, keep_strings=False):
             blank(i, j)
             i = j
             continue
-        m = re.match(r'b?r(#*)"', src[i:i + 8])
+        m = RUST_RAW_OPEN.match(src, i, i + 8)
         if m:
             hashes = m.group(1)
             start = i + len(m.group(0))
@@ -766,6 +768,8 @@ def snippet(text):
 
 
 def dash_surface(rel, txt):
+    if not DASH_RE.search(txt):
+        return 0, []
     hits = []
     if rel.endswith(".rs"):
         _code, literals = lex_rust(txt)
@@ -920,24 +924,29 @@ def legal_name_findings(root, files, canonical):
     return findings, mentions
 
 
-def check_shipped_text(root, files, phrases, ledger):
+def check_shipped_text(root, files, phrases, ledger, dash_counts=None):
     findings = []
-    phrase_res = [(p, re.compile(re.escape(p), re.I)) for p in phrases]
+    phrase_res = [(p, re.compile(re.escape(p), re.I), p.lower() if p.isascii() else None) for p in phrases]
     for f in shipped_files(files):
         txt = read_text(root, f)
         if txt is None:
             continue
         n, hits = dash_surface(f, txt)
+        if n and dash_counts is not None:
+            dash_counts[f] = n
         known = ledger.get(f, 0)
         if n > known:
             first = hits[known] if known < len(hits) else hits[-1]
             findings.append(Finding("shipped-text", f, first[0], "typographic dash in shipped text (%d in the file, ledger allows %d): `%s`" % (n, known, first[1])))
-        if f != "CHANGELOG.md":
+        if f != "CHANGELOG.md" and "CER-" in txt:
             for m in TRACKER_RE.finditer(txt):
                 findings.append(Finding("shipped-text", f, line_of(txt, m.start()), "tracker id `%s` in shipped text (only CHANGELOG.md may carry one)" % m.group(0)))
         for m in TODO_OWNER_RE.finditer(txt):
             findings.append(Finding("shipped-text", f, line_of(txt, m.start()), "`%s(%s)` names an owner; a shipped TODO carries a reason, not a person" % (m.group(1), m.group(2))))
-        for phrase, rx in phrase_res:
+        folded = txt.casefold().replace("\u0131", "i").replace("i\u0307", "i")
+        for phrase, rx, ascii_key in phrase_res:
+            if ascii_key is not None and ascii_key not in folded:
+                continue
             for m in rx.finditer(txt):
                 findings.append(Finding("shipped-text", f, line_of(txt, m.start()), "`%s` is a claim the README contradicts (listed in %s)" % (phrase, PHRASES_FILE)))
         if f.endswith(".md"):
@@ -1147,9 +1156,11 @@ def workstate_live_hits(root, files, patterns, allow):
     return scanned, live, mode
 
 
-def check_workstate(root, files, patterns, ledger, allow):
+def check_workstate(root, files, patterns, ledger, allow, word_counts=None):
     findings, notes = [], []
     scanned, live, _mode = workstate_live_hits(root, files, patterns, allow)
+    if word_counts is not None:
+        word_counts.update({(path, key): len(lines) for path, keys in live.items() for key, lines in keys.items()})
     fired = set()
     scanned_set = set(scanned)
     for path in sorted(set(live) | {p for p, _ in ledger}):
@@ -1311,7 +1322,7 @@ def literal_rewrite_shape(src):
 
 
 
-def run_tree(root, out=sys.stdout):
+def run_tree(root, out=sys.stdout, *, dash_counts=None, word_counts=None):
     _text_cache.clear()
     root = os.path.abspath(root)
     files = tracked_files(root)
@@ -1329,9 +1340,9 @@ def run_tree(root, out=sys.stdout):
     findings.extend(f2)
     findings.extend(check_unreferenced_media(root, files))
     findings.extend(check_bench_citation(root, files))
-    f5, legal_tail = check_shipped_text(root, files, phrases, ledger)
+    f5, legal_tail = check_shipped_text(root, files, phrases, ledger, dash_counts)
     findings.extend(f5)
-    f6, n6 = check_workstate(root, files, patterns, ws_ledger, allow)
+    f6, n6 = check_workstate(root, files, patterns, ws_ledger, allow, word_counts)
     findings.extend(f6)
     notes.extend(n6)
     findings.extend(check_numbers(root, files))

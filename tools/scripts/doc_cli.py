@@ -1,4 +1,10 @@
+import argparse
+import ast
+from contextlib import redirect_stderr, redirect_stdout
+import importlib.util
+import io
 import re
+import sys
 from dataclasses import dataclass, field
 
 from source_lexers import rust_lex
@@ -227,6 +233,22 @@ def ros2_flags(root, ros2):
         node.forwarded_after = 2
 
 
+def cargo_subcommand_args(args):
+    switches = {"--locked", "--offline", "--frozen", "--quiet", "--verbose"}
+    with_value = {"--color", "--manifest-path", "--config", "-C", "-Z"}
+    i = 0
+    while i < len(args):
+        word = args[i]
+        flag, equal, _ = word.partition("=")
+        if flag in with_value:
+            i += 1 if equal else 2
+        elif (word.startswith(("+", "-Z", "-C")) or word in switches or re.fullmatch(r"-[qv]+", word)):
+            i += 1
+        else:
+            break
+    return args[i:]
+
+
 def cli_error(root, args):
     node, global_flags, path = root, dict(root.global_flags), ["cerulion"]
     help_verb = args[:1] == ["help"]
@@ -257,3 +279,61 @@ def cli_error(root, args):
         else:
             positionals += 1
     return None
+
+
+def python_parser(root, relative, *, required=False):
+    path = root / relative
+    tree = ast.parse(path.read_bytes(), filename=str(relative))
+    uses_argparse = any(
+        isinstance(node, ast.ImportFrom) and node.module == "argparse"
+        or isinstance(node, ast.Import) and any(alias.name == "argparse" for alias in node.names)
+        for node in tree.body
+    )
+    if not required and not uses_argparse:
+        return None
+    name = "_doc_oracle_" + path.stem
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ValueError(f"{relative}: cannot import the argument parser")
+    module = importlib.util.module_from_spec(spec)
+    before = sys.path[:]
+    try:
+        sys.path.insert(0, str(path.parent))
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+        builder = getattr(module, "build_parser", None)
+        if not callable(builder):
+            raise ValueError(f"{relative}: expose the argparse factory as build_parser()")
+        return builder()
+    finally:
+        sys.modules.pop(name, None)
+        sys.path[:] = before
+
+
+def python_error(parser, args):
+    if parser is None:
+        return None
+    message = None
+
+    class InvalidArguments(Exception):
+        pass
+
+    def invalid(detail):
+        raise InvalidArguments(detail)
+
+    pending = [parser]
+    while pending:
+        current = pending.pop()
+        current.error = invalid
+        for action in current._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                pending.extend(action.choices.values())
+    with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+        try:
+            parser.parse_args(args)
+        except InvalidArguments as exc:
+            message = str(exc)
+        except SystemExit as exc:
+            if exc.code:
+                message = f"argument parser exited {exc.code}"
+    return message

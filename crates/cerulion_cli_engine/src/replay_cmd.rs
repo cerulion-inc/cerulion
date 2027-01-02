@@ -1846,13 +1846,12 @@ pub fn run_replay(bag: &Path, opts: ReplayOptions) -> Result<ReplayOutcome, Repl
     // fill has nothing to fill. It still fires for an older bag, recorded
     // from a graph file with no `prefix:` line, which replays only on a host
     // whose hostname matches the recorder's — re-record to fix.
-    let mut config =
-        cerulion_core::graph::parse_recorded_graph(graph_yaml, &bag.display().to_string())
-            .map_err(|e| ReplayError::BagInvalidAttachment {
-                name: GRAPH_ATTACHMENT.to_string(),
-                reason: describe_graph_attachment_parse_failure(&e.to_string()),
-            })?;
-    cerulion_core::graph::validate_graph(&config).map_err(|e| {
+    let config = cerulion_core::graph::parse_recorded_graph(graph_yaml, &bag.display().to_string())
+        .map_err(|e| ReplayError::BagInvalidAttachment {
+            name: GRAPH_ATTACHMENT.to_string(),
+            reason: describe_graph_attachment_parse_failure(&e.to_string()),
+        })?;
+    let config = cerulion_core::graph::validate_graph_config(config).map_err(|e| {
         ReplayError::BagInvalidAttachment {
             name: GRAPH_ATTACHMENT.to_string(),
             reason: format!("graph failed validation: {e}"),
@@ -1865,6 +1864,7 @@ pub fn run_replay(bag: &Path, opts: ReplayOptions) -> Result<ReplayOutcome, Repl
     // same split `graph run` performs) with ONE warn naming them: never a
     // BagGraphMismatch, never a respawn. Their recorded topics classify like
     // any other unmodelled channel.
+    let mut config = config.into_inner();
     let ros2_entries_skipped: Vec<String> =
         config.take_ros2_nodes().into_iter().map(|n| n.id).collect();
     if !ros2_entries_skipped.is_empty() {

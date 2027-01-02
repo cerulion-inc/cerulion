@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import ast
+from bisect import bisect_left
 from collections import Counter
 from functools import cache
 import io
@@ -18,6 +19,7 @@ from source_lexers import ShellLexer, line_resolver, rust_lex, shell_comments, t
 
 ROOT = Path(__file__).resolve().parents[2]
 BASELINE = "lint/baselines/prose_comments.json"
+SCOPE_VERSION = 2
 EXCLUDED = (
     "Cargo.lock",
     "crates/cerulion_py/Cargo.lock",
@@ -43,7 +45,6 @@ DIRECTIVES = {
     "Pyright and Ruff": (("python",), rf"pyright:\s*{PYRIGHT_IGNORE}\s+#\s*{NOQA}"),
     "Ruff and Black formatters": (("python",), r"fmt:\s*(?:off|on)"),
     "rustfmt": (("rust",), r"rustfmt::skip"),
-    "allocation gate": (("rust",), r"hot-path-alloc-(?:ok-fn|known|ok):\s*\S[^\r\n]*"),
     "added-lines gate": ((), r"dash-ok"),
 }
 MACHINE_COMMENTS = {
@@ -66,7 +67,16 @@ def git_files(root):
     )).split("\0")) - {""}
 
 
-def kind(path):
+ALLOC_MARKER = re.compile(r"hot-path-alloc-(?:ok-fn|known|ok):[ \t]*[^ \t\r\n][^\r\n]*")
+SAFETY_REASON = re.compile(r"(?:^|[.!?] )SAFETY:[ \t]+\S")
+SAFETY_WINDOW = 14
+ITEM_SCOPE = frozenset(("mod", "impl", "trait", "struct", "enum", "union", "extern", "macro"))
+DELIMITERS = {"(": ")", "[": "]", "{": "}"}
+STATEMENT_SCOPE = {"fn_body", "other"}
+PREFIX_KEYWORDS = {"if", "while", "return", "break", "yield", "match", "else", "in"}
+
+
+def kind(path, *, legacy=False):
     if path in EXCLUDED[:2] or re.fullmatch(r"examples/.+/Cargo\.lock", path):
         return None
     if path.startswith(EXCLUDED[3:5]) or Path(path).name == "vendored_bindings.rs":
@@ -76,8 +86,10 @@ def kind(path):
     if suffix in (".rs", ".py", ".pyi", ".sh", ".bash", ".toml"):
         return {".rs": "rust", ".py": "python", ".pyi": "python", ".sh": "shell",
                 ".bash": "shell", ".toml": "toml"}[suffix]
-    if (suffix in (".yml", ".yaml") and path.startswith(".github/workflows/")
-            or name in ("action.yml", "action.yaml") and path.startswith(".github/actions/")):
+    if suffix in (".yml", ".yaml") and (
+        not legacy or path.startswith(".github/workflows/")
+        or name in ("action.yml", "action.yaml") and path.startswith(".github/actions/")
+    ):
         return "yaml"
     if name == "Dockerfile" or name.startswith("Dockerfile.") or name.endswith(".Dockerfile"):
         return "docker"
@@ -141,24 +153,85 @@ def has_doc_attribute(words, first):
     return False
 
 
-def rust_findings(source):
-    lexemes = list(rust_lex(source))
-    tokens = [(raw, pos) for tag, raw, pos in lexemes if tag != "comment"]
-    has_unsafe = any(raw == "unsafe" and (pos < 2 or source[pos - 2:pos] != "r#")
-                     for raw, pos in tokens)
+def rust_findings(path, source, *, legacy=False):
+    tokens, comments = [], []
+    stack = []
+    closing, scope, pending_scope, angles = None, "mod", None, 0
+    enum_value = pending_unsafe = inside_unsafe = False
+    unsafe_positions = []
+    third, second, previous = "", "", ""
+    for tag, raw, pos in rust_lex(source):
+        if tag == "comment":
+            comments.append((raw, pos, scope in STATEMENT_SCOPE, inside_unsafe))
+            continue
+        tokens.append((raw, pos))
+        if tag == "token":
+            item_level = closing in (None, "}") and scope != "macro"
+            if raw == "unsafe" and source[max(0, pos - 2):pos] != "r#":
+                unsafe_positions.append(pos)
+                pending_unsafe = True
+            elif item_level and not angles:
+                if raw in ("(", "<") and second == "fn" and previous.isidentifier():
+                    pending_scope = "fn_body"
+                elif raw in ITEM_SCOPE and not pending_scope and source[max(0, pos - 2):pos] != "r#":
+                    pending_scope = raw
+            if raw in DELIMITERS:
+                macro = (scope == "macro" or
+                         previous == "!" and second.isidentifier() and second not in PREFIX_KEYWORDS or
+                         third == "macro_rules" and second == "!" and previous.isidentifier())
+                inner = scope
+                if macro:
+                    inner = "macro"
+                elif raw == "(" and pending_scope == "struct" and not angles:
+                    inner = "struct"
+                elif raw == "{":
+                    if pending_scope and not angles:
+                        inner = pending_scope
+                    elif scope == "enum" and not enum_value and closing == "}":
+                        inner = "struct"
+                    else:
+                        inner = "other"
+                keep_header = raw != "{" or angles or macro
+                stack.append((closing, scope, pending_scope if keep_header else None, angles, enum_value,
+                              pending_unsafe if keep_header else False, inside_unsafe))
+                closing, scope, pending_scope, angles = DELIMITERS[raw], inner, None, 0
+                inside_unsafe = inside_unsafe or raw == "{" and pending_unsafe
+                enum_value = pending_unsafe = False
+            elif raw == closing:
+                closing, scope, pending_scope, angles, enum_value, pending_unsafe, inside_unsafe = stack.pop()
+            elif raw == "<" and pending_scope:
+                angles += 1
+            elif raw == ">" and angles and previous != "-":
+                angles -= 1
+            elif item_level and not angles:
+                if raw in (";", "="):
+                    pending_scope, pending_unsafe = None, False
+                if scope == "enum" and raw in ("=", ","):
+                    enum_value = raw == "="
+        third, second, previous = second, previous, raw
     line = line_resolver(source)
-    if source.startswith("#!") and [raw for raw, _ in tokens[:3]] != ["#", "!", "["]:
-        yield 1, "remove the Rust shebang"
-    for tag, raw, pos in lexemes:
-        if tag != "comment":
-            continue
-        if raw.startswith("//!") or (raw.startswith("///") and not raw.startswith("////")):
-            continue
-        lineno = line(pos)
-        if not machine_comment(raw, "rust", header=(source, pos, lineno)) and not (
-                has_unsafe and comment_body(raw).startswith("SAFETY:")):
-            yield lineno, "remove the Rust prose comment"
     words = [raw for raw, _ in tokens]
+    if source.startswith("#!") and words[:3] != ["#", "!", "["]:
+        yield 1, "remove the Rust shebang"
+    for raw, pos, block, inside_unsafe in comments:
+        lineno = line(pos)
+        if raw.startswith("//!") or (raw.startswith("///") and not raw.startswith("////")):
+            if block and not legacy:
+                yield lineno, "move the Rust doc comment outside the statement block"
+            continue
+        body = comment_body(raw)
+        if ALLOC_MARKER.fullmatch(body) and (legacy or raw.startswith("//") and path.startswith("crates/")):
+            continue
+        if legacy and body.startswith("SAFETY:") and unsafe_positions:
+            continue
+        if not legacy and SAFETY_REASON.search(body):
+            i = bisect_left(unsafe_positions, pos)
+            same_line = i > 0 and line(unsafe_positions[i - 1]) == lineno
+            nearby = i < len(unsafe_positions) and line(unsafe_positions[i]) <= lineno + SAFETY_WINDOW
+            if inside_unsafe or same_line or nearby:
+                continue
+        if not machine_comment(raw, "rust", header=(source, pos, lineno)):
+            yield lineno, "remove the Rust prose comment"
     for i, (word, pos) in enumerate(tokens):
         if word == "#" and not (pos == 0 and source.startswith("#!") and words[:3] != ["#", "!", "["]):
             opening = i + 1 + (words[i + 1:i + 2] == ["!"])
@@ -267,8 +340,8 @@ def docker_findings(source):
                     i += 1
 
 
-def findings(path, data):
-    language = kind(path)
+def findings(path, data, *, legacy=False):
+    language = kind(path, legacy=legacy)
     if language is None or language == "maybe shell" and not SHEBANG.match(os.fsdecode(data.split(b"\n", 1)[0])):
         return []
     if language == "python":
@@ -276,7 +349,7 @@ def findings(path, data):
         return sorted(python_findings(path, data.decode(encoding)))
     source = data.decode("utf-8")
     if language == "rust":
-        return sorted(rust_findings(source))
+        return sorted(rust_findings(path, source, legacy=legacy))
     if language == "docker":
         return sorted(docker_findings(source))
     line = line_resolver(source)
@@ -350,6 +423,18 @@ def self_test():
         ("src/lib.rs", "// leak-scan: allow host-field short\n"),
         ("src/lib.rs", "#!/bin/sh\n"), ("src/lib.rs", '// SAFETY: dead\nlet s = "unsafe";\n'),
         ("src/lib.rs", '// SAFETY: dead\nlet r#unsafe = 1;\n'),
+        ("crates/sample/src/lib.rs", "// SAFETY: unrelated\nfn plain() {}\n" + "\n" * 24 + "unsafe fn f() {}\n"),
+        ("src/lib.rs", "// hot-path-alloc-ok: outside the crate scope\n"),
+        ("test.py", "# hot-path-alloc-ok: wrong language\n"),
+        ("crates/sample/src/lib.rs", "// hot-path-alloc-known: \n"),
+        ("src/lib.rs", "pub fn f() { /// bad prose\n let _ = 1; }\n"),
+        ("src/lib.rs", "fn f<T>() where T: From<fn() -> u8> { //! bad prose\n let _ = 1; }\n"),
+        ("src/lib.rs", "fn f() { quote! { /// docs\n struct S; }; //! bad prose\n let _ = 1; }\n"),
+        ("src/lib.rs", "fn f() { if !{ /// bad prose\n false } {} }\n"),
+        ("src/lib.rs", "enum E { A = { /// bad prose\n 1 } }\n"),
+        ("src/lib.rs", "fn f() {\n    if true {\n        /// ignored prose\n        f();\n    }\n}\n"),
+        ("src/lib.rs", "const C: i32 = {\n    /// ignored prose\n    0\n};\n"),
+        ("examples/foo/graph.yaml", "# example prose\nnodes: []\n"),
         ("test.py", "# prose\n"), ("test.py", '"prose"\n'), ("test.py", 'f"prose {x}"\n'),
         ("test.py", "# noqa: this is completely fake prose\n"),
         ("test.py", "# noqa: F821 because I want to write prose here\n"),
@@ -389,6 +474,16 @@ def self_test():
         ("Dockerfile", "RUN <<-'EOF'\n\techo hi # prose\n\tEOF\n"),
         ("Dockerfile", 'RUN <<"EOF"\necho hi # prose\nEOF\n'),
     ]
+    rust_items = (
+        "pub enum Sample { Variant { /// doc\n field: u8 } }",
+        "macro_rules! make_item { () => { /// doc\n pub struct Generated; }; }",
+        "fn f() { quote! { /// doc\n pub struct Generated; }; }",
+        "fn q() { quote!([ { /// doc\n pub struct Generated; } ]); }",
+        "pub struct S<const N: usize = 1> { /// doc\n pub x: u8 }",
+        "pub struct W<T> where T: From<fn()> { /// doc\n pub x: T }",
+        "pub trait Convert<T> where T: From<fn() -> Vec<u8>> { /// doc\n fn convert(); }",
+        "pub fn g() { enum Local { Named { /// doc\n x: u8 } } }",
+    )
     yaml_cases = (
         ("- run: |\n  echo hi\n  # prose\n  env:\n    FOO: bar # prose\n", (3, 5)),
         ("run: |\n    echo hi\n  # prose\n", (3,)),
@@ -409,6 +504,16 @@ def self_test():
                    "print(x)  # noqa: F821\nx = 1  # type: ignore[assignment, attr-defined]\n"
                    "print(y)  # pyright: ignore[reportUndefinedVariable]  # noqa: F821\n# fmt: on\n",
         "crates/cerulion_py/python/sample.py": '"""API."""\ndef api():\n    """API."""\n',
+        "crates/sample/src/lib.rs": (
+            "struct Node;\nunsafe impl Send for Node {\n" + "\n" * 12
+            + "// SAFETY: no fields are shared\n}\n"
+            "fn call() {\n// SAFETY: the pointer is valid\n" + "\n" * 12
+            + "unsafe { step() }\n}\n"
+            "fn close() {\n// The caller owns the descriptor. SAFETY: it has not been closed.\n"
+            "unsafe { close_fd() }\n}\n"
+            "fn sample() { let x = Vec::<u8>::new(); } // hot-path-alloc-ok: runs at startup\n"
+            "mod nested {\n/// API declaration\npub fn f() {}\n}\n"
+        ),
         "api.pyi": '"""API."""\ndef api() -> int: ...\n',
         "script": '#!/usr/bin/env bash\n# shellcheck disable=SC2086\necho \'#\' \\# $\'#\' "${x#p}"\n'
                   '# shellcheck source=/dev/null shell=bash\n'
@@ -419,6 +524,7 @@ def self_test():
         "Cargo.toml": 'key = "# literal"\nother = """a\n# text\n"""\n',
         "Dockerfile": "# syntax=docker/dockerfile:1\nRUN echo '# safe'\nRUN <<-'EOF'\n\techo '# safe'\n\tEOF\n",
         "harness/measured/test.py": "# ignored\n",
+        "harness/provenance/test.yaml": "# ignored\n",
     }
     with tempfile.TemporaryDirectory(prefix="prose-", dir="/tmp") as directory:
         root = Path(directory)
@@ -442,6 +548,10 @@ def self_test():
                 raise AssertionError(f"{path}: expected exit {code}, got {run.returncode}\n{run.stdout}{run.stderr}")
 
         expect(0)
+        for source in rust_items:
+            put("src/lib.rs", source + "\n")
+            expect(0)
+        put("src/lib.rs", clean["src/lib.rs"])
         for path, source in fixtures:
             target = put(path, source)
             expect(1, path)
@@ -458,14 +568,20 @@ def self_test():
     from check_debt_ratchet import self_test as ratchet_fixtures
 
     ratchet_fixtures(only_prose=True)
-    print(f"check_no_prose_comments: {len(fixtures) + len(yaml_cases)} lexer fixtures and Git ceiling controls passed")
+    count = len(fixtures) + len(yaml_cases) + len(rust_items)
+    print(f"check_no_prose_comments: {count} lexer fixtures and Git ceiling controls passed")
     return 0
 
 
-def main(argv=None):
+def build_parser():
     parser = argparse.ArgumentParser(description="Check prose comment counts against their ledger")
     parser.add_argument("--repo", type=Path, default=ROOT)
     parser.add_argument("--self-test", action="store_true")
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
     args = parser.parse_args(argv)
     try:
         return self_test() if args.self_test else check(args.repo.resolve())

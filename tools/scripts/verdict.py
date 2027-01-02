@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PIN = Path("tools/ci/rust_stable.txt")
 MSRV = (1, 95, 0)
 STATUSES = {0: "pass", 1: "fail", 2: "inconclusive"}
-RUST_CHECKS = ("cargo_fmt", "clippy_default", "clippy_bans", "rustdoc", "arch_contracts")
+RUST_CHECKS = ("cargo_fmt", "clippy_default", "clippy_extra", "clippy_bans", "rustdoc", "arch_contracts")
 PYTHON_TOOLS = ("ruff", "pyright")
 ARCH = (
     ("cerulion_cli_engine", "workspace_lints_manifest_test"),
@@ -187,10 +187,8 @@ HOT_TOOLS = ("bash", "awk", "cat", "dirname", "basename", "grep", "sed", "wc", "
 
 
 def fast_checks(base, require_python_tools):
-    return [
+    checks = [
         gate("cargo_fmt", "cargo", "fmt", "--all", "--", "--check", requires=("cargo-fmt",)),
-        gate("public_surface", "./tools/scripts/check_public_surface.sh",
-             requires=("bash", "dirname", "git", "python3"), inconclusive=(3,)),
         gate("hot_path_allocs", "./tools/scripts/check_hot_path_allocs.sh",
              requires=HOT_TOOLS, inconclusive=(2,)),
         gate("agents_md", "./tools/scripts/check_agents_md.sh", requires=(*SHELL_TOOLS, "git", "python3")),
@@ -205,12 +203,32 @@ def fast_checks(base, require_python_tools):
         python_gate("ci_cache_policy", "ci_cache_policy_check.py", ".github/workflows"),
         gate("rust_stable_pin", "ruby", "tools/ci/check_rust_stable.rb"),
         python_gate("doc_oracle", "check_doc_oracle.py", requires=("git", "ruby", "bash"), inconclusive=(2,)),
-        python_gate("prose_comments", "check_no_prose_comments.py", requires=("git",), inconclusive=(2,)),
-        python_gate("debt_ratchet", "check_debt_ratchet.py", "--base-ref", base or "origin/main",
+        python_gate("debt_ratchet", "check_debt_ratchet.py", "--base-ref", base or "origin/main", "--with-public-surface",
                     requires=("git", *HOT_TOOLS), inconclusive=(2,)),
         python_gate("python_hygiene", "check_python_hygiene.py",
                     *(("--require-external-tools",) if require_python_tools else ()), inconclusive=(2,)),
     ]
+    if base is None:
+        checks.extend((
+            gate("public_surface", "./tools/scripts/check_public_surface.sh",
+                 requires=("bash", "dirname", "git", "python3"), inconclusive=(3,)),
+            python_gate("prose_comments", "check_no_prose_comments.py", requires=("git",), inconclusive=(2,)),
+        ))
+    return checks
+
+
+def extra_clippy(root, env):
+    raw = subprocess.check_output(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
+                                  cwd=root, env=env)
+    metadata = json.loads(raw)
+    ids = set(metadata["workspace_members"]) - set(metadata["workspace_default_members"])
+    names = {package["id"]: package["name"] for package in metadata["packages"]}
+    packages = sorted(names[member] for member in ids)
+    if not packages:
+        raise ValueError("Cargo reported no extra workspace members")
+    return gate("clippy_extra", "cargo", "clippy", "--locked", "--timings",
+                *(arg for package in packages for arg in ("-p", package)),
+                "--all-targets", "--", "-D", "warnings", requires=("cargo-clippy",))
 
 
 def full_checks(online):
@@ -220,6 +238,9 @@ def full_checks(online):
                     inconclusive=(2,)),
         gate("clippy_default", "cargo", "clippy", "--locked", "--all-targets", "--", "-D", "warnings",
              requires=("cargo-clippy",)),
+        gate("clippy_extra", "cargo", requires=("cargo-clippy",)),
+        gate("harness_tests", sys.executable, "-I", "-B", "tools/scripts/run_harness_tests.py",
+             requires=("git",), inconclusive=(2,)),
         gate("cargo_deny", "cargo", "deny", "--locked", "--config", "tools/release/deny.toml", "check",
              *((*selected, "advisories") if online else selected), requires=("cargo-deny",),
              overrides=(("CARGO_NET_OFFLINE", "false" if online else "true"),)),
@@ -235,6 +256,11 @@ def full_checks(online):
 def self_checks():
     flag = "--self-test"
     return [
+        gate("workspace_version", "bash", "tools/scripts/test_workspace_version.sh", requires=(*SHELL_TOOLS, "git")),
+        gate("rust_stable_pin", "ruby", "tools/ci/check_rust_stable.rb"),
+        gate("cargo_fmt", "cargo", "fmt", "--all", "--", "--check", requires=("cargo-fmt",)),
+        gate("shellcheck", "shellcheck", "-x", "-P", "SCRIPTDIR", requires=("git",)),
+        gate("actionlint", "actionlint"),
         gate("public_surface", "./tools/scripts/check_public_surface.sh", flag,
              requires=("bash", "dirname", "git", "python3"), inconclusive=(3,)),
         gate("hot_path_allocs", "./tools/scripts/check_hot_path_allocs.sh", flag,
@@ -313,6 +339,54 @@ def strict_toolchain_selftest(root):
         print(f"verdict fixture: strict mismatch with non-Rust exit {non_rust_exit}: exit {code}")
 
 
+def missing_base_selftest(root):
+    paths = ("check_public_surface.sh", "check_public_surface.py", "check_no_prose_comments.py",
+             "source_lexers.py", "leak_scan.py")
+
+    def put(path, content):
+        target = root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+
+    git(root, "init", "-q")
+    put(".git/info/exclude", "/tools/\n/out/\n")
+    for path in paths:
+        target = root / "tools/scripts" / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / "tools/scripts" / path, target)
+    put("tools/scripts/public_surface_entity.txt", "Oak Meadow Inc.\n")
+    put("tools/scripts/public_surface_phrases.txt", "an unrelated fixture phrase\n")
+    put("tools/scripts/public_surface_workstate.txt", "fixture | unrelated pattern | use a precise word\n")
+    put("lint/baselines/prose_comments.json", "{}\n")
+    put("LICENSE", "Oak Meadow Inc.\n")
+    cli = "crates/cerulion_cli/src/cli.rs"
+    put(cli, "#[derive(Subcommand)]\npub enum Commands {\n    Sample,\n}\n")
+    git(root, "add", "LICENSE", cli)
+    expected_checks = {"added_lines", "debt_ratchet", "public_surface", "prose_comments"}
+    plan = fast_checks
+    flags = ["--fast", "--base-ref", "nonexistent-ref-xyz", "--json-out", str(root / "out/result.json")]
+
+    def selected(base, require_python_tools):
+        return [check for check in plan(base, require_python_tools) if check.name in expected_checks]
+
+    with patch.multiple(sys.modules[__name__], ROOT=root, fast_checks=selected,
+                        toolchain=lambda *_: ({}, set(), None)):
+        for probe, public, prose in (("clean", 0, 0), ("prose", 0, 1), ("named marker", 1, 0)):
+            if probe == "prose":
+                put("extra.sh", "# prose\n")
+            elif probe == "named marker":
+                (root / "extra.sh").unlink()
+                put("LICENSE", "Oak Meadow Inc.\n" + "TODO" + "(alice)\n")
+            expected = 1 if public or prose else 2
+            code = main(flags)
+            report = json.loads((root / "out/result.json").read_text(encoding="utf-8"))
+            exits = {row["name"]: row["exit_code"] for row in report["checks"]}
+            want = {"added_lines": 2, "debt_ratchet": 2, "public_surface": public, "prose_comments": prose}
+            if code != expected or report["exit_code"] != expected or exits != want:
+                raise AssertionError(f"missing base: expected exit {expected} and {want}, got {code} and {exits}")
+            print(f"verdict fixture: missing base with {probe}: exit {code}")
+
+
 def contract_selftest():
     policy_selftest()
     with tempfile.TemporaryDirectory(prefix="verdict-contract-") as directory:
@@ -349,6 +423,9 @@ def contract_selftest():
         assert_run([], 2, "actionlint=2")
         assert_run(["red"], 1, "actionlint=2,failure=1")
         strict_toolchain_selftest(root)
+        fixture_root = root / "repo"
+        fixture_root.mkdir()
+        missing_base_selftest(fixture_root)
     return 0
 
 
@@ -416,6 +493,13 @@ def main(argv=None):
         results[setup.name] = result(setup, start, 2, None, f"Missing: {', '.join(missing_python_tools)}")
 
     def execute(check):
+        if check.name == "clippy_extra" and check.name not in errors and not (
+            "cargo" in unavailable or "cargo-clippy" in unavailable
+        ) and shutil.which("cargo", path=env.get("PATH", os.defpath)):
+            try:
+                check = extra_clippy(ROOT, env)
+            except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
+                return result(check, time.monotonic(), 2, None, f"Could not select extra workspace members: {exc}"), ""
         if check.name == "shellcheck" and shutil.which("shellcheck", path=env.get("PATH", os.defpath)):
             try:
                 prepared = shellcheck_files(ROOT)
@@ -434,7 +518,7 @@ def main(argv=None):
         if log and (report["exit_code"] or args.mode == "selftest"):
             print(log, flush=True)
 
-    build_names = {"clippy_default", "rustdoc", "arch_contracts"}
+    build_names = {"clippy_default", "clippy_extra", "rustdoc", "arch_contracts"}
 
     def builds():
         for check in checks:

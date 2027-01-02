@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cerulion_core::graph::config::{GraphConfig, NodeDef, OutputDef};
-use cerulion_core::graph::{parse_graph_raw, validate_graph, validate_graph_with};
+use cerulion_core::graph::{
+    parse_graph_raw, validate_graph, validate_graph_config, validate_graph_with,
+};
 use cerulion_core::DylibNodeEntry;
 
 use crate::error::{CliError, CliResult};
@@ -6404,14 +6406,15 @@ pub fn graph_run(
         }
     }
 
-    match &partition_intent {
+    let config = match &partition_intent {
         crate::partition_emit::PartitionIntent::Derive => {
             crate::partition_emit::validate_graph_replace_scoped(&config)?;
+            config
         }
         crate::partition_emit::PartitionIntent::RespectFile {
             auto_partition_ignored,
         } => {
-            validate_graph(&config)?;
+            let config = validate_graph_config(config)?;
             if let Some(reason) = auto_partition_ignored {
                 tracing::warn!(graph = %config.identity(), "{reason}");
             }
@@ -6425,8 +6428,9 @@ pub fn graph_run(
                     crate::partition_emit::YES_INERT_NOTICE
                 );
             }
+            config.into_inner()
         }
-    }
+    };
 
     // `--record` config guards: reject the
     // incompatible clock LOUDLY at startup (a robot wants a launch failure over
@@ -14151,7 +14155,7 @@ pub fn graph_levels(workspace_root: &Path, graph_name: &str) -> CliResult<GraphL
     if config.prefix.is_empty() {
         config.prefix = cerulion_core::graph::default_prefix(config.identity());
     }
-    validate_graph(&config)?;
+    let config = validate_graph_config(config)?;
 
     let entry_infos = source_entry_infos(
         &nodes_dir,
@@ -14210,12 +14214,13 @@ pub fn graph_plan(workspace_root: &Path, graph_name: &str) -> CliResult<String> 
     if config.prefix.is_empty() {
         config.prefix = cerulion_core::graph::default_prefix(config.identity());
     }
-    validate_graph(&config)?;
+    let config = validate_graph_config(config)?;
     let entry_infos = source_entry_infos(
         &workspace_root.join("nodes"),
         &config,
         "graph plan splits the graph by each node's declared trigger policy",
     )?;
+    let config = config.into_inner();
     let derived = !config.has_process_groups();
     let config = if derived {
         crate::partition_emit::run_auto_partition_preflight_with(
@@ -15682,7 +15687,7 @@ pub fn graph_profile(
     if config.prefix.is_empty() {
         config.prefix = cerulion_core::graph::default_prefix(config.identity());
     }
-    validate_graph(&config)?;
+    let mut config = validate_graph_config(config)?.into_inner();
     // A profile EXECUTES the graph without the report: the same resolution
     // `graph run` performs, so an ambiguous `schema:` cannot be profiled on
     // a last-wins pick either (the class sibling of --no-validate).

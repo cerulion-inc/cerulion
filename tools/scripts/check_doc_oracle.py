@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 import argparse
+import ast
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
-from contextlib import redirect_stderr, redirect_stdout
 from functools import cached_property
 import html
-import importlib.util
 import io
 import json
 import os
@@ -20,7 +19,7 @@ import tokenize
 import unicodedata
 from urllib.parse import unquote, urlsplit
 
-from doc_cli import cli_error, cli_tree
+from doc_cli import cargo_subcommand_args, cli_error, cli_tree, python_error, python_parser
 from source_lexers import ShellLexer, rust_lex, shell_comments, toml_comments, yaml_comments
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -38,7 +37,7 @@ CODE = re.compile(r"(?<!`)(`+)(?!`)(.*?)(?<!`)\1(?!`)")
 LINK = re.compile(r"(?<!\\)\]\(\s*(<[^>\n]*>|(?:\\.|\([^()\n]*\)|[^\s()])+)|"
                   r"^\s{0,3}\[[^\]\n]+\]:[ \t]+(<[^>\n]*>|\S+)", re.M)
 PATH = re.compile(r"(?:\./|/)?" +
-                  r"(?:tools|crates|docs|\.github|\.agents|\.claude|\.cargo|\.config|lint|harness|benches|examples)/" +
+                  r"(?:tools|crates|docs|\.github|\.agents|\.claude|\.cargo|\.config|lint|harness|src|tests|benches|examples)/" +
                   r"[A-Za-z0-9_./@+~-]*")
 IGNORED = ("harness/bx/", "harness/venv/", "harness/out/", "out/", "target/")
 ENV_REGEX = r"(CERULION_[A-Z0-9_]+|HV_[A-Z0-9_]+|CI_TEST_SHARD_[A-Z0-9_]+|CI_SELECTED_PACKAGES|AGENTS_TOKENS_FILE|LEAK_PATTERNS[A-Z0-9_]*)"
@@ -206,34 +205,6 @@ def after_wrapper(words, index, wrapper):
     return min(index, len(words))
 
 
-def parser_at(root, relative):
-    path = root / relative
-    spec = importlib.util.spec_from_file_location("_doc_oracle_parser", path)
-    if spec is None or spec.loader is None:
-        raise CannotRun(f"{relative}: cannot import the argument parser")
-    module = importlib.util.module_from_spec(spec)
-    before = sys.path[:]
-    try:
-        sys.path.insert(0, str(path.parent))
-        spec.loader.exec_module(module)
-        builder = getattr(module, "build_parser", None)
-        if not callable(builder):
-            raise CannotRun(f"{relative}: cannot find the argument parser factory")
-        return builder()
-    finally:
-        sys.path[:] = before
-
-
-def parser_error(parser, args):
-    with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
-        try:
-            parser.parse_args(args)
-        except SystemExit as exc:
-            if exc.code:
-                return errors.getvalue().splitlines()[-1].partition("error: ")[-1]
-    return None
-
-
 def shard_error(args, packages, root):
     values = list(args)
     mode = values.pop(0) if values and values[0].startswith("-") else ""
@@ -361,6 +332,8 @@ class Oracle:
         try:
             if tag == "json":
                 json.loads(content, parse_constant=reject_json_constant)
+            elif tag in {"python", "py"}:
+                ast.parse(content)
             elif tag == "toml":
                 self.toml_loads(content)
             elif tag in {"yaml", "yml"}:
@@ -372,7 +345,7 @@ class Oracle:
                 result = run(self.root, ["bash", "-n"], source=source)
                 if result.returncode or "here-document" in result.stderr:
                     raise ValueError(result.stderr.splitlines()[0] if result.stderr else "bash -n failed")
-        except ValueError as exc:
+        except (SyntaxError, ValueError) as exc:
             self.fail(doc, line, f"repair the {tag} snippet: {exc}")
 
     def link(self, doc, line, target):
@@ -409,7 +382,10 @@ class Oracle:
         target = target.rstrip("/").removeprefix("./").lstrip("/")
         if ignored(target) or target in {"tools/list", "tools/call"} or PLACEHOLDER.search(target):
             return
-        if not (self.root / target).exists() and not (self.root / Path(doc).parent / target).exists():
+        roots = [self.root, self.root / Path(doc).parent]
+        if target.split("/", 1)[0] in {"src", "tests", "benches", "examples"}:
+            roots.extend(folder for folder, _ in self.packages.values())
+        if not any((root / target).exists() for root in roots):
             self.fail(doc, line, f"replace missing path {target!r} with its current repository path")
 
     def check_commands(self, doc, line, source, aliases, *, strict=False):
@@ -456,21 +432,25 @@ class Oracle:
                         args = args[1:]
                 elif option in ("-m", "-c", "-e"):
                     return
+                elif interpreter.startswith("python") and option in ("-W", "-X"):
+                    args = args[1:]
             if args:
                 program, *args = args
                 if program in ("$HV", "${HV}"):
                     program = aliases.get("HV", program)
         script = program.removeprefix("./")
         problem = None
-        if script in (VERDICT, VERDICT.removesuffix(".py") + ".sh", HV, SHARD):
+        special = script in (VERDICT, VERDICT.removesuffix(".py") + ".sh", HV)
+        python_script = re.fullmatch(r"tools/scripts/[^/]+\.py", script)
+        if special or python_script or script == SHARD:
             if not (self.root / script).is_file():
                 self.fail(doc, line, f"replace missing script {script!r} with its current repository path")
                 return
-        if script in (VERDICT, VERDICT.removesuffix(".py") + ".sh", HV) and (args or script != HV):
-            parser_path = HV if script == HV else VERDICT
+        if (special and (args or script != HV)) or python_script:
+            parser_path = VERDICT if script == VERDICT.removesuffix(".py") + ".sh" else script
             if parser_path not in self.parsers:
-                self.parsers[parser_path] = parser_at(self.root, parser_path)
-            problem = parser_error(self.parsers[parser_path], args)
+                self.parsers[parser_path] = python_parser(self.root, parser_path, required=special)
+            problem = python_error(self.parsers[parser_path], args)
         elif script == SHARD:
             problem = shard_error(args, self.packages, self.root)
         elif Path(program).name == "cerulion" and not (len(args) == 1 and re.fullmatch(r"\d+\.\d+(?:\.\d+)?", args[0])):
@@ -485,10 +465,10 @@ class Oracle:
             self.fail(doc, line, f"{program}: {problem}")
 
     def cargo(self, doc, line, args):
-        if args and args[0].startswith("+"):
-            args = args[1:]
-        if args[:1] != ["test"]:
+        args = cargo_subcommand_args(args)
+        if not args or args[0] not in {"test", "build", "check", "clippy", "doc", "run"}:
             return
+        verb = args[0]
         packages, tests = [], []
         for i, item in enumerate(args[1:], 1):
             if item == "--":
@@ -500,13 +480,13 @@ class Oracle:
                 packages.append(value)
             elif flag.startswith("-p") and len(flag) > 2:
                 packages.append(item[2:])
-            elif flag == "--test":
+            elif verb == "test" and flag == "--test":
                 tests.append(value)
         for package in packages:
-            if package.startswith("DOC_"):
+            if package.startswith("DOC_") or PLACEHOLDER.search(package):
                 continue
             if package not in self.packages:
-                self.fail(doc, line, f"cargo test: replace missing workspace package {package!r}")
+                self.fail(doc, line, f"cargo {verb}: replace missing workspace package {package!r}")
                 continue
             base, manifest = self.packages[package]
             explicit = {t["name"]: t.get("path", f"tests/{t['name']}.rs")
@@ -585,12 +565,19 @@ class Oracle:
             source = read(self.root / path)
             for platform, count in counts.items():
                 claims = list(re.finditer(
-                    rf"(?:\b(\d+) ways on {platform}\b|ci_test_shard\.sh cerulion_core <shard> (\d+)` on {platform}\b)",
+                    rf"(?:\b(\d+) (?:ways|(?:core |CI )?shards) on {platform}\b|"
+                    rf"ci_test_shard\.sh cerulion_core (?:<shard>|[0-9]+) (\d+)\b`* on {platform}\b)",
                     source, re.IGNORECASE
                 ))
-                if not claims or any(int(match[1] or match[2]) != count for match in claims):
-                    line = source.count("\n", 0, claims[0].start()) + 1 if claims else 1
+                mismatch = next((m for m in claims if int(m[1] or m[2]) != count), None)
+                if mismatch or (path == CORE_DOC and not claims):
+                    line = source.count("\n", 0, mismatch.start()) + 1 if mismatch else 1
                     self.fail(path, line, f"document the {count} core shards on {platform} from {WORKFLOW}")
+            if path in ROOT_GUIDES and len(counts) == 2:
+                for match in re.finditer(r"ci_test_shard\.sh cerulion_core (?:<shard>|[0-9]+) (\d+)", source):
+                    if int(match[1]) not in counts.values():
+                        line = source.count("\n", 0, match.start()) + 1
+                        self.fail(path, line, f"use a core shard count declared in {WORKFLOW}")
             if path == CORE_DOC and "Linux" in counts:
                 for m in re.finditer(r"ci_test_shard\.sh cerulion_core 0 (\d+)", source):
                     if int(m[1]) != counts["Linux"]:
@@ -625,7 +612,7 @@ def check(root):
 
 def self_test():
     guides = {
-        "AGENTS.md": "# Guide\n\nCI shards core 8 ways on Linux and 9 ways on macOS.\n",
+        "AGENTS.md": "# Guide\n\nSee [core CI shards](docs/internals/core-testing.md).\n",
         "CLAUDE.md": "@AGENTS.md\n",
         CORE_DOC: "# Core\n\nCI shards core 8 ways on Linux and 9 ways on macOS.\n",
         "README.md": (
@@ -653,9 +640,26 @@ def self_test():
         (skill, "[missing](missing.md)", "missing link"),
         ("README.md", "[missing](#a-flag-2)", "missing anchor"),
         ("README.md", "`tools/scripts/no_file.py`", "missing path"),
-        ("README.md", "`python3 -B tools/scripts/no_file.py`", "missing path"),
+        ("README.md", "`python3 -B tools/scripts/no_file.py`", "missing script"),
         ("README.md", "`cargo test -p cerulion_core --test no_test`", "missing test target"),
         ("README.md", "`cargo test -p no_such_pkg`", "missing workspace package"),
+        ("README.md", "`cargo --locked build -p no_such_pkg`", "missing workspace package"),
+        ("README.md", "`cargo +stable -q --verbose -v --offline --frozen --quiet --color always "
+                      "--manifest-path ./Cargo.toml check -p no_such_pkg`", "missing workspace package"),
+        *(("AGENTS.md", f"`cargo {verb} {option}`", "missing workspace package")
+          for verb in ("build", "check", "clippy", "doc", "run")
+          for option in ("-p no_such_pkg", "-pno_such_pkg")),
+        ("AGENTS.md", "`python3 -I -B tools/scripts/run_harness_tests.py --bogus`", "unrecognized arguments"),
+        ("AGENTS.md", "`python3 -W ignore tools/scripts/run_harness_tests.py --bogus`", "unrecognized arguments"),
+        ("AGENTS.md", "`python3 -X dev -Wignore tools/scripts/run_harness_tests.py --bogus`", "unrecognized arguments"),
+        ("AGENTS.md", "`./tools/scripts/run_harness_tests.py --bogus`", "unrecognized arguments"),
+        ("AGENTS.md", "`src/no_such_file.rs`", "missing path"),
+        ("AGENTS.md", "`tests/no_such_file.rs`", "missing path"),
+        ("AGENTS.md", "`benches/no_such_file.rs`", "missing path"),
+        ("AGENTS.md", "`examples/no_such_file.rs`", "missing path"),
+        ("AGENTS.md", "[source](src/no_such_file.rs)", "missing link"),
+        ("AGENTS.md", fence("PyThOn", "def incomplete(: pass"), "repair the python snippet"),
+        ("README.md", fence("pY", "if value:\nprint(value)"), "repair the py snippet"),
         ("README.md", "`cargo test -pcerulion_core --test no_such`", "missing test target"),
         ("README.md", fence("bash", "bash -c 'true\n./tools/scripts/verdict.sh --bogus'"), "unrecognized arguments"),
         *(("README.md", fence("bash", f"{prefix} {bad_command}"), "unrecognized arguments") for prefix in prefixes),
@@ -744,7 +748,7 @@ const IGNORE: &str = r#"#[arg(long = "test-only-flag")]"#;
         for path in (HV, VERDICT, "tools/scripts/check_debt_ratchet.py",
                      "tools/scripts/check_public_surface.py", "tools/scripts/check_no_prose_comments.py",
                      "tools/scripts/source_lexers.py", "tools/scripts/policy_toml.py",
-                     "tools/scripts/check_doc_oracle.py", "tools/scripts/doc_cli.py"):
+                     "tools/scripts/check_doc_oracle.py", "tools/scripts/doc_cli.py", "tools/scripts/run_harness_tests.py"):
             put(path, read(ROOT / path))
         subprocess.run(["git", "add", "."], cwd=root, check=True)
         command = [sys.executable, "-B", __file__, "--repo"]
@@ -773,15 +777,21 @@ const IGNORE: &str = r#"#[arg(long = "test-only-flag")]"#;
         expect(1, "unknown environment variable CERULION_FIXTURE")
         put("crates/cerulion_cli/src/cli.rs", read(fixture_source) + '\nconst ENV: &str = "CERULION_FIXTURE";\n')
         for path in ("AGENTS.md", CORE_DOC):
-            put(path, guides[path].replace("8 ways", "4 ways"))
+            put(path, guides[path] + "\nCI shards core 4 ways on Linux.\n")
             expect(1, "document the 8 core shards")
             put(path, guides[path])
+        put(CORE_DOC, guides[CORE_DOC] + "\nci_test_shard.sh cerulion_core <shard> 9 on Linux\n")
+        expect(1, "document the 8 core shards")
+        put(CORE_DOC, guides[CORE_DOC])
+        put("AGENTS.md", guides["AGENTS.md"] + "\n`./tools/scripts/ci_test_shard.sh cerulion_core <shard> 4`\n")
+        expect(1, "use a core shard count")
+        put("AGENTS.md", guides["AGENTS.md"])
         put("README.md", guides["README.md"] + "\n## Not authority\n[archived](no.md)\n")
         expect(0)
         put("README.md", guides["README.md"] + "\n## Not authority\n[archived](no.md)\n## Active\n[bad](no.md)\n")
         expect(1, "missing link")
         expect(2, "missing repository directory", root / "absent")
-    print(f"check_doc_oracle: {len(probes) + 6} refusal fixtures and clean controls passed")
+    print(f"check_doc_oracle: {len(probes) + 8} refusal fixtures and clean controls passed")
     return 0
 
 
@@ -789,10 +799,15 @@ def fence(tag, contents):
     return f"```{tag}\n{contents}\n```"
 
 
-def main(argv=None):
+def build_parser():
     parser = argparse.ArgumentParser(description="Verify repository documentation against live contracts")
     parser.add_argument("--repo", type=Path, default=ROOT)
     parser.add_argument("--self-test", action="store_true")
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
     args = parser.parse_args(argv)
     try:
         return self_test() if args.self_test else check(args.repo.resolve())

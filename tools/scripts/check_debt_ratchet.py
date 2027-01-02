@@ -2,7 +2,10 @@
 
 import argparse
 from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -11,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from tokenize import TokenError
 from unittest.mock import patch
 
 import check_no_prose_comments as prose
@@ -344,36 +348,105 @@ def historical_hot(root, rev, files):
         return hot_counts(target)[0]
 
 
-def measure(root, tracked, rules):
-    result, hot_exit = hot_counts(root, strict=False)
-    ok = hot_exit == 0
-    result[RUST] = Counter()
-    for path in sorted(tracked | files_from_git(root, untracked=True)):
-        if path.endswith(".rs") and rules[RUST].covers(path):
-            forbidden = set()
-            if count := rust_suppressions((root / path).read_text(encoding="utf-8"), forbidden):
-                result[RUST][(path, "")] = count
-            for attribute in sorted(forbidden):
-                print(f"{path}: {RUST}: replace {attribute}(warnings) with specifically named lints",
-                      file=sys.stderr)
-                ok = False
-    patterns = surface.load_workstate_patterns(str(root))
-    allow = surface.load_allow(str(root))
-    _, hits, _ = surface.workstate_live_hits(str(root), sorted(tracked), patterns, allow)
-    result[WORDS] = {(path, key): len(lines)
-                     for path, keys in hits.items() for key, lines in keys.items()}
-    result[DASH] = {}
-    for path in surface.shipped_files(tracked):
-        if not (path.endswith((".rs", ".md")) or Path(path).name == "Cargo.toml"
-                or path.startswith(".github/workflows/")):
+def rust_source(path):
+    return path.endswith(".rs") and path.startswith(RUST_SCOPE) and path != VENDORED
+
+
+def source_chunk(task):
+    root, paths = task
+    measured = []
+    for path in paths:
+        target = root / path
+        if not target.is_file():
             continue
-        source = surface.read_text(str(root), path)
-        if source is not None and ("\u2013" in source or "\u2014" in source):
-            if count := surface.dash_surface(path, source)[0]:
-                result[DASH][(path, "")] = count
-    result[PROSE] = {(path, ""): len(hits) for path, hits in
-                     prose.measure(root, tracked | files_from_git(root, untracked=True)).items()}
-    return result, {key for key, _, _ in patterns}, ok
+        symlink = target.is_symlink()
+        if symlink and not rust_source(path):
+            continue
+        try:
+            data = target.read_bytes()
+            forbidden = set()
+            rust = 0
+            if rust_source(path):
+                rust = rust_suppressions(data.decode("utf-8"), forbidden)
+            count = 0 if symlink else len(prose.findings(path, data))
+            if count or rust or forbidden:
+                measured.append((path, rust, count, forbidden, None if symlink else sha256(data).digest()))
+        except (OSError, UnicodeError, ValueError, SyntaxError, TokenError) as exc:
+            raise CannotRun(f"{path}: cannot scan source: {exc}") from exc
+    return measured
+
+
+def scan_sources(root, paths):
+    paths = sorted(path for path in paths if prose.kind(path) or rust_source(path))
+    jobs = max(1, min(4, (os.cpu_count() or 2) // 2))
+    if len(paths) < 128 or jobs == 1:
+        return source_chunk((root, paths))
+    chunks = [[] for _ in range(jobs * 4)]
+
+    def size(path):
+        try:
+            return (root / path).stat().st_size
+        except FileNotFoundError:
+            return 0
+
+    for i, path in enumerate(sorted(paths, key=size, reverse=True)):
+        chunks[i % len(chunks)].append(path)
+    try:
+        with ProcessPoolExecutor(max_workers=jobs) as pool:
+            return sorted(row for part in pool.map(source_chunk, ((root, chunk) for chunk in chunks)) for row in part)
+    except (OSError, BrokenProcessPool):
+        return source_chunk((root, paths))
+
+
+def measure_public(root, tracked, with_public_surface):
+    patterns = surface.load_workstate_patterns(str(root))
+    result = {}
+    public_exit = 0
+    if with_public_surface:
+        dash_counts, result[WORDS] = {}, {}
+        public_exit = surface.run_tree(str(root), dash_counts=dash_counts, word_counts=result[WORDS])
+        result[DASH] = {(path, ""): count for path, count in dash_counts.items()}
+    else:
+        allow = surface.load_allow(str(root))
+        _, hits, _ = surface.workstate_live_hits(str(root), sorted(tracked), patterns, allow)
+        result[WORDS] = {(path, key): len(lines)
+                         for path, keys in hits.items() for key, lines in keys.items()}
+        result[DASH] = {}
+        for path in surface.shipped_files(tracked):
+            if not (path.endswith((".rs", ".md")) or Path(path).name == "Cargo.toml"
+                    or path.startswith(".github/workflows/")):
+                continue
+            source = surface.read_text(str(root), path)
+            if source is not None and ("\u2013" in source or "\u2014" in source):
+                if count := surface.dash_surface(path, source)[0]:
+                    result[DASH][(path, "")] = count
+    return result, {key for key, _, _ in patterns}, public_exit
+
+
+def measure(root, tracked, with_public_surface):
+    result, hot_exit = hot_counts(root, strict=False)
+    failed = hot_exit != 0
+    result[RUST], result[PROSE] = {}, {}
+    fingerprints = {}
+    untracked = files_from_git(root, untracked=True)
+    for path, rust, count, forbidden, fingerprint in scan_sources(root, tracked | untracked):
+        if rust:
+            result[RUST][(path, "")] = rust
+        if count:
+            result[PROSE][(path, "")] = count
+        if fingerprint is not None:
+            fingerprints[path] = fingerprint
+        for attribute in sorted(forbidden):
+            print(f"{path}: {RUST}: replace {attribute}(warnings) with specifically named lints",
+                  file=sys.stderr)
+            failed = True
+    try:
+        public, keys, public_exit = measure_public(root, tracked, with_public_surface)
+    except (surface.CannotRun, OSError, UnicodeError) as exc:
+        print(f"check_debt_ratchet: public surface inconclusive: {exc}", file=sys.stderr)
+        return result, set(), fingerprints, failed, True
+    result.update(public)
+    return result, keys, fingerprints, failed or public_exit == 1, False
 
 
 def read_rows(rule, raw, label, keys):
@@ -428,17 +501,55 @@ def validate(rule, rows, tracked, base, working, actual, origin):
     return ok
 
 
-def check(root, ref, ratchet_down):
+def source_ceiling(root, rev, paths, name, actual, fingerprints):
+    counts = {}
+    for file, data in blobs(root, rev, paths):
+        item = (file, "")
+        if file in fingerprints and sha256(data).digest() == fingerprints[file]:
+            counts[item] = actual.get(item, 0)
+        elif name == RUST:
+            counts[item] = rust_suppressions(data.decode("utf-8"))
+        else:
+            counts[item] = len(prose.findings(file, data))
+    return counts
+
+
+def extend_prose_ceiling(root, rev, tracked, ceiling, working, actual, fingerprints):
+    paths = {file for (file, key), count in working.items() if count > ceiling.get((file, key), 0)
+             and file in tracked and prose.kind(file) in {"rust", "yaml"}}
+    script = "tools/scripts/check_no_prose_comments.py"
+    marker = rb"(?m)^SCOPE_VERSION = (?:[2-9]|[1-9][0-9]+)$"
+    if not paths or script in tracked and re.search(marker, blob(root, rev, script)):
+        return
+    counts = source_ceiling(root, rev, paths, PROSE, actual, fingerprints)
+    legacy_paths = {file for file in paths if prose.kind(file, legacy=True)}
+    for item, count in counts.items():
+        if item[0] not in legacy_paths:
+            ceiling[item] = count
+    for file, data in blobs(root, rev, legacy_paths):
+        item = (file, "")
+        increase = counts[item] - len(prose.findings(file, data, legacy=True))
+        ceiling[item] = ceiling.get(item, 0) + max(0, increase)
+
+
+def report_prose_lines(root, path):
+    for line, remedy in prose.findings(path, (root / path).read_bytes())[:10]:
+        print(f"{path}:{line}: {remedy}", file=sys.stderr)
+
+
+def check(root, ref, ratchet_down, with_public_surface=False):
     rules = load_rules(root)
     base = resolve_base(root, ref)
     tracked = {path for path in files_from_git(root) if (root / path).is_file()}
     base_files = files_from_git(root, base)
     head = git(root, "rev-parse", "--verify", "HEAD").decode().strip()
     head_files = base_files if head == base else files_from_git(root, head)
-    actuals, keys, ok = measure(root, tracked, rules)
+    actuals, keys, fingerprints, failed, inconclusive = measure(root, tracked, with_public_surface)
     prior_hot = None
     pending = {}
     for name, rule in rules.items():
+        if name not in actuals:
+            continue
         actual = actuals[name]
         path = rule.baseline
         rows = read_rows(rule, (root / path).read_bytes(), path, keys)
@@ -447,16 +558,15 @@ def check(root, ref, ratchet_down):
             base_rows = read_rows(rule, blob(root, base, path), f"{base}:{path}", keys)
             ceiling = dict(base_rows)
             if not validate(rule, base_rows, base_files, None, working, actual, "base"):
-                ok = False
+                failed = True
                 continue
-        elif name == RUST:
+            if name == PROSE:
+                extend_prose_ceiling(root, base, base_files, ceiling, working, actual, fingerprints)
+        elif name in (RUST, PROSE):
             paths = {file for file, _ in working.keys() | actual.keys()
-                     if file in base_files and rule.covers(file)}
-            ceiling = {(file, ""): rust_suppressions(data.decode("utf-8"))
-                       for file, data in blobs(root, base, paths)}
-        elif name == PROSE:
-            paths = {file for file, _ in working.keys() | actual.keys() if file in base_files and prose.kind(file)}
-            ceiling = {(file, ""): len(prose.findings(file, data)) for file, data in blobs(root, base, paths)}
+                     if file in base_files and rule.covers(file)
+                     and (file.endswith(".rs") if name == RUST else prose.kind(file))}
+            ceiling = source_ceiling(root, base, paths, name, actual, fingerprints)
         elif name in (KNOWN, UNMATCHED):
             if prior_hot is None:
                 prior_hot = historical_hot(root, base, base_files)
@@ -466,31 +576,38 @@ def check(root, ref, ratchet_down):
         can_write = ratchet_down and name not in (DASH, WORDS)
         valid_paths = tracked | (base_files | head_files) if can_write else tracked
         if not validate(rule, rows, valid_paths, ceiling, None, actual, "working"):
-            ok = False
+            failed = True
             continue
         head_ceiling = None
         if head != base and path in head_files:
             head_rows = read_rows(rule, blob(root, head, path), f"HEAD:{path}", keys)
             if not validate(rule, head_rows, head_files, None, working, actual, "HEAD"):
-                ok = False
+                failed = True
                 continue
             head_ceiling = dict(head_rows)
+            if name == PROSE:
+                extend_prose_ceiling(root, head, head_files, head_ceiling, working, actual, fingerprints)
         for item in sorted(working.keys() | actual.keys()):
             limit, saved, count = ceiling.get(item, 0), working.get(item, 0), actual.get(item, 0)
             if saved > limit or (head_ceiling is not None and saved > head_ceiling.get(item, 0)):
                 detail = "ledger count increased"
                 if head_ceiling is not None:
                     detail += f"; HEAD={head_ceiling.get(item, 0)}"
-                finding(rule, item, limit, saved, count, detail)
-                ok = False
             elif count > saved or (count != saved and not can_write):
-                finding(rule, item, limit, saved, count, "measured count differs from ledger")
-                ok = False
+                detail = "measured count differs from ledger"
+            else:
+                continue
+            finding(rule, item, limit, saved, count, detail)
+            if name == PROSE and count:
+                report_prose_lines(root, item[0])
+            failed = True
         if can_write and working != actual:
             pending[path] = {file: count for (file, _), count in sorted(actual.items())}
 
-    if not ok:
+    if failed:
         return 1
+    if inconclusive:
+        return 2
     for path, rows in pending.items():
         (root / path).write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
         print(f"{path}: lowered to {sum(rows.values())} finding(s)")
@@ -607,6 +724,11 @@ def self_test(*, only_prose=False):
         put(hot_file, allocation + unmatched)
         put(dash_ledger, f"1 {dash_file}\n")
         put(words_ledger, f"1 fixture-key {word_file}\n")
+        entity = "Oak Meadow Inc.\n"
+        put(surface.ENTITY_FILE, entity)
+        put(surface.PHRASES_FILE, "an unrelated" + " fixture phrase\n")
+        put("LICENSE", entity)
+        put(surface.CLI_FILE, "#[derive(Subcommand)]\npub enum Commands {\n    Sample,\n}\n")
         save()
         git(root, "tag", "bootstrap")
         put(rust_ledger, json.dumps({rust_file: 2, remove_file: 1}))
@@ -619,11 +741,53 @@ def self_test(*, only_prose=False):
         git(root, "tag", "base")
         expect(0, "clean")
         expect(0, "clean bootstrap", base="bootstrap")
+        if not only_prose:
+            public = "--with-public-surface"
+            expect(0, "public surface counts match", public, mentions=("check_public_surface: OK",))
+            put(dash_file, f"Sentence {dash} next {dash} end.\n")
+            expect(1, "public surface failure", public, mentions=("check_public_surface: FAIL", DASH))
+            reset()
+            put(surface.ENTITY_FILE, "")
+            expect(2, "public surface cannot run", public, mentions=(surface.ENTITY_FILE, "inconclusive"))
+            put("extra.sh", comment)
+            expect(1, "prose failure takes precedence", public,
+                   mentions=(surface.ENTITY_FILE, "inconclusive", "extra.sh:1: remove the prose comment"))
+            put(rust_file, suppression * 3)
+            put(hot_file, allocation * 2 + unmatched * 2)
+            expect(1, "other rules still report findings", public,
+                   mentions=(RUST, KNOWN, UNMATCHED, "extra.sh:1: remove the prose comment"))
+            reset()
         (root / prose_link).unlink()
         put(prose_link, comment)
         put(prose_ledger, json.dumps({prose_file: 1, prose_link: 1, HOT_SCRIPT: hot_prose_count}, sort_keys=True))
         expect(1, "symlink target cannot establish a prose ceiling", base="bootstrap",
                mentions=(prose_link, "base=0"))
+        reset()
+
+        yaml_file = "examples/foo/graph.yaml"
+        scan_script = "tools/scripts/check_no_prose_comments.py"
+        scanner = (root / scan_script).read_text(encoding="utf-8")
+        old_rows = (root / prose_ledger).read_text(encoding="utf-8")
+        put(scan_script, scanner.replace(f"SCOPE_VERSION = {prose.SCOPE_VERSION}\n", ""))
+        put(yaml_file, comment + "nodes: []\n")
+        save()
+        git(root, "tag", "before-yaml")
+        put(scan_script, scanner)
+        rows = {**json.loads(old_rows), yaml_file: 1}
+        put(prose_ledger, json.dumps(rows, sort_keys=True))
+        expect(0, "existing YAML at expanded scope", base="before-yaml")
+        git(root, "add", ".")
+        expect(0, "existing YAML staged at expanded scope", base="before-yaml")
+        put(yaml_file, comment * 2 + "nodes: []\n")
+        put(prose_ledger, json.dumps({**rows, yaml_file: 2}, sort_keys=True))
+        expect(1, "YAML increase at expanded scope", base="before-yaml", mentions=(yaml_file, "base=1"))
+        put(yaml_file, comment + "nodes: []\n")
+        put(prose_ledger, json.dumps(rows, sort_keys=True))
+        save()
+        git(root, "tag", "after-yaml")
+        put(yaml_file, comment * 2 + "nodes: []\n")
+        put(prose_ledger, json.dumps({**rows, yaml_file: 2}, sort_keys=True))
+        expect(1, "YAML increase after expansion", base="after-yaml", mentions=(yaml_file, "base=1"))
         reset()
 
         bumps = [
@@ -650,7 +814,7 @@ def self_test(*, only_prose=False):
                 expect(1, "stale prose count", mentions=(PROSE, prose_file, "actual=0"))
                 reset()
                 put("new.sh", comment)
-                expect(1, "untracked prose", mentions=(PROSE, "new.sh", "base=0"))
+                expect(1, "untracked prose", mentions=(PROSE, "new.sh:1: remove the prose comment", "base=0"))
                 reset()
                 if only_prose:
                     return 0
@@ -729,15 +893,21 @@ def self_test(*, only_prose=False):
     return 0
 
 
-def main(argv=None):
+def build_parser():
     parser = argparse.ArgumentParser(description='Check measured lint debt against the working ledger and Git base')
     parser.add_argument("--base-ref", help="Git commit that limits the working ledger")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--ratchet-down", action="store_true", help="lower JSON counts to measured counts")
     mode.add_argument("--self-test", action="store_true", help="run isolated Git and lexer fixtures")
+    mode.add_argument("--with-public-surface", action="store_true", help="reuse the public surface measurements")
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        return self_test() if args.self_test else check(ROOT, args.base_ref, args.ratchet_down)
+        return self_test() if args.self_test else check(ROOT, args.base_ref, args.ratchet_down, args.with_public_surface)
     except (CannotRun, surface.CannotRun, OSError, ValueError, SyntaxError) as exc:
         print(f"check_debt_ratchet: cannot run: {exc}", file=sys.stderr)
         return 2

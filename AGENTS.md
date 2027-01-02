@@ -3,7 +3,7 @@
 ## Before you run anything
 
 - Never run `cargo test --workspace`. Shared-memory suites can deadlock across test binaries. Read the affected crate's guide even when only running its tests. Run shared-memory binaries one at a time with `-- --test-threads=1`; build the cdylibs named in each test header first.
-- For one core CI shard, run `./tools/scripts/ci_test_shard.sh cerulion_core <shard> 8` on Linux or `./tools/scripts/ci_test_shard.sh cerulion_core <shard> 9` on macOS. See the [core test map](docs/internals/core-testing.md) for serial fences and fixture builds.
+- See the [core test map](docs/internals/core-testing.md) for CI shard counts, the runnable shard command, serial fences, and fixture builds.
 - Run `./tools/scripts/verdict.sh --fast` for static gates, `./tools/scripts/verdict.sh` for full verification, or `./tools/scripts/verdict.sh --selftest` for gate fixtures. See [lint rules](lint/rules.json) for debt limits and fixes.
 - No hardware-in-the-loop runs in agent sessions. Replay executes node code and can drive hardware. Never run bare `cerulion clean` on a shared host; use `--report-only` for inspection.
 - Stop and remove only the processes, device images, browser profiles, and scratch files you created. Record process IDs when you launch them. Keep evidence. After device or browser work, check `adb devices`, `~/.android/avd`, and Chrome processes with `--user-data-dir`. Report other sessions' leftovers with size and age.

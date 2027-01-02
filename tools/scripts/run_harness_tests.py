@@ -114,11 +114,16 @@ def self_test():
     return 0
 
 
-def main():
+def build_parser():
     parser = argparse.ArgumentParser(description='Run offline harness unit tests')
     parser.add_argument("--harness-dir", type=Path, default=ROOT / "harness")
     parser.add_argument("--python", help="relaunch in an isolated process under this Python")
     parser.add_argument("--self-test", action="store_true")
+    return parser
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
     sys.dont_write_bytecode = True
     try:

@@ -335,9 +335,14 @@ def verify(repo, work, proof, cancellation):
           "and replay matched 1/1 data topics byte-for-byte.", flush=True)
 
 
-def main():
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--proof-parent", type=Path, help="Existing directory for retained evidence")
+    return parser
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
     repo = Path(__file__).resolve().parents[2]
     proof = Path(tempfile.mkdtemp(prefix="cerulion-proof.", dir=args.proof_parent)).resolve()

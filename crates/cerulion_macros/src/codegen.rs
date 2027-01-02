@@ -2877,6 +2877,29 @@ fn gen_cdylib(
 // ═════════════════════════════════════════════════════════════════════════
 
 #[cfg(test)]
+#[test]
+fn macro_policy_matches_cli_inference_corpus() {
+    for (attrs, fields, expected) in crate::trigger_cases::CASES {
+        let node = syn::parse_str(&format!("struct PolicyProbe {{ {fields} }}")).unwrap();
+        let fields = crate::parse::extract_field_attrs(&node).unwrap();
+        let attrs = syn::parse_str::<crate::parse::NodeAttr>(attrs).unwrap();
+        let actual = if crate::validate::validate(&attrs, &fields).is_empty() {
+            match ResolvedMacroPolicy::resolve(&attrs.node_level, &fields.inputs) {
+                Some(ResolvedMacroPolicy::Period(ms)) => format!("period:{ms}"),
+                Some(ResolvedMacroPolicy::Sync(ms)) => format!("sync:{ms}"),
+                Some(ResolvedMacroPolicy::UnboundedSync) => "unbounded".into(),
+                Some(ResolvedMacroPolicy::External) => "external".into(),
+                Some(ResolvedMacroPolicy::DataTrigger(name)) => format!("data:{name}"),
+                None => panic!("validation accepted a node without a policy"),
+            }
+        } else {
+            "refused".into()
+        };
+        assert_eq!(&actual, expected);
+    }
+}
+
+#[cfg(test)]
 mod advertised_attribute_parity_tests {
     //! **Every attribute the macro tells the user it accepts must reach the
     //! runtime, or be declared compile-time-only with a stated reason.**

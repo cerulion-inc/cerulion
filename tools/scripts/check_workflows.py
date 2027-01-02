@@ -5,9 +5,12 @@ import argparse
 import json
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
+
+from source_lexers import ShellLexer, shell_comments
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -92,6 +95,8 @@ UNTRUSTED = tuple(tuple(path.split(".")) for path in (
     "github.head_ref",
 ))
 CHANGES_RESULT = re.compile(r"needs\s*\.\s*changes\s*\.\s*result", re.IGNORECASE)
+NEED_RESULT = re.compile(r"needs(?:\s*\.\s*([A-Za-z_][\w-]*)|\s*\[\s*'([A-Za-z_][\w-]*)'\s*\])"
+                         r"(?:\s*\.\s*result|\s*\[\s*'result'\s*\])", re.IGNORECASE)
 ALWAYS = re.compile(r"\balways\s*\(\s*\)", re.IGNORECASE)
 STATUS_CALLS = {"always", "cancelled", "failure", "success"}
 CHANGES_GATE = re.compile(r"needs \. changes \. (?:result == 'success'|outputs \. [a-z_][a-z0-9_-]* == 'true')")
@@ -174,19 +179,7 @@ def top_level_conjuncts(tokens):
 def has_changes_guard(job, workflow):
     if ci_get(job, "continue-on-error", False) is not False:
         return False
-    shell_default = default_shell(job, default_shell(workflow))
-    for step in ci_get(job, "steps", []):
-        if ci_get(step, "continue-on-error", False) is not False:
-            continue
-        script = ci_get(step, "run")
-        shell = ci_get(step, "shell", shell_default)
-        if not isinstance(script, str) or shell not in (MISSING, "bash", "sh"):
-            continue
-        condition = ci_get(step, "if", MISSING)
-        if condition is not MISSING and (
-            not isinstance(condition, str) or not ALWAYS.fullmatch(expression(condition))
-        ):
-            continue
+    for step, script in result_check_steps(job, workflow):
         script = re.sub(r"\A[ \t\n]*(?:set -euo pipefail[ \t]*;?[ \t]*\n)?", "", script)
         sources = [r'\$\{\{\s*(?i:' + CHANGES_RESULT.pattern + r')\s*\}\}']
         env = ci_get(step, "env")
@@ -210,6 +203,126 @@ def has_changes_guard(job, workflow):
             if not GUARD_ECHO_TEXT.search(echo) and BALANCED_ECHO_QUOTES.fullmatch(echo):
                 return True
     return False
+
+
+def result_check_steps(job, workflow):
+    shell_default = default_shell(job, default_shell(workflow))
+    for step in ci_get(job, "steps", []):
+        if ci_get(step, "continue-on-error", False) is not False:
+            continue
+        script = ci_get(step, "run")
+        shell = ci_get(step, "shell", shell_default)
+        if not isinstance(script, str) or shell not in (MISSING, "bash", "sh"):
+            continue
+        condition = ci_get(step, "if", MISSING)
+        if condition is not MISSING and (
+            not isinstance(condition, str) or not ALWAYS.fullmatch(expression(condition))
+        ):
+            continue
+        yield step, script
+
+
+def result_dependency(match):
+    if match is not None and (ref := NEED_RESULT.fullmatch(match[1].strip())):
+        return (ref[1] or ref[2]).lower()
+
+
+def property_paths(tokens, root):
+    for i, token in enumerate(tokens):
+        if token != root or (i and tokens[i - 1] == "."):
+            continue
+        path, j = [root], i + 1
+        while j + 1 < len(tokens):
+            if tokens[j] == ".":
+                path.append(tokens[j + 1])
+                j += 2
+            elif (j + 2 < len(tokens) and tokens[j] == "[" and tokens[j + 2] == "]"
+                  and tokens[j + 1].startswith("'")):
+                path.append(tokens[j + 1][1:-1])
+                j += 3
+            else:
+                break
+        yield path
+
+
+SHELL_NAME = r"[A-Za-z_][A-Za-z_0-9]*"
+SHELL_VAR = re.compile(rf"\$(?:({SHELL_NAME})|\{{({SHELL_NAME})(?=[}}:#%+?/=-]))")
+SHELL_QUOTED = re.compile(r"""\\.|"(?:\\.|[^"\\])*"|\$'(?:\\.|[^'\\])*'|'[^']*'""", re.DOTALL)
+SHELL_PREFIX = re.compile(r"^(?:(?:if|then|elif|else|do|while|until|!|\{)\s+)+")
+SHELL_TEST = re.compile(r"^(?:\[\[?|test)\s+")
+SHELL_FOR = re.compile(rf"^for\s+({SHELL_NAME})\s+in\s+(.*)")
+
+
+def tested_results(script, sources):
+    def replace_expression(match):
+        if dep := result_dependency(match):
+            name = f"__result_{len(sources)}"
+            while name in script or name in sources:
+                name += "_"
+            sources[name] = dep
+            return "${" + name + "}"
+        return "unresolved"
+
+    script = EXPRESSION.sub(replace_expression, script)
+    lexer = ShellLexer(script, capture=True)
+    lexer.shell(capture=True)
+    for left, right in sorted(lexer.comments, reverse=True):
+        script = script[:left] + " " * (right - left) + script[right:]
+    for left, right in sorted(lexer.substitutions, reverse=True):
+        script = script[:left] + " " * (right - left) + script[right:]
+    loops = []
+
+    def dependencies(text):
+        loop_inputs = dict(loops)
+        for match in SHELL_VAR.finditer(text):
+            name = match[1] or match[2]
+            if name in loop_inputs:
+                yield from loop_inputs[name]
+            elif name in sources:
+                yield sources[name]
+
+    for left, right in sorted(lexer.commands):
+        command = script[left:right].replace("\\\n", "").strip()
+        command = SHELL_PREFIX.sub("", command)
+        if command == "done" and loops:
+            loops.pop()
+            continue
+        active = SHELL_QUOTED.sub(
+            lambda match: re.sub(r"\\.", " ", match[0]) if match[0].startswith('"') else "''", command
+        )
+        if match := SHELL_FOR.match(active):
+            loops.append((match[1], set(dependencies(match[2]))))
+        elif SHELL_TEST.match(active):
+            try:
+                head, *args = shlex.split(active)
+            except ValueError:
+                continue
+            if head in ("[", "[["):
+                end = "]" if head == "[" else "]]"
+                if not args or args.pop() != end:
+                    continue
+            if head != "[[" and args[:1] == ["!"]:
+                args = args[1:]
+            if head != "[[" and len(args) != 3:
+                continue
+            for i, op in enumerate(args[1:-1], 1):
+                if op in ("=", "==", "!="):
+                    yield from dependencies(args[i - 1])
+                    yield from dependencies(args[i + 1])
+        elif match := re.match(r"case\s+(.+?)\s+in(?:\s|$)", active):
+            yield from dependencies(match[1])
+
+
+def unchecked_results(job, needs, workflow):
+    remaining = {name.lower() for name in needs if name.lower() != "changes"}
+    for step, script in result_check_steps(job, workflow):
+        job_env, step_env = ci_get(job, "env"), ci_get(step, "env")
+        env = (job_env if isinstance(job_env, dict) else {}) | (step_env if isinstance(step_env, dict) else {})
+        sources = {name: dep for name, value in env.items()
+                   if re.fullmatch(SHELL_NAME, name) and isinstance(value, str)
+                   and (dep := result_dependency(EXPRESSION.fullmatch(value.strip())))}
+        remaining.difference_update(tested_results(script, sources))
+    return sorted(remaining)
 
 
 def inspect_mapping(node, where, issues):
@@ -290,7 +403,7 @@ def check(root):
                 job_path = f"{where}.jobs.{name}"
                 inspect_mapping(job, job_path, issues)
                 inspect_steps(job, job_path, issues)
-                if not is_ci:
+                if not isinstance(job, dict):
                     continue
                 needs = ci_get(job, "needs", [])
                 if isinstance(needs, str):
@@ -299,13 +412,19 @@ def check(root):
                         or not isinstance(ci_get(job, "steps", []), list)):
                     print(f"check_workflows: {job_path}: invalid needs or steps", file=sys.stderr)
                     return 2
-                if name == "lint-gates":
-                    inspect_routing(job, job_path, issues)
-                if not any(need.lower() == "changes" for need in needs):
-                    continue
                 condition = expression(str(ci_get(job, "if", "")))
                 tokens = TOKEN.findall(condition.lower())
                 calls = {name for name, arg in zip(tokens, tokens[1:]) if name in STATUS_CALLS and arg == "("}
+                needs_changes = any(need.lower() == "changes" for need in needs)
+                if (needs_changes or len(needs) >= 2) and ci_get(job, "continue-on-error", False) is not False:
+                    issues.append(f"{job_path}: remove job-level continue-on-error")
+                if "always" in calls or (len(needs) >= 2 and calls & {"failure", "cancelled"}):
+                    for need in unchecked_results(job, needs, value):
+                        issues.append(f"{job_path}: check needs.{need}.result in a run step")
+                if is_ci and name == "lint-gates":
+                    inspect_routing(job, job_path, issues)
+                if not needs_changes:
+                    continue
                 if not calls:
                     continue
                 if "always" in calls:
@@ -342,14 +461,33 @@ def self_test():
 """
     guarded = """      - env:
           CHANGES_RESULT: ${{ needs.changes.result }}
+          A_RESULT: ${{ needs.a.result }}
         run: |
           set -euo pipefail
           if [ "$CHANGES_RESULT" != success ]; then
             exit 1
           fi
-          echo checked
+          for part in "a=${A_RESULT}"; do
+            test "${part#*=}" = success || exit 1
+          done
 """
     valid_fan_in = clean + fan_in.replace("      - run: echo checked\n", guarded)
+    extra_fan_in = valid_fan_in.replace(
+        "needs: [changes, a]", "needs: [changes, a, lint-clippy-extra]"
+    ).replace(
+        ' "a=${A_RESULT}"', ' "a=${A_RESULT}" "lint-clippy-extra=${LINT_CLIPPY_EXTRA}"'
+    ).replace(
+        "          A_RESULT: ${{ needs.a.result }}\n",
+        "          A_RESULT: ${{ needs.a.result }}\n"
+        "          LINT_CLIPPY_EXTRA: ${{ needs.lint-clippy-extra.result }}\n",
+    )
+    missing_extra = extra_fan_in.replace(' "lint-clippy-extra=${LINT_CLIPPY_EXTRA}"', "")
+    extra_fixture = "check needs.lint-clippy-extra.result"
+    extra_test = 'test "$LINT_CLIPPY_EXTRA" = success'
+    extra_step = (
+        "      - env: {LINT_CLIPPY_EXTRA: '${{ needs.lint-clippy-extra.result }}'}\n"
+        f"        run: '{extra_test}'\n"
+    )
     single_need = fan_in.replace("[changes, a]", "[changes]")
     short_guard = '      - run: test "${{ needs.changes.result }}" = success\n'
     upper_fan_in = fan_in.replace("needs: [changes, a]", "NEEDS: [changes, j]").replace(
@@ -364,6 +502,11 @@ def self_test():
     merged_checkout = clean.replace("  a:\n", "  a:\n    env: &override {persist-credentials: true}\n").replace(
         "{persist-credentials: false}", "{<<: *override, persist-credentials: false}")
     cases = (
+        ("fan-in checks every result", valid_fan_in, 0, "checked 1 workflow"),
+        ("fan-in unused result alias", valid_fan_in.replace('"a=${A_RESULT}"', '"a=success"'),
+         1, "check needs.a.result"),
+        ("fan-in commented result alias", valid_fan_in.replace('for part in "a=${A_RESULT}"; do',
+          'for part in "a=success"; do # ${A_RESULT}'), 1, "check needs.a.result"),
         ("clean", clean, 0, "checked 1 workflow"),
         ("tag pin", clean.replace(checkout, "      - uses: Actions/Checkout@v4\n"), 1, "40-hex"),
         ("uppercase tag pin", clean.replace(checkout, tag_checkout), 1, "40-hex"),
@@ -433,6 +576,30 @@ def self_test():
         ("fan-in may skip failure", clean + fan_in.replace("always()", "always() && needs.changes.result == 'success'")
          .replace("      - run: echo checked\n", guarded), 1, "jobs.sum: fail the job"),
         ("fan-in valid", valid_fan_in, 0, "checked 1 workflow"),
+        ("fan-in extra result checked", extra_fan_in, 0, "checked 1 workflow"),
+        ("fan-in extra result checked separately", missing_extra + extra_step, 0, "checked 1 workflow"),
+        ("fan-in conditional extra check", missing_extra +
+         extra_step.replace("      - env:", "      - if: false\n        env:"), 1, extra_fixture),
+        *((f"fan-in extra result only logged: {run}", missing_extra + "          " + run + "\n", 1, extra_fixture)
+          for run in ("echo '$LINT_CLIPPY_EXTRA'", 'echo "${LINT_CLIPPY_EXTRA}"',
+                      'echo "${{ needs.lint-clippy-extra.result }}"',
+                      """test '$LINT_CLIPPY_EXTRA' = success""",
+                      'for part in "$LINT_CLIPPY_EXTRA"; do echo "$part"; done')),
+        *((f"fan-in extra result custom shell: {shell}", missing_extra +
+           extra_step.replace(f"run: '{extra_test}'", f"shell: {shell}\n        run: |\n          # {extra_test}"),
+           1, extra_fixture) for shell in ("bash -e {0}", "python")),
+        ("fan-in job tolerates error", extra_fan_in.replace("    needs:", "    continue-on-error: true\n    needs:"),
+         1, "remove job-level continue-on-error"),
+        ("classifier consumer tolerates error", clean +
+         single_need.replace("    if: ${{ always() }}", "    continue-on-error: true"),
+         1, "remove job-level continue-on-error"),
+        *((f"fan-in drops result with {call}", missing_extra.replace("always()", call), 1, extra_fixture)
+          for call in ("!cancelled()", "FaIlUrE()", "CANCELLED()")),
+        ("fan-in direct result comparison", missing_extra + '          [ "${{ needs.lint-clippy-extra.result }}" = success ]\n',
+         0, "checked 1 workflow"),
+        ("fan-in case result comparison", missing_extra +
+         '          case "$LINT_CLIPPY_EXTRA" in success) ;; *) exit 1 ;; esac\n',
+         0, "checked 1 workflow"),
         ("fan-in stderr echo", valid_fan_in.replace("            exit 1", '            echo "failed" >&2\n'
          "            exit 1"), 0, "checked 1 workflow"),
         ("fan-in fi comment", valid_fan_in.replace("          fi\n", "          fi # stop on failure\n"),
@@ -494,10 +661,15 @@ def self_test():
     return 0
 
 
-def main():
+def build_parser():
     parser = argparse.ArgumentParser(description='Check GitHub Actions workflow policy')
     parser.add_argument("--repo", type=Path, default=ROOT)
     parser.add_argument("--self-test", action="store_true")
+    return parser
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
     return self_test() if args.self_test else check(args.repo)
 

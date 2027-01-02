@@ -133,13 +133,18 @@ def self_test():
     return 0
 
 
-def main():
+def build_parser():
     parser = argparse.ArgumentParser(description='Check required workflow classifier outputs')
     parser.add_argument("--classes-file", type=Path, help="classifier stdout")
     parser.add_argument("--github-output", type=Path, help="append only after every class validates")
     parser.add_argument("--self-test", action="store_true")
     for key in CLASSES:
         parser.add_argument("--" + key.replace("_", "-"), help=f"overrides the {key.upper()} environment value")
+    return parser
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
     if args.self_test:
         return self_test()

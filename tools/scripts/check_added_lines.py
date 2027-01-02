@@ -868,8 +868,7 @@ def self_test():
     return 0
 
 
-def run(argv):
-    """The command line. Returns an exit code."""
+def build_parser():
     parser = argparse.ArgumentParser(
         prog="check_added_lines.py",
         description="Refuse a typographic dash on any line a pull request adds.")
@@ -884,6 +883,12 @@ def run(argv):
                         help="read `git diff` output from FILE, or `-` for stdin, instead of git")
     parser.add_argument("--self-test", action="store_true",
                         help="run the self-test and exit")
+    return parser
+
+
+def run(argv):
+    """The command line. Returns an exit code."""
+    parser = build_parser()
     args = parser.parse_args(argv)
 
     if args.self_test and (args.diff or args.base != DEFAULT_BASE

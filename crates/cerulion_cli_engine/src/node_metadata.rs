@@ -247,8 +247,6 @@ fn try_parse_macro_node(source: &str, node_type: &str) -> CliResult<Option<NodeM
 
     let mut inputs = Vec::new();
     let mut outputs = Vec::new();
-    let mut single_trigger_input: Option<String> = None;
-    let mut multiple_triggers = false;
     // The inputs declaring `consume = latest`, checked against the node's
     // policy once it is known.
     let mut latest_inputs: Vec<String> = Vec::new();
@@ -549,13 +547,6 @@ fn try_parse_macro_node(source: &str, node_type: &str) -> CliResult<Option<NodeM
             // Plain field (e.g. `tick_count: u32`); not a port.
             continue;
         }
-        if is_trigger {
-            if single_trigger_input.is_some() {
-                multiple_triggers = true;
-            } else {
-                single_trigger_input = Some(port_name.clone());
-            }
-        }
         let type_ident = field_type_ident(&field.ty);
         let imported: Option<ImportSchema> = match type_ident.as_deref() {
             None => None,
@@ -636,13 +627,8 @@ fn try_parse_macro_node(source: &str, node_type: &str) -> CliResult<Option<NodeM
         }
     }
 
-    let policy = macro_attr.and_then(macro_attr_to_policy).or_else(|| {
-        if multiple_triggers {
-            None
-        } else {
-            single_trigger_input.map(|input_name| MacroPolicy::DataTrigger { input_name })
-        }
-    });
+    let attrs = MacroTriggerAttrs::read(macro_attr, node_type)?;
+    let policy = attrs.policy(node_type, &inputs)?;
     // The macro refuses `consume = latest` on any input of a Sync node.
     if matches!(
         policy,
@@ -659,8 +645,8 @@ fn try_parse_macro_node(source: &str, node_type: &str) -> CliResult<Option<NodeM
     Ok(Some(NodeMetadata {
         node_type: node_type.to_string(),
         policy,
-        throttle_ms: macro_attr.and_then(macro_attr_throttle_ms),
-        tick_within_ms: macro_attr.and_then(macro_attr_tick_within_ms),
+        throttle_ms: attrs.throttle,
+        tick_within_ms: attrs.tick_within,
         inputs,
         outputs,
     }))
@@ -2415,76 +2401,6 @@ fn external_schema_name(prefix: &[String], leaf: &str) -> String {
 /// simple paths like `Image` and `sensor_msgs::Image`. Returns
 /// `None` for tuples, references, generics, function pointers,
 /// etc.
-/// Parse a Rust integer literal as printed by
-/// [`proc_macro2::Literal`]'s `to_string` (its `Display`) into a `u64`.
-///
-/// Rust accepts visual underscores inside numeric literals
-/// (`100_000`) and optional type suffixes (`100u64`, `0x1A_u32`,
-/// etc.). `Literal::to_string()` preserves the source formatting
-/// verbatim, so a naive `parse::<u64>()` rejects both shapes. This
-/// helper:
-///
-/// 1. Strips a trailing type suffix (any non-digit tail starting
-///    with a letter).
-/// 2. Removes underscores.
-/// 3. Detects hex / oct / bin prefixes and parses with the right
-///    radix.
-///
-/// Returns `None` for negatives, floats, byte/char/string
-/// literals, or anything else that doesn't fit a non-negative
-/// integer.
-fn parse_int_literal(raw: &str) -> Option<u64> {
-    let s = raw.trim();
-    // Reject anything that obviously isn't an integer literal.
-    if s.is_empty() || s.starts_with('"') || s.starts_with('\'') || s.starts_with('b') {
-        // Note: a Rust integer literal can technically begin with
-        // `0b` (binary) — that's caught by the radix branch below;
-        // a bare leading `b` indicates a byte/string literal.
-        if !(s.starts_with("0b") || s.starts_with("0B")) {
-            return None;
-        }
-    }
-    if s.contains('.') {
-        return None;
-    }
-    // Strip optional type suffix. Suffix starts at the first
-    // letter that isn't part of the radix prefix.
-    let (digits_with_underscores, _suffix) = match s.as_bytes() {
-        [b'0', b'x' | b'X', ..] | [b'0', b'o' | b'O', ..] | [b'0', b'b' | b'B', ..] => {
-            // Skip radix prefix (2 chars), then find first
-            // non-hex/digit char as suffix start.
-            let prefix = &s[..2];
-            let rest = &s[2..];
-            let suffix_start = rest.find(|c: char| !c.is_ascii_hexdigit() && c != '_');
-            match suffix_start {
-                Some(idx) => (format!("{}{}", prefix, &rest[..idx]), &rest[idx..]),
-                None => (s.to_string(), ""),
-            }
-        }
-        _ => {
-            let suffix_start = s.find(|c: char| !c.is_ascii_digit() && c != '_');
-            match suffix_start {
-                Some(idx) => (s[..idx].to_string(), &s[idx..]),
-                None => (s.to_string(), ""),
-            }
-        }
-    };
-    let no_underscores: String = digits_with_underscores
-        .chars()
-        .filter(|c| *c != '_')
-        .collect();
-    let (radix, digits) = match no_underscores.as_bytes() {
-        [b'0', b'x' | b'X', ..] => (16u32, &no_underscores[2..]),
-        [b'0', b'o' | b'O', ..] => (8u32, &no_underscores[2..]),
-        [b'0', b'b' | b'B', ..] => (2u32, &no_underscores[2..]),
-        _ => (10u32, no_underscores.as_str()),
-    };
-    if digits.is_empty() {
-        return None;
-    }
-    u64::from_str_radix(digits, radix).ok()
-}
-
 fn field_type_ident(ty: &syn::Type) -> Option<String> {
     let syn::Type::Path(type_path) = ty else {
         return None;
@@ -2492,135 +2408,135 @@ fn field_type_ident(ty: &syn::Type) -> Option<String> {
     type_path.path.segments.last().map(|s| s.ident.to_string())
 }
 
-/// Translate the macro attribute `#[cerulion_node(...)]` arg list
-/// into a `MacroPolicy`. Returns `None` for the bare
-/// `#[cerulion_node]` form (no parens) — the macro's only
-/// remaining policy signal in that case is a `#[input(trigger)]`
-/// field, which the caller threads in separately.
-///
-/// The token-level scan walks the attribute's args looking for
-/// recognizable shapes:
-///
-/// - `period_ms = N`     → `Period { period_ms: N }`
-/// - `sync_window_ms = N`→ `Sync { window_ms: N }`
-/// - `external`          → `External`
-///
-/// Mixed args (e.g. `period_ms = 10, external`) are macro-time
-/// errors; we mirror the macro's precedence (period > sync >
-/// external) and pick the first match.
-///
-/// Uses `TokenTree` directly rather than `parse_nested_meta`
-/// because the latter requires the callback to consume the value
-/// of name-value args; incorrect handling makes `parse_nested_meta`
-/// error out before reaching the following bare ident. Token-level
-/// scan is simpler and tolerant of mixed shapes.
-fn macro_attr_to_policy(attr: &syn::Attribute) -> Option<MacroPolicy> {
-    let syn::Meta::List(meta_list) = &attr.meta else {
-        return None;
-    };
-    use proc_macro2::TokenTree;
-    let tokens: Vec<TokenTree> = meta_list.tokens.clone().into_iter().collect();
-    let mut i = 0;
-    while i < tokens.len() {
-        if let TokenTree::Ident(ident) = &tokens[i] {
-            let name = ident.to_string();
-            // Look ahead for `= <literal>` to extract the value.
-            // `proc_macro2::Literal::to_string()` preserves
-            // source-level formatting — `100_000` returns
-            // `"100_000"`, `100u64` returns `"100u64"`. Strip
-            // underscores (which Rust accepts in numeric literals as
-            // visual separators) and any trailing type suffix before
-            // parsing.
-            let value: Option<u64> = if i + 2 < tokens.len() {
-                if let (TokenTree::Punct(p), TokenTree::Literal(lit)) =
-                    (&tokens[i + 1], &tokens[i + 2])
-                {
-                    if p.as_char() == '=' {
-                        parse_int_literal(&lit.to_string())
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            match name.as_str() {
-                "period_ms" => {
-                    if let Some(period_ms) = value {
-                        return Some(MacroPolicy::Period { period_ms });
-                    }
-                }
-                "sync_window_ms" => {
-                    if let Some(window_ms) = value {
-                        return Some(MacroPolicy::Sync { window_ms });
-                    }
-                }
-                "unbounded_sync" => {
-                    return Some(MacroPolicy::UnboundedSync);
-                }
-                "external" => {
-                    return Some(MacroPolicy::External);
-                }
-                _ => {}
-            }
-        }
-        i += 1;
-    }
-    None
+#[derive(Default)]
+struct MacroTriggerAttrs {
+    period: Option<u64>,
+    window: Option<u64>,
+    unbounded: bool,
+    external: bool,
+    throttle: Option<u64>,
+    tick_within: Option<u64>,
 }
 
-/// Read the node-level `throttle_ms = N` rate cap off the
-/// `#[cerulion_node(...)]` attribute, or `None` when the node declares none.
-///
-/// A sibling of [`macro_attr_to_policy`] rather than part of it: a rate cap is
-/// not a trigger policy, it STACKS with one, and the macro rejects it only
-/// beside `period_ms`. Same token walk, same numeric-literal handling
-/// (underscores and a type suffix are both legal in the source).
-///
-/// A repeated `throttle_ms` reads as the LAST value, because the macro assigns
-/// each occurrence in sequence and the compiled node therefore carries the
-/// last one. Stopping at the first would let the report name a cap the node
-/// does not have.
-fn macro_attr_throttle_ms(attr: &syn::Attribute) -> Option<u64> {
-    macro_attr_last_u64(attr, "throttle_ms")
-}
-
-/// Read the node-level `tick_within_ms = N` tick deadline off the
-/// `#[cerulion_node(...)]` attribute, or `None` when the node declares none.
-/// A repeated key reads as its last value, as the macro assigns each occurrence
-/// in sequence.
-fn macro_attr_tick_within_ms(attr: &syn::Attribute) -> Option<u64> {
-    macro_attr_last_u64(attr, "tick_within_ms")
-}
-
-/// The integer of the LAST `key = <literal>` in the attribute's argument list,
-/// or `None` when the key is absent.
-fn macro_attr_last_u64(attr: &syn::Attribute, key: &str) -> Option<u64> {
-    let syn::Meta::List(meta_list) = &attr.meta else {
-        return None;
-    };
-    use proc_macro2::TokenTree;
-    let tokens: Vec<TokenTree> = meta_list.tokens.clone().into_iter().collect();
-    let mut found: Option<u64> = None;
-    for i in 0..tokens.len() {
-        let TokenTree::Ident(ident) = &tokens[i] else {
-            continue;
+impl MacroTriggerAttrs {
+    fn read(attr: Option<&syn::Attribute>, node_type: &str) -> CliResult<Self> {
+        let mut values = Self::default();
+        let Some(attr) = attr.filter(|attr| matches!(attr.meta, syn::Meta::List(_))) else {
+            return Ok(values);
         };
-        if ident != key || i + 2 >= tokens.len() {
-            continue;
-        }
-        if let (TokenTree::Punct(p), TokenTree::Literal(lit)) = (&tokens[i + 1], &tokens[i + 2]) {
-            if p.as_char() == '=' {
-                if let Some(value) = parse_int_literal(&lit.to_string()) {
-                    found = Some(value);
+        let invalid =
+            |message: &str| CliError::Validation(format!("node `{node_type}`: {message}"));
+        let args = attr
+            .parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            )
+            .map_err(|e| invalid(&e.to_string()))?;
+        for arg in args {
+            let Some(key) = arg.path().get_ident() else {
+                continue;
+            };
+            let key = key.to_string();
+            let slot = match key.as_str() {
+                "period_ms" => &mut values.period,
+                "sync_window_ms" => &mut values.window,
+                "throttle_ms" => &mut values.throttle,
+                "tick_within_ms" => &mut values.tick_within,
+                "unbounded_sync" | "external" => {
+                    if !matches!(arg, syn::Meta::Path(_)) {
+                        return Err(invalid(&format!("`{key}` must be a bare flag")));
+                    }
+                    if key == "unbounded_sync" {
+                        values.unbounded = true;
+                    } else {
+                        values.external = true;
+                    }
+                    continue;
                 }
+                _ => continue,
+            };
+            let syn::Meta::NameValue(arg) = arg else {
+                return Err(invalid(&format!("`{key}` requires an integer")));
+            };
+            let syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Int(literal),
+                ..
+            }) = arg.value
+            else {
+                return Err(invalid(&format!("`{key}` requires an integer")));
+            };
+            *slot = Some(
+                literal
+                    .base10_parse()
+                    .map_err(|e| invalid(&format!("`{key}`: {e}")))?,
+            );
+        }
+        for (key, value) in [
+            ("period_ms", values.period),
+            ("sync_window_ms", values.window),
+            ("throttle_ms", values.throttle),
+            ("tick_within_ms", values.tick_within),
+        ] {
+            if value == Some(0) {
+                return Err(invalid(&format!("`{key}` must be > 0")));
             }
         }
+        if values.throttle.is_some() && values.period.is_some() {
+            return Err(invalid("`throttle_ms` cannot be combined with `period_ms`"));
+        }
+        Ok(values)
     }
-    found
+
+    fn policy(&self, node_type: &str, inputs: &[PortDef]) -> CliResult<Option<MacroPolicy>> {
+        let mut triggers = inputs.iter().filter(|input| input.trigger);
+        let (first, multiple) = (triggers.next(), triggers.next().is_some());
+        let invalid =
+            |message: &str| CliError::Validation(format!("node `{node_type}`: {message}"));
+        let sync = self.window.is_some() || self.unbounded;
+        if first.is_some() && (self.period.is_some() || self.external) {
+            return Err(invalid(
+                "cannot combine `#[input(trigger)]` with `period_ms` or `external`",
+            ));
+        }
+        if self.window.is_some() && self.unbounded {
+            return Err(invalid(
+                "cannot specify both `sync_window_ms` and `unbounded_sync`",
+            ));
+        }
+        if [self.period.is_some(), self.external, sync]
+            .into_iter()
+            .filter(|set| *set)
+            .count()
+            > 1
+        {
+            return Err(invalid("only one of `period_ms`, `sync_window_ms`, `unbounded_sync`, or `external` can be specified"));
+        }
+        if sync && first.is_none() {
+            return Err(invalid("sync requires trigger inputs"));
+        }
+        if multiple && !sync {
+            return Err(invalid(
+                "multiple trigger inputs require `sync_window_ms` or `unbounded_sync`",
+            ));
+        }
+        Ok(if let Some(period_ms) = self.period {
+            Some(MacroPolicy::Period { period_ms })
+        } else if let Some(window_ms) = self.window {
+            Some(MacroPolicy::Sync { window_ms })
+        } else if self.unbounded {
+            Some(MacroPolicy::UnboundedSync)
+        } else if self.external {
+            Some(MacroPolicy::External)
+        } else {
+            first.map(|input| MacroPolicy::DataTrigger {
+                input_name: input.name.clone(),
+            })
+        })
+    }
 }
+
+#[cfg(test)]
+#[path = "../../cerulion_macros/src/trigger_cases.rs"]
+mod trigger_cases;
 
 #[cfg(test)]
 mod tests {
@@ -2638,51 +2554,21 @@ mod tests {
 
     #[test]
     fn macro_policy_inference_matches_canonical_trigger_rules() {
-        let plain = "#[input] plain: Vector3";
-        let one_trigger = "#[input(trigger)] event: Vector3";
-        let two_triggers = "#[input(trigger)] a: Vector3, #[input(trigger)] b: Vector3";
-        for (attrs, fields, expected) in [
-            (
-                "period_ms = 1_234u64",
-                plain,
-                Some(MacroPolicy::Period { period_ms: 1_234 }),
-            ),
-            ("external", plain, Some(MacroPolicy::External)),
-            (
-                "sync_window_ms = 25",
-                one_trigger,
-                Some(MacroPolicy::Sync { window_ms: 25 }),
-            ),
-            (
-                "sync_window_ms = 25",
-                two_triggers,
-                Some(MacroPolicy::Sync { window_ms: 25 }),
-            ),
-            (
-                "unbounded_sync",
-                one_trigger,
-                Some(MacroPolicy::UnboundedSync),
-            ),
-            (
-                "unbounded_sync",
-                two_triggers,
-                Some(MacroPolicy::UnboundedSync),
-            ),
-            (
-                "throttle_ms = 7",
-                one_trigger,
-                Some(MacroPolicy::DataTrigger {
-                    input_name: "event".into(),
-                }),
-            ),
-            ("", plain, None),
-            ("", two_triggers, None),
-        ] {
+        for (attrs, fields, expected) in trigger_cases::CASES {
             let source = format!("#[cerulion_node({attrs})] struct PolicyProbe {{ {fields} }}");
-            let parsed = try_parse_macro_node(&source, "policy_probe")
-                .unwrap()
-                .unwrap();
-            assert_eq!(parsed.policy, expected, "{source}");
+            let actual = match try_parse_macro_node(&source, "policy_probe") {
+                Ok(Some(metadata)) => match metadata.policy {
+                    Some(MacroPolicy::Period { period_ms }) => format!("period:{period_ms}"),
+                    Some(MacroPolicy::Sync { window_ms }) => format!("sync:{window_ms}"),
+                    Some(MacroPolicy::UnboundedSync) => "unbounded".into(),
+                    Some(MacroPolicy::External) => "external".into(),
+                    Some(MacroPolicy::DataTrigger { input_name }) => format!("data:{input_name}"),
+                    other => panic!("unexpected policy {other:?}: {source}"),
+                },
+                Err(CliError::Validation(_)) => "refused".into(),
+                other => panic!("unexpected result {other:?}: {source}"),
+            };
+            assert_eq!(&actual, expected, "{source}");
         }
     }
 
@@ -2903,7 +2789,7 @@ pub extern "C" fn cerulion_node_info() -> *const std::ffi::c_char {
 use cerulion_core::prelude::*;
 use native_ros2_messages::geometry_msgs::Vector3;
 
-#[cerulion_node(period_ms = 10)]
+#[cerulion_node]
 #[derive(Default)]
 struct MixedNode {
     #[input(trigger, backpressure = block, depth = 4)]
@@ -3541,7 +3427,7 @@ struct CamNode {
         // `proc_macro2::Literal::to_string()` preserves the
         // underscore separator, so `100_000` arrives at our parser
         // as the string "100_000". Naive `parse::<u64>()` rejects
-        // it; `parse_int_literal` strips the underscores.
+        // it.
         let tmp = TempDir::new().unwrap();
         let src = r#"
 use cerulion_core::prelude::*;
@@ -3565,7 +3451,7 @@ struct CamNode {
     #[test]
     fn parse_macro_node_period_attr_with_type_suffix() {
         // `Literal::to_string()` also preserves type suffixes
-        // (`100u64`). `parse_int_literal` strips them.
+        // (`100u64`).
         let tmp = TempDir::new().unwrap();
         let src = r#"
 use cerulion_core::prelude::*;
@@ -3584,45 +3470,6 @@ struct CamNode {
             Some(MacroPolicy::Period { period_ms: 50 }),
             "type-suffixed literals must round-trip"
         );
-    }
-
-    // Direct unit tests for `parse_int_literal` — exercise the
-    // shapes `proc_macro2::Literal::to_string()` actually produces.
-
-    #[test]
-    fn parse_int_literal_plain_decimal() {
-        assert_eq!(super::parse_int_literal("100"), Some(100));
-        assert_eq!(super::parse_int_literal("0"), Some(0));
-    }
-
-    #[test]
-    fn parse_int_literal_underscores() {
-        assert_eq!(super::parse_int_literal("100_000"), Some(100_000));
-        assert_eq!(super::parse_int_literal("1_000_000"), Some(1_000_000));
-    }
-
-    #[test]
-    fn parse_int_literal_type_suffixes() {
-        assert_eq!(super::parse_int_literal("100u64"), Some(100));
-        assert_eq!(super::parse_int_literal("50_000u32"), Some(50_000));
-        assert_eq!(super::parse_int_literal("42usize"), Some(42));
-    }
-
-    #[test]
-    fn parse_int_literal_radix_prefixes() {
-        assert_eq!(super::parse_int_literal("0x1A"), Some(0x1A));
-        assert_eq!(super::parse_int_literal("0x1A_u32"), Some(0x1A));
-        assert_eq!(super::parse_int_literal("0b1010"), Some(0b1010));
-        assert_eq!(super::parse_int_literal("0o777"), Some(0o777));
-    }
-
-    #[test]
-    fn parse_int_literal_rejects_non_integers() {
-        assert_eq!(super::parse_int_literal("1.5"), None);
-        assert_eq!(super::parse_int_literal("\"100\""), None);
-        assert_eq!(super::parse_int_literal("'x'"), None);
-        assert_eq!(super::parse_int_literal(""), None);
-        assert_eq!(super::parse_int_literal("0x"), None);
     }
 
     #[test]
