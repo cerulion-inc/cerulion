@@ -762,12 +762,13 @@ pub fn runtime_distro_mismatch(baked: &str) -> Option<(String, String)> {
 /// kilted 160 B: the 8-byte `impl_` write lands PAST the caller's
 /// struct).
 pub const DISTRO_MISMATCH_REFUSAL: &str = concat!(
-    "rmw_cerulion: this .so was built for a DIFFERENT ROS distro than this environment — ",
+    "rmw_cerulion: this .so was built for a DIFFERENT ROS distro than this environment, ",
     "refusing at the named entry point (see entry=) BEFORE touching the caller's memory. ",
     "Per-distro ABI (rmw_init_options_t layout, introspection MessageMember stride, GID ",
     "width) means proceeding would corrupt the caller's init options or crash at the first ",
-    "typed operation. Rebuild rmw_cerulion inside the runtime distro (bindgen against its ",
-    "installed headers), or fix ROS_DISTRO."
+    "typed operation. On ROS 2 Humble, install the `cerulion-rmw-humble` Debian package ",
+    "(apt install cerulion-rmw-humble). Otherwise rebuild rmw_cerulion inside the runtime ",
+    "distro (bindgen against its installed headers), or fix ROS_DISTRO."
 );
 
 /// The exports that carry the era guard — a CLOSED set, so a call site
@@ -1581,7 +1582,7 @@ mod tests {
         // case is caught by the era_claim_for_observed oracles).
         assert!(
             BINDINGS_SOURCE == "vendored" || BUILT_FOR_DISTRO != VENDORED_DEV_DISTRO,
-            "generated bindings must never bake the unclaimed marker:              bindings_source={BINDINGS_SOURCE} built_for_distro={BUILT_FOR_DISTRO}"
+            "generated bindings must never bake the unclaimed marker: bindings_source={BINDINGS_SOURCE} built_for_distro={BUILT_FOR_DISTRO}"
         );
     }
 

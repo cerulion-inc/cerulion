@@ -150,13 +150,24 @@ pub fn spawn_argv(entry: &Ros2Entry, workspace_root: &Path) -> CliResult<Vec<Str
 /// `librmw_cerulion.so` is a loud preflight error (the deployment
 /// precondition, named with its remediation).
 pub fn stage_ros2_child_env() -> CliResult<Vec<(String, String)>> {
-    let lib_dir = ros2_cmd::resolve_lib_dir()?;
-    let ament_prefix = ros2_cmd::stage_ament_prefix(&lib_dir)?;
+    let dirs = ros2_cmd::resolve_lib_dirs()?;
+    stage_ros2_child_env_for_dirs(&dirs)
+}
+
+/// Stage the ROS 2 child environment for a graph entry given explicit
+/// rmw and heap-hook directories.
+pub fn stage_ros2_child_env_for_dirs(dirs: &ros2_cmd::LibDirs) -> CliResult<Vec<(String, String)>> {
+    let ament_prefix = ros2_cmd::stage_ament_prefix(&dirs.rmw_dir)?;
     // A graph entry has no `--adopt-take`
-    // flag to pass, so no launch gate has run for this child — the stager
+    // flag to pass, so no launch gate has run for this child: the stager
     // refuses an ambient `CERULION_RMW_ADOPT_TAKE` rather than letting the
     // child adopt without the host, hook and preload-order checks.
-    ros2_cmd::stage_base_child_env(&lib_dir, &ament_prefix, ros2_cmd::AdoptTakeGate::NotRun)
+    ros2_cmd::stage_base_child_env_with_hook_dir(
+        &dirs.rmw_dir,
+        &dirs.hook_dir,
+        &ament_prefix,
+        ros2_cmd::AdoptTakeGate::NotRun,
+    )
 }
 
 /// What a ros2 child's mid-run exit means for the run. Pure — the
