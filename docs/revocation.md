@@ -501,5 +501,5 @@ offline.
 | Mid-session eviction sweep | `cerulion_remoted::wire::run_revocation_sweep` |
 | Account service endpoints | `cerulion_accountd::api` (`/v1/robots` list, `/v1/robots/{id}/{revoke,access}`, `/v1/devices/{id}/revoke`) + `Ca::issue_epoch` |
 | Team & access page (hosted) | `cerulion_accountd::team` (`GET /team`) + `crates/cerulion_accountd/assets/team.html` |
-| Studio host (entry point + handshake) | `cerulion-studio` → `native/studio-shell/src/team_panel.rs` + `src/bin/shell.rs` (the third child webview) |
+| Studio host (entry point + handshake) | `cerulion-studio` starts the shell binary, which opens the third child webview using `native/studio-shell/src/team_panel.rs` |
 | CLI + engine | `cerulion_cli` (`account devices`) + `cerulion_cli_engine::account_cmd` |

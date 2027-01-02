@@ -65,6 +65,46 @@ fn to_snake_case(name: &str) -> String {
     out
 }
 
+/// A validated declaration's trigger policy, shared by both metadata emitters.
+enum ResolvedMacroPolicy {
+    Period(u64),
+    Sync(u64),
+    UnboundedSync,
+    External,
+    DataTrigger(String),
+}
+
+impl ResolvedMacroPolicy {
+    fn resolve(attrs: &crate::parse::NodeLevelAttrs, inputs: &[FieldInputAttr]) -> Option<Self> {
+        if let Some(ms) = attrs.period_ms {
+            Some(Self::Period(ms))
+        } else if let Some(ms) = attrs.sync_window_ms {
+            Some(Self::Sync(ms))
+        } else if attrs.unbounded_sync {
+            Some(Self::UnboundedSync)
+        } else if attrs.external {
+            Some(Self::External)
+        } else {
+            let mut triggers = inputs.iter().filter(|input| input.trigger);
+            match (triggers.next(), triggers.next()) {
+                (Some(input), None) => Some(Self::DataTrigger(input.field_name.to_string())),
+                _ => None,
+            }
+        }
+    }
+
+    fn with_call(&self, root: &TokenStream) -> TokenStream {
+        let variant = match self {
+            Self::Period(ms) => quote! { Period { period_ms: #ms } },
+            Self::Sync(ms) => quote! { Sync { window_ms: #ms } },
+            Self::UnboundedSync => quote! { UnboundedSync },
+            Self::External => quote! { External },
+            Self::DataTrigger(name) => quote! { DataTrigger { input_name: #name.to_string() } },
+        };
+        quote! { .with_policy(#root::graph::node::MacroPolicy::#variant) }
+    }
+}
+
 /// Generate the full expansion for a `#[cerulion_node]` annotated struct.
 pub fn generate(attr: &NodeAttr, field_attrs: &FieldAttrs, input: &DeriveInput) -> TokenStream {
     let __cer_root = crate_root::root();
@@ -126,6 +166,9 @@ pub fn generate(attr: &NodeAttr, field_attrs: &FieldAttrs, input: &DeriveInput) 
     // NodeEntry impl. Derived from the struct ident; never a "node type."
     let diag_label = to_snake_case(&struct_name.to_string());
 
+    let policy = ResolvedMacroPolicy::resolve(&attr.node_level, &field_attrs.inputs);
+    let is_external = matches!(policy, Some(ResolvedMacroPolicy::External));
+
     // Port names come from field attributes (declarative mode only).
     let input_names: Vec<String> = field_attrs.input_names();
 
@@ -167,7 +210,7 @@ pub fn generate(attr: &NodeAttr, field_attrs: &FieldAttrs, input: &DeriveInput) 
         // Record `external` so the sibling
         // `#[cerulion_node_impl]` can require the user's `external_source`
         // method on this node type.
-        external: attr.node_level.external,
+        external: is_external,
     };
     registry::register(&struct_name.to_string(), entry);
 
@@ -186,54 +229,11 @@ pub fn generate(attr: &NodeAttr, field_attrs: &FieldAttrs, input: &DeriveInput) 
     // inside the impl-macro AST rewriter's tick scope.
     let shim_methods = gen_shim_methods(struct_name, &impl_generics, &ty_generics, where_clause);
 
-    // Surface the trigger-input field name for the
-    // single-trigger-input case (the canonical `#[input(trigger)]
-    // count: T` shape, no node-level policy attr). The macro's own
-    // validator (`validate.rs::validate_trigger_inference`) already
-    // enforces that 0 or 1 trigger inputs is valid as-is, while 2+
-    // require an explicit `sync_window_ms` — which the existing Sync
-    // codegen arm handles. So this is exactly: "if there's one
-    // trigger input AND no node-level attr, emit `data_trigger`".
-    let single_trigger_input_name: Option<String> = {
-        let triggers: Vec<&crate::parse::FieldInputAttr> =
-            field_attrs.inputs.iter().filter(|i| i.trigger).collect();
-        if triggers.len() == 1 {
-            Some(triggers[0].field_name.to_string())
-        } else {
-            None
-        }
-    };
-
-    // Graph YAML carries no `policy:` block,
-    // so the macro's policy must reach the in-process `info()` impl
-    // (as well as the cdylib FFI JSON). Build a
-    // `MacroPolicy` token expression to chain `.with_policy(...)` onto
-    // the `NodeInfo` returned by `info()`.
-    let policy_with_call: TokenStream = if let Some(ms) = attr.node_level.period_ms {
-        quote! {
-            .with_policy(#__cer_root::graph::node::MacroPolicy::Period { period_ms: #ms })
-        }
-    } else if let Some(ms) = attr.node_level.sync_window_ms {
-        quote! {
-            .with_policy(#__cer_root::graph::node::MacroPolicy::Sync { window_ms: #ms })
-        }
-    } else if attr.node_level.unbounded_sync {
-        quote! {
-            .with_policy(#__cer_root::graph::node::MacroPolicy::UnboundedSync)
-        }
-    } else if attr.node_level.external {
-        quote! {
-            .with_policy(#__cer_root::graph::node::MacroPolicy::External)
-        }
-    } else if let Some(name) = single_trigger_input_name.as_deref() {
-        let name_lit = name.to_string();
-        quote! {
-            .with_policy(#__cer_root::graph::node::MacroPolicy::DataTrigger {
-                input_name: #name_lit.to_string(),
-            })
-        }
-    } else {
-        TokenStream::new()
+    // Graph YAML carries no trigger policy. Both metadata paths use the
+    // policy resolved from the same declaration.
+    let policy_with_call = match &policy {
+        Some(policy) => policy.with_call(&__cer_root),
+        None => TokenStream::new(),
     };
 
     // Per-node tick execution deadline. Chains
@@ -282,7 +282,7 @@ pub fn generate(attr: &NodeAttr, field_attrs: &FieldAttrs, input: &DeriveInput) 
         tick_within_with_call: &tick_within_with_call,
         throttle_with_call: &throttle_with_call,
         input_meta_attrs: &field_attrs.inputs,
-        is_external: attr.node_level.external,
+        is_external,
         param_spec_exprs: &param_spec_exprs,
     };
 
@@ -297,7 +297,7 @@ pub fn generate(attr: &NodeAttr, field_attrs: &FieldAttrs, input: &DeriveInput) 
         &field_attrs.inputs,
         &field_attrs.outputs,
         &attr.node_level,
-        single_trigger_input_name.as_deref(),
+        policy.as_ref(),
         &params_json,
     );
 
@@ -1453,15 +1453,7 @@ fn gen_cdylib(
     // within the argument-count lint when `params_json` joins it).
     outputs: &[FieldOutputAttr],
     node_level: &crate::parse::NodeLevelAttrs,
-    // When exactly one `#[input(trigger)]` field
-    // is declared and no node-level policy attribute is present, the
-    // macro's `policy_json` arm below emits a `data_trigger` payload
-    // carrying this field name. Earlier builds passed `None` here; the
-    // existing four arms keep their original behavior unchanged. The
-    // single-trigger filtering happens at the call site so the
-    // existing `field_attrs` parsing is the source of truth and this
-    // function stays focused on JSON formatting.
-    single_trigger_input_name: Option<&str>,
+    policy: Option<&ResolvedMacroPolicy>,
     // The `,"params":[..]` fragment (`param_attr::gen_params_json`), empty
     // when the node declares no params. Known at expansion time, so it is
     // spliced into the info JSON like `#qos_json`. ADDITIVE: an absent key
@@ -1582,52 +1574,17 @@ fn gen_cdylib(
             None => "null".to_string(),
         })
         .collect();
-    // Macro→runtime policy plumbing: serialise the `period_ms` /
-    // `sync_window_ms` / `external` macro attrs into the FFI info
-    // JSON so the loader can surface them through `NodeInfo::policy`.
-    // Without this plumbing the macro accepts these but `let _ = attr;`-discards
-    // them; the operator has to redeclare every policy in YAML and
-    // the runtime's no-policy warning is misleading.
-    // Direct `if let` chain rather than `match` + guard with `.unwrap()`
-    // — newer clippy stable trips `unnecessary_unwrap` on the latter and
-    // the project's clippy guidance explicitly bans the
-    // `is_some()` + `.unwrap()` shape.
-    let policy_json = if let Some(ms) = node_level.period_ms {
-        format!(r#","policy":{{"period_ms":{ms}}}"#)
-    } else if let Some(ms) = node_level.sync_window_ms {
-        format!(r#","policy":{{"sync_window_ms":{ms}}}"#)
-    } else if node_level.unbounded_sync {
-        // Unbounded Sync (loose AND, no timing bound). Without this arm the
-        // chain has NO `unbounded_sync` case, so an
-        // `#[cerulion_node(unbounded_sync)]` cdylib emits info JSON with no
-        // `"policy"` key → the host parses `PolicyJson::default()` /
-        // `NodeInfo::policy() == None` → the runtime defaults the node to
-        // `TriggerPolicy::Data` (fires on ANY single input arrival) instead of
-        // waiting for ALL inputs. A fusion cdylib silently loses its all-inputs
-        // contract. Placed AFTER `sync_window_ms` / BEFORE `external` to mirror
-        // the in-process `policy_with_call` precedence (period → sync_window →
-        // unbounded_sync → external → single-trigger). The node-level trigger
-        // attrs are mutually exclusive (enforced by
-        // `validate.rs::validate_trigger_inference`), so this ordering is
-        // belt-and-suspenders. Host shape: `PolicyJson.unbounded_sync`
-        // (`{"unbounded_sync":true}` — see `graph::node::PolicyJson`).
-        r#","policy":{"unbounded_sync":true}"#.to_string()
-    } else if node_level.external {
-        r#","policy":{"external":true}"#.to_string()
-    } else if let Some(name) = single_trigger_input_name {
-        // Nested-object shape mirrors the parser
-        // contract in `cerulion_core::graph::node::parse_info_json`.
-        // `json_escape` handles names with embedded quotes / backslashes
-        // /  control bytes — Rust idents don't allow those, but the
-        // macro's input survives a `syn::parse` that is more permissive
-        // about whitespace than a strict ident, and we don't want a
-        // weird ident smuggled through `quote!` to break the JSON.
-        format!(
+    // Match the core PolicyJson wire shape, omitting the field when absent.
+    let policy_json = match policy {
+        Some(ResolvedMacroPolicy::Period(ms)) => format!(r#","policy":{{"period_ms":{ms}}}"#),
+        Some(ResolvedMacroPolicy::Sync(ms)) => format!(r#","policy":{{"sync_window_ms":{ms}}}"#),
+        Some(ResolvedMacroPolicy::UnboundedSync) => r#","policy":{"unbounded_sync":true}"#.into(),
+        Some(ResolvedMacroPolicy::External) => r#","policy":{"external":true}"#.into(),
+        Some(ResolvedMacroPolicy::DataTrigger(name)) => format!(
             r#","policy":{{"data_trigger":{{"input_name":"{}"}}}}"#,
             json_escape(name)
-        )
-    } else {
-        String::new()
+        ),
+        None => String::new(),
     };
     // ABI v6: top-level node-level QoS knobs.
     // `tick_within_ms` (per-node tick-execution budget) and `throttle_ms`
@@ -1656,7 +1613,8 @@ fn gen_cdylib(
     //       `*out_fd`; the host drains it to EAGAIN each sweep)
     //   3 = HostDriven (`*out_fd` untouched)
     //  -1 = error (LAST_ERROR set)
-    let external_source_ffi: TokenStream = if node_level.external {
+    let is_external = matches!(policy, Some(ResolvedMacroPolicy::External));
+    let external_source_ffi: TokenStream = if is_external {
         quote! {
             // Query this external node's `ExternalSource` and
             // collapse it to the C-ABI kind code. `Blocking` (tier 2) can't cross
@@ -1814,13 +1772,8 @@ fn gen_cdylib(
         TokenStream::new()
     };
 
-    let stable = crate::plugin_codegen::generate(
-        entry_name,
-        node_name,
-        inputs,
-        outputs,
-        node_level.external,
-    );
+    let stable =
+        crate::plugin_codegen::generate(entry_name, node_name, inputs, outputs, is_external);
     quote! {
         #[allow(unexpected_cfgs)]
         #[cfg(feature = "cdylib")]
@@ -2924,20 +2877,36 @@ fn gen_cdylib(
 // ═════════════════════════════════════════════════════════════════════════
 
 #[cfg(test)]
+#[test]
+fn macro_policy_matches_cli_inference_corpus() {
+    for (attrs, fields, expected) in crate::trigger_cases::CASES {
+        let node = syn::parse_str(&format!("struct PolicyProbe {{ {fields} }}")).unwrap();
+        let fields = crate::parse::extract_field_attrs(&node).unwrap();
+        let attrs = syn::parse_str::<crate::parse::NodeAttr>(attrs).unwrap();
+        let actual = if crate::validate::validate(&attrs, &fields).is_empty() {
+            match ResolvedMacroPolicy::resolve(&attrs.node_level, &fields.inputs) {
+                Some(ResolvedMacroPolicy::Period(ms)) => format!("period:{ms}"),
+                Some(ResolvedMacroPolicy::Sync(ms)) => format!("sync:{ms}"),
+                Some(ResolvedMacroPolicy::UnboundedSync) => "unbounded".into(),
+                Some(ResolvedMacroPolicy::External) => "external".into(),
+                Some(ResolvedMacroPolicy::DataTrigger(name)) => format!("data:{name}"),
+                None => panic!("validation accepted a node without a policy"),
+            }
+        } else {
+            "refused".into()
+        };
+        assert_eq!(&actual, expected);
+    }
+}
+
+#[cfg(test)]
 mod advertised_attribute_parity_tests {
     //! **Every attribute the macro tells the user it accepts must reach the
     //! runtime, or be declared compile-time-only with a stated reason.**
     //!
-    //! The defect has two known shapes. The comment above `policy_json`
-    //! describes the first: *"Without this plumbing the macro accepts these
-    //! but `let _ = attr;`-discards them; the operator has to redeclare every policy in
-    //! YAML."* The second is the same defect on one arm — `unbounded_sync` missing from
-    //! that chain, so a cdylib emits info JSON with no `"policy"` key, the
-    //! host reads `policy: None`, and a fusion node silently degrades to `Data`
-    //! (fires on ANY single input) instead of the all-inputs contract. Neither
-    //! shape is detectable by any
-    //! test in the tree: an accepted-but-discarded attribute compiles,
-    //! expands, loads and runs — it just does nothing.
+    //! An attribute accepted but dropped during emission can compile and
+    //! load with the wrong behavior. For example, losing `unbounded_sync`
+    //! lets a node fire on one arrival instead of waiting for all triggers.
     //!
     //! The oracle is a DIFFERENTIAL over the real emitter. For each attribute,
     //! [`gen_cdylib`] is invoked twice — once on a node that declares it, once
@@ -2951,7 +2920,7 @@ mod advertised_attribute_parity_tests {
     //! cross-checked against the set the unknown-attribute diagnostics
     //! ADVERTISE to the user, so the two halves cannot drift apart either.
 
-    use super::gen_cdylib;
+    use super::{gen_cdylib, ResolvedMacroPolicy};
     use crate::parse::{
         FieldInputAttr, FieldOutputAttr, NodeLevelAttrs, ParsedBackpressurePolicy, ParsedConsume,
     };
@@ -3028,7 +2997,16 @@ mod advertised_attribute_parity_tests {
     ) -> String {
         let entry = ident("ProbeNodeEntry");
         let node = ident("ProbeNode");
-        let ts = gen_cdylib(&entry, &node, inputs, outputs, node_level, None, "");
+        let policy = ResolvedMacroPolicy::resolve(node_level, inputs);
+        let ts = gen_cdylib(
+            &entry,
+            &node,
+            inputs,
+            outputs,
+            node_level,
+            policy.as_ref(),
+            "",
+        );
         ts.to_string()
             .replace("\\\"", "\"")
             .replace([' ', '\n'], "")

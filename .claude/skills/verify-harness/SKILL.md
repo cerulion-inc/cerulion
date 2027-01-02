@@ -37,7 +37,7 @@ retries an episode that was not scored up to 3 times, each with a new budget.
 | `harness/playground/` | the sim server: transports, episodes, labels, idle limit, pages, settings | Tier 1, `$HV stdio`, `$HV smoke`, the [sim-http](features/sim-http.md) recipes |
 | `harness/src/cerulion_harness/` | `run-cell` (bench), body records, prices, `verify` | Tier 1, the [bench](features/bench.md) refusals, [verify](features/verify-provenance.md) |
 | `harness/rcp.sh`, `harness/install.sh` | the CLI contract and the install | Tier 1, `$HV stdio`, [install](features/install.md); a flag change also edits `harness_cmd.rs` and `harness/tests/test_rcp_launcher.py` |
-| `crates/cerulion_cli_engine/src/harness_cmd.rs` | how `cerulion rcp` finds and runs the harness | the two cargo tests in Tier 1, then `$HV up --cli` with the built binary |
+| `crates/cerulion_cli_engine/src/harness_cmd.rs` | how `cerulion rcp` finds and runs the harness | the two cargo tests in Tier 1, then `$HV up --cli <binary>` with the built binary |
 | `harness/requirements/`, `harness/benchmarks/` | pins of every package and data file | a fresh install in a new worktree, then `$HV smoke` |
 | `harness/measured/`, `harness/provenance/` | the tools, their texts and the body knowledge a model sees | frozen (see Fences) |
 
@@ -68,7 +68,7 @@ $HV test
 
 It runs, and logs each step to `~/.cache/cerulion-verify-harness/test-<time>/`:
 
-1. `python -I -B -m unittest discover -s harness/tests` on a Python 3.10+ with no MCP SDK (under a minute).
+1. `python3 -I -B tools/scripts/run_harness_tests.py` on a Python 3.10+ with no MCP SDK (under a minute).
    The CI job `Harness (Linux)` runs the same.
 2. With an install, the transport tests (`test_playground_*.py`) again with `harness/venv/bin/python`, which
    has the pinned MCP SDK, so the tests that skip in step 1 run.
@@ -103,14 +103,14 @@ measures one first (one to two minutes).
 ```bash
 $HV up                                  # rcp.sh sim --http on a free loopback port
 $HV up --task open-drawer               # bowl-on-plate (default), open-drawer, soup-in-basket
-$HV up --cli "$(command -v cerulion)"   # the user path: cerulion rcp --sim, needs cerulion 2.1.0+ and login
+$HV up --cli "$(command -v cerulion)"   # the user path: cerulion rcp --sim, needs cerulion 2.1.0+
 ```
 
 Ready means `/health` answers 200 and the answering server is a process `up` started (its command line runs
 the playground on this run's address). `up` prints the MCP URL, the server pid and the run folder. Leave `--port` unset: a
 fixed port can collide with another server. One server per checkout: `up` refuses while one runs. With
-`rcp.sh`, the server's own record goes to the run folder's `home/` (`CERULION_HOME`). With `--cli`, the CLI
-needs the real `~/.cerulion` for its login, so episode records go to `~/.cerulion/sim/episodes/`.
+`rcp.sh`, the server's own record goes to the run folder's `home/` (`CERULION_HOME`). With `--cli`, local sim runs without login and writes episode records under the CLI's
+state directory (`~/.cerulion/sim/episodes/` by default).
 
 ## Tier 3: drive one episode as the model
 

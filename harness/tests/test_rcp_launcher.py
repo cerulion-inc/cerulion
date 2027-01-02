@@ -538,7 +538,9 @@ class Launcher(unittest.TestCase):
                 try:
                     _out, err = launcher.communicate(timeout=20)
                 except subprocess.TimeoutExpired:
-                    self.fail(f"{sig.name}: the launcher kept waiting for an install that never got the stop")
+                    raise self.failureException(
+                        f"{sig.name}: the launcher kept waiting for an install that never got the stop"
+                    ) from None
                 self.assertEqual(launcher.returncode, code, err)
                 self.assertIn(f"the install stopped (exit {code}); run the same command again to resume it", err)
                 self.assertTrue(ended(int(step)), f"{sig.name}: the install's step outlived the stop")
@@ -560,7 +562,9 @@ class Launcher(unittest.TestCase):
                 try:
                     _out, err = launcher.communicate(timeout=20)
                 except subprocess.TimeoutExpired:
-                    self.fail(f"{sig.name}: the launcher kept waiting for a check that never got the stop")
+                    raise self.failureException(
+                        f"{sig.name}: the launcher kept waiting for a check that never got the stop"
+                    ) from None
                 self.assertEqual(launcher.returncode, code, err)
                 self.assertTrue(ended(int(step)), f"{sig.name}: the check's step outlived the stop")
                 self.assertNotIn("First run", err)
@@ -684,7 +688,9 @@ class Launcher(unittest.TestCase):
                 try:
                     _out, err = launcher.communicate(timeout=20)
                 except subprocess.TimeoutExpired:
-                    self.fail(f"{sig.name}: the launcher kept waiting for a run that never got the stop")
+                    raise self.failureException(
+                        f"{sig.name}: the launcher kept waiting for a run that never got the stop"
+                    ) from None
                 self.assertEqual(launcher.returncode, code, err)
                 self.assertTrue(ended(int(episode)), f"{sig.name}: the episode outlived the stop")
 

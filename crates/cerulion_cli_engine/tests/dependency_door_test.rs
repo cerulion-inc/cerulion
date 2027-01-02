@@ -450,21 +450,354 @@ fn deny_toml_still_bans_the_umbrella_names() {
     // lose the half that runs in the `deps` CI job.
     let root = repo_root();
     let deny = read_manifest(&root.join("tools/release/deny.toml"));
-    let banned: BTreeSet<&str> = deny
+    if let Err(errors) = check_deny_toml_doors(&deny, DOORS) {
+        panic!("deny.toml does not match DOORS:\n  {}", errors.join("\n  "));
+    }
+}
+
+fn check_deny_toml_doors(
+    deny_toml: &toml::Value,
+    expected_doors: &[(&str, &str, &str)],
+) -> Result<(), Vec<String>> {
+    let Some(root) = deny_toml.as_table() else {
+        return Err(vec!["deny.toml must be a table".into()]);
+    };
+    let Some(bans) = root
         .get("bans")
         .and_then(|b| b.get("deny"))
-        .and_then(|d| d.as_array())
-        .expect("deny.toml has [[bans.deny]] entries")
-        .iter()
-        .filter_map(|e| e.get("name").and_then(|n| n.as_str()))
-        .collect();
+        .and_then(toml::Value::as_array)
+    else {
+        return Err(vec!["missing [[bans.deny]] entries".into()]);
+    };
+    let mut expected = BTreeMap::<&str, BTreeSet<&str>>::new();
+    for &(wrapper, umbrella, _) in expected_doors {
+        expected.entry(umbrella).or_default().insert(wrapper);
+    }
 
-    for umbrella in ["iroh", "rerun"] {
+    let mut errors = Vec::new();
+    let graph = match root.get("graph") {
+        Some(toml::Value::Table(graph)) => Some(graph),
+        Some(_) => {
+            errors.push("`graph` must be a table".into());
+            None
+        }
+        None => None,
+    };
+    for (prefix, table) in [("", Some(root)), ("graph.", graph)] {
+        let Some(table) = table else { continue };
+        for (key, value) in table {
+            match key.as_str() {
+                "exclude" | "targets" => {
+                    if !value.as_array().is_some_and(Vec::is_empty) {
+                        errors.push(format!("`{prefix}{key}` must be an empty array"));
+                    }
+                }
+                "exclude-dev" | "exclude-unpublished" | "no-default-features" => {
+                    if value.as_bool() != Some(false) {
+                        errors.push(format!("`{prefix}{key}` must be false"));
+                    }
+                }
+                "features" | "all-features" => {}
+                _ if !prefix.is_empty() => {
+                    errors.push(format!("unexpected graph key `{prefix}{key}`"));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut seen = BTreeSet::new();
+    for (index, entry) in bans.iter().enumerate() {
+        let position = index + 1;
+        let Some(entry) = entry.as_table() else {
+            errors.push(format!("bans.deny entry {position} must be a table"));
+            continue;
+        };
+        let spec = match (entry.get("name"), entry.get("crate")) {
+            (Some(spec), None) | (None, Some(spec)) => spec,
+            _ => {
+                errors.push(format!(
+                    "bans.deny entry {position} must declare exactly one of `name` or `crate`"
+                ));
+                continue;
+            }
+        };
+        let Some(umbrella) = spec.as_str().filter(|name| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        }) else {
+            errors.push(format!(
+                "bans.deny entry {position} must name a crate without a version: {spec}"
+            ));
+            continue;
+        };
+        let Some(required) = expected.get(umbrella) else {
+            errors.push(format!("unexpected umbrella ban `{umbrella}`"));
+            continue;
+        };
+        if !seen.insert(umbrella) {
+            errors.push(format!("duplicate umbrella ban `{umbrella}`"));
+        }
+        for key in entry.keys() {
+            if !matches!(key.as_str(), "name" | "crate" | "wrappers" | "reason") {
+                errors.push(format!("`{umbrella}` has unexpected ban key `{key}`"));
+            }
+        }
+        let Some(wrappers) = entry.get("wrappers").and_then(toml::Value::as_array) else {
+            errors.push(format!("`{umbrella}` must declare a wrappers array"));
+            continue;
+        };
+        let mut actual = BTreeSet::new();
+        for wrapper in wrappers {
+            match wrapper.as_str() {
+                Some(name) if !actual.insert(name) => {
+                    errors.push(format!("`{umbrella}` has duplicate wrapper `{name}`"));
+                }
+                None => errors.push(format!("`{umbrella}` has a non-string wrapper: {wrapper}")),
+                _ => {}
+            }
+        }
+        for name in actual.difference(required) {
+            errors.push(format!("`{umbrella}` has unexpected wrapper `{name}`"));
+        }
+        for name in required.difference(&actual) {
+            errors.push(format!("`{umbrella}` is missing wrapper `{name}`"));
+        }
+    }
+    for umbrella in expected.into_keys() {
+        if !seen.contains(umbrella) {
+            errors.push(format!("missing umbrella ban `{umbrella}`"));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+fn check_deny_toml_graph_fixture(settings: &str) -> Result<(), Vec<String>> {
+    let document =
+        format!("{settings}\n[[bans.deny]]\nname = 'rerun'\nwrappers = ['cerulion_viz']");
+    let deny = toml::from_str(&document).expect("graph fixture must be valid TOML");
+    check_deny_toml_doors(&deny, &[("cerulion_viz", "rerun", "test door")])
+}
+
+#[test]
+fn deny_toml_refuses_graph_pruning_in_both_scopes() {
+    for (header, prefix) in [("", ""), ("[graph]\n", "graph.")] {
+        for (key, value, expected) in [
+            ("exclude", "['rerun']", "an empty array"),
+            ("exclude", "'rerun'", "an empty array"),
+            ("targets", "['x86_64-unknown-linux-gnu']", "an empty array"),
+            ("targets", "'x86_64-unknown-linux-gnu'", "an empty array"),
+            ("exclude-dev", "true", "false"),
+            ("exclude-dev", "'false'", "false"),
+            ("exclude-unpublished", "true", "false"),
+            ("exclude-unpublished", "'false'", "false"),
+            ("no-default-features", "true", "false"),
+            ("no-default-features", "'false'", "false"),
+        ] {
+            let settings = format!("{header}{key} = {value}");
+            assert_eq!(
+                check_deny_toml_graph_fixture(&settings),
+                Err(vec![format!("`{prefix}{key}` must be {expected}")]),
+                "{settings}"
+            );
+        }
+    }
+    assert_eq!(
+        check_deny_toml_graph_fixture("exclude = ['rerun']\n[graph]\nexclude = []"),
+        Err(vec!["`exclude` must be an empty array".into()])
+    );
+}
+
+#[test]
+fn deny_toml_refuses_invalid_graph_tables() {
+    for (settings, diagnostic) in [
+        ("graph = false", "`graph` must be a table"),
+        (
+            "[graph]\nfuture-prune = true",
+            "unexpected graph key `graph.future-prune`",
+        ),
+    ] {
+        assert_eq!(
+            check_deny_toml_graph_fixture(settings),
+            Err(vec![diagnostic.into()])
+        );
+    }
+}
+
+#[test]
+fn deny_toml_accepts_default_graph_settings() {
+    let defaults = "\
+exclude = []
+targets = []
+exclude-dev = false
+exclude-unpublished = false
+no-default-features = false
+features = []
+all-features = false";
+    for settings in ["", "[graph]", defaults, &format!("[graph]\n{defaults}")] {
+        assert_eq!(
+            check_deny_toml_graph_fixture(settings),
+            Ok(()),
+            "{settings}"
+        );
+    }
+}
+
+#[test]
+fn deny_toml_refuses_wrapper_additions_omissions_and_duplicates() {
+    for (wrappers, error) in [
+        (
+            vec!["cerulion_viz", "cerulion_vizd", "cerulion_core"],
+            "`rerun` has unexpected wrapper `cerulion_core`",
+        ),
+        (
+            vec!["cerulion_vizd"],
+            "`rerun` is missing wrapper `cerulion_viz`",
+        ),
+        (
+            vec!["cerulion_viz", "cerulion_vizd", "cerulion_viz"],
+            "`rerun` has duplicate wrapper `cerulion_viz`",
+        ),
+    ] {
+        let mut deny = read_manifest(&repo_root().join("tools/release/deny.toml"));
+        let entries = deny["bans"]["deny"].as_array_mut().unwrap();
+        let rerun = entries
+            .iter_mut()
+            .find(|entry| entry["name"].as_str() == Some("rerun"))
+            .unwrap();
+        rerun["wrappers"] = toml::Value::Array(
+            wrappers
+                .into_iter()
+                .map(|name| toml::Value::String(name.into()))
+                .collect(),
+        );
+        assert_eq!(check_deny_toml_doors(&deny, DOORS), Err(vec![error.into()]));
+    }
+}
+
+#[test]
+fn deny_toml_refuses_missing_and_duplicate_umbrella_bans() {
+    let mut deny = read_manifest(&repo_root().join("tools/release/deny.toml"));
+    let entries = deny["bans"]["deny"].as_array_mut().unwrap();
+    let index = entries
+        .iter()
+        .position(|entry| entry["name"].as_str() == Some("iroh"))
+        .unwrap();
+    let iroh = entries.remove(index);
+    assert_eq!(
+        check_deny_toml_doors(&deny, DOORS),
+        Err(vec!["missing umbrella ban `iroh`".into()])
+    );
+
+    let mut crate_spelling = iroh.clone();
+    let entry = crate_spelling.as_table_mut().unwrap();
+    let name = entry.remove("name").unwrap();
+    entry.insert("crate".into(), name);
+    entry.insert("reason".into(), "umbrella ban".into());
+    deny["bans"]["deny"]
+        .as_array_mut()
+        .unwrap()
+        .push(crate_spelling);
+    assert_eq!(check_deny_toml_doors(&deny, DOORS), Ok(()));
+
+    deny["bans"]["deny"].as_array_mut().unwrap().push(iroh);
+    assert_eq!(
+        check_deny_toml_doors(&deny, DOORS),
+        Err(vec!["duplicate umbrella ban `iroh`".into()])
+    );
+}
+
+#[test]
+fn deny_toml_refuses_invalid_umbrella_ban_fields() {
+    let original = read_manifest(&repo_root().join("tools/release/deny.toml"));
+    let wrappers = r#"wrappers = ["cerulion_link", "cerulion_remoted", "cerulion_netd"]"#;
+    for (fields, diagnostic) in [
+        (
+            format!(r#"name = "iroh", version = "=0.0.1", {wrappers}"#),
+            "`iroh` has unexpected ban key `version`",
+        ),
+        (
+            format!(r#"name = "iroh", use-instead = "other", {wrappers}"#),
+            "`iroh` has unexpected ban key `use-instead`",
+        ),
+        (
+            format!(r#"name = "iroh", deny-multiple-versions = true, {wrappers}"#),
+            "`iroh` has unexpected ban key `deny-multiple-versions`",
+        ),
+        (
+            format!(r#"name = "iroh", extra = true, {wrappers}"#),
+            "`iroh` has unexpected ban key `extra`",
+        ),
+        (
+            r#"name = "iroh""#.into(),
+            "`iroh` must declare a wrappers array",
+        ),
+        (
+            r#"name = "iroh", wrappers = ["cerulion_link", "cerulion_remoted", "cerulion_netd", 1]"#
+                .into(),
+            "`iroh` has a non-string wrapper: 1",
+        ),
+        (
+            format!(r#"name = "iroh", crate = "iroh", {wrappers}"#),
+            "must declare exactly one of `name` or `crate`",
+        ),
+        (
+            wrappers.into(),
+            "must declare exactly one of `name` or `crate`",
+        ),
+        (
+            format!("name = 1, {wrappers}"),
+            "must name a crate without a version",
+        ),
+        (
+            format!(r#"name = "", {wrappers}"#),
+            "must name a crate without a version",
+        ),
+        (
+            format!(r#"crate = "iroh@0.1.0", {wrappers}"#),
+            "must name a crate without a version",
+        ),
+        (
+            format!(r#"name = "iroh =0.1.0", {wrappers}"#),
+            "must name a crate without a version",
+        ),
+    ] {
+        let mut deny = original.clone();
+        let iroh = deny["bans"]["deny"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|entry| entry["name"].as_str() == Some("iroh"))
+            .unwrap();
+        *iroh = format!("{{ {fields} }}").parse().unwrap();
+        let errors = check_deny_toml_doors(&deny, DOORS).expect_err(&fields);
         assert!(
-            banned.contains(umbrella),
-            "deny.toml no longer bans `{umbrella}`. This test covers DIRECT \
-             edges only; the umbrella ban is what covers the rest of the resolve \
-             graph in the `deps` CI job."
+            errors.iter().any(|error| error.contains(diagnostic)),
+            "{fields}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn deny_toml_refuses_unexpected_ban_entries() {
+    for (entry, diagnostic) in [
+        (
+            r#"{ name = "other", wrappers = [] }"#.parse().unwrap(),
+            "unexpected umbrella ban `other`",
+        ),
+        ("iroh".into(), "bans.deny entry 3 must be a table"),
+    ] {
+        let mut deny = read_manifest(&repo_root().join("tools/release/deny.toml"));
+        deny["bans"]["deny"].as_array_mut().unwrap().push(entry);
+        assert_eq!(
+            check_deny_toml_doors(&deny, DOORS),
+            Err(vec![diagnostic.into()])
         );
     }
 }

@@ -14,7 +14,7 @@ the index before you drive anything, then use the matching feature file as the r
 ## Driving conventions
 
 - Every command is literal. Keep quoted JSON, flags and labels unchanged.
-- Read each image path that `$HV call` prints before you choose pixels. Pixels are `[u, v]`, u right and v
+- Read each image path that `$HV call look` prints before you choose pixels. Pixels are `[u, v]`, u right and v
   down from the top-left of a 256 by 256 picture.
 - Wait for each command to return. A motion call takes seconds; an episode with no call for about 430 s is
   stopped as idle.

@@ -765,7 +765,7 @@ The fixture digest covers `rcp.yaml`, its graph YAML, `body/robot-card.yaml`,
 `assets.lock`, the workspace `Cargo.toml` and `Cargo.lock`, the graph's
 `nodes/<type>/` directories, `scene/`, `sim/pyproject.toml` and `sim/uv.lock`.
 It also covers every file under `.cargo/` and `sim/.python-version` when they
-are present, so an added `.cargo/config` changes the digest too.
+are present, so a Cargo configuration file added under that directory changes the digest too.
 Path dependencies outside the workspace, such as the repository crates the
 node manifests name, are not part of the fixture digest.
 A missing workspace `Cargo.toml` or `Cargo.lock` keeps the Body unconfirmed.

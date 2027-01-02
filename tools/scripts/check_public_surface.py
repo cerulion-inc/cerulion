@@ -1,18 +1,4 @@
 #!/usr/bin/env python3
-"""The public-surface gate: the launch-week scrub classes, made unrepeatable.
-
-Driven by `tools/scripts/check_public_surface.sh` (which documents the classes,
-the exit codes and the data files); this file is the implementation and the
-self-test. Standard library only, python3.8+.
-
-Output contract, shared with the wrapper:
-  every finding      `<file>:<line>: <class>: <message>`
-  every note         `note: <class>: <message>`   (never a failure)
-  per failing class  `remedy: <class>: <one line naming the rule it enforces>`
-  the LAST line      `check_public_surface: OK (...)` or `check_public_surface: FAIL (...)`
-Exit 0 = clean, 1 = findings, 2 = usage, 3 = could not run (a gate must not
-fail open, so an unreadable input is a 3, never a silent pass).
-"""
 
 import os
 import re
@@ -21,72 +7,30 @@ import unicodedata
 import sys
 import tempfile
 
-DASHES = "\u2013\u2014"  # en dash, em dash
+DASHES = "\u2013\u2014"
 DASH_RE = re.compile("[" + DASHES + "]")
 
-# The tracker-id shape is spelled as a bracket class so this file never matches
-# its own scan (the same trick the sibling gates use for their banned tokens).
 TRACKER_RE = re.compile(r"\b[C]ER-[0-9]+\b")
 TODO_OWNER_RE = re.compile(r"\b(TODO|FIXME)\(([A-Za-z][A-Za-z0-9_.]*)\)")
-# A pictograph on a shipped page. "Emoji" is not one range, so this is three
-# shapes: the astral emoji planes; a curated BMP set of characters that exist
-# only as a sign or as the emoji twin of a mark (the warning sign, and the heavy
-# and emoji forms of the check mark and the cross); and U+FE0F, the variation
-# selector that forces emoji presentation onto any base character, which is how
-# a plain check mark becomes one.
-# The BARE check mark and ballot X (U+2713, U+2717) STAY: a support table draws
-# its yes and no with them and 28 such cells ship, so refusing them would be a
-# rule against a table rather than against decoration.
 PICTOGRAPH_RE = re.compile(
     "["
-    "\U0001F000-\U0001FAFF"                 # the emoji planes
-    "\u26a0"                                 # warning sign
-    "\u2705\u2714\u274c\u2716\u2718"        # emoji and heavy check, cross, ballot X
-    "\u2b50\u2757\u2764\u2728"              # star, exclamation, heart, sparkles
-    "\ufe0f"                                 # the emoji variation selector
+    "\U0001F000-\U0001FAFF"
+    "\u26a0"
+    "\u2705\u2714\u274c\u2716\u2718"
+    "\u2b50\u2757\u2764\u2728"
+    "\ufe0f"
     "]")
-# The project's legal name is DECLARED in a data file, never parsed out of
-# prose. A notice is a list of OTHER people's copyright lines, so a rule that
-# reads one to find its own input takes whichever line comes first: a rename, a
-# reordering, a translated line or a deleted line hands it a vendor's name and
-# it goes on policing that, green. Declared inputs, parsed outputs.
 ENTITY_FILE = "tools/scripts/public_surface_entity.txt"
-# THE ONE LIST. The family a mention may end in, the family a refusal names, and
-# the characters a declared name may hold all come from here, so the three can
-# never disagree again. `Co.` is spelled only with its period, because a bare
-# `Co` matches the first half of a hyphenated word.
 LEGAL_SUFFIX_WORDS = (
     "Inc", "Inc.", "Incorporated", "Corp", "Corp.", "Corporation", "Co.",
     "LLC", "LLP", "Ltd", "Ltd.", "Limited", "PLC", "GmbH", "AG",
     "S.A.", "B.V.", "AB", "Oy", "A/S")
-# LONGEST FIRST, so `Inc.` wins over `Inc` and the match carries the period a
-# page actually wrote. Without that order the pattern would read a correct
-# `<name> Inc.` as `<name> Inc` and report the right spelling as wrong.
-# The trailing guard is `\w`, not `[A-Za-z]`: a digit, an underscore or a letter
-# of any other script after the suffix means the run is an identifier or another
-# word, and truncating it to the suffix would report `<name> Inc1` as a
-# misspelling of `<name> Inc.`
 LEGAL_SUFFIX = (r"(?:" + "|".join(re.escape(w) for w in sorted(LEGAL_SUFFIX_WORDS, key=len, reverse=True))
                 + r")(?!\w)")
 
-# Widening this set by adding CHARACTERS is safe. Widening it by admitting a
-# unicode CATEGORY is not: that is how the invisible characters got in, and a
-# category always holds more than the letters it was reached for.
-# Every character the suffix family needs is folded in from the list above, so a
-# suffix the rule accepts can never be a suffix a declaration may not spell.
 LEGAL_NAME_CHARS = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 &.,-'/()"
 ) | frozenset("".join(LEGAL_SUFFIX_WORDS))
-# What may stand between the words of a mention: spaces (a no-break space among
-# them, which a typesetter inserts and a reader cannot see), a comma, or ONE
-# line break with the prefix a wrapped line carries. The prefix set is every
-# line-lead marker this tree writes: a doc comment `///` or `//!`, a block
-# comment `*`, a shell or heading `#`, a quote `>`, and `;` `%` `!` from the
-# other comment syntaxes. A table cell `|` and a list `-` are NOT here: they
-# lead a new cell or a new item rather than continue a sentence, and carrying
-# them read a name spelled down consecutive list items as one mention. One
-# break and no blank line, because a blank line ends the sentence and the two
-# sides are then not one mention.
 LEGAL_SPACE = r"[ \t\u00a0\u202f]"
 LEGAL_GAP = (r"(?:" + LEGAL_SPACE + r"+|" + LEGAL_SPACE + r"*," + LEGAL_SPACE + r"*|"
              + LEGAL_SPACE + r"*,?" + LEGAL_SPACE + r"*\r?\n" + LEGAL_SPACE + r"*(?:[>#*/!;%]+" + LEGAL_SPACE + r"*)?)")
@@ -97,19 +41,12 @@ LEDGER_FILE = "tools/scripts/public_surface_dash_ledger.txt"
 WORKSTATE_FILE = "tools/scripts/public_surface_workstate.txt"
 WORKSTATE_LEDGER_FILE = "tools/scripts/public_surface_workstate_ledger.txt"
 CLI_FILE = "crates/cerulion_cli/src/cli.rs"
-# Verb families: top-level verbs defined outside `Commands`, one module each.
 CLI_FAMILIES_DIR = "crates/cerulion_cli/src/families/"
-# The registry: its `mod` lines and its `FAMILIES` list decide which family
-# modules the binary has. A source file in the directory is not a verb by itself.
 CLI_FAMILIES_MOD = CLI_FAMILIES_DIR + "mod.rs"
-# Nested-verb sets: verbs added under an existing verb, one module each.
 CLI_NESTED_DIR = CLI_FAMILIES_DIR + "nested/"
 CLI_NESTED_MOD = CLI_NESTED_DIR + "mod.rs"
 DATA_FILES = (ALLOW_FILE, PHRASES_FILE, LEDGER_FILE, WORKSTATE_FILE, WORKSTATE_LEDGER_FILE, ENTITY_FILE)
 
-# What no allow entry may excuse. The floor is the guard this whole class stands
-# behind: a run that judged NOTHING must not be waivable into green, because the
-# waiver would then hide every mention the rule stopped seeing.
 NEVER_EXCUSED = ("is written nowhere in shipped text",)
 
 CLASSES = (
@@ -161,7 +98,7 @@ REMEDIES = {
 
 
 class CannotRun(Exception):
-    """An input the gate needs is missing or unreadable: exit 3, never a silent pass."""
+    pass
 
 
 class Finding:
@@ -177,13 +114,9 @@ class Finding:
         return "%s:%d: %s: %s" % (self.path, self.line, self.cls, self.message)
 
 
-# ---------------------------------------------------------------------------
-# Tree access
-# ---------------------------------------------------------------------------
 
 
 def tracked_files(root):
-    """`git ls-files` at `root`: the set of files that ship."""
     try:
         out = subprocess.run(
             ["git", "-C", root, "ls-files", "-z", "--cached"],
@@ -195,8 +128,6 @@ def tracked_files(root):
     if out.returncode != 0:
         raise CannotRun("git ls-files failed at %s: %s" % (root, out.stderr.decode("utf-8", "replace").strip()))
     files = [p.decode("utf-8", "surrogateescape") for p in out.stdout.split(b"\0") if p]
-    # A path listed by git but absent on disk (deleted, not yet staged) is not
-    # shipped text; skip it rather than fail on it.
     return sorted(f for f in files if os.path.isfile(os.path.join(root, f)))
 
 
@@ -204,7 +135,6 @@ _text_cache = {}
 
 
 def read_text(root, rel):
-    """The file's text, or None when it is binary. Unreadable => CannotRun."""
     key = (root, rel)
     if key in _text_cache:
         return _text_cache[key]
@@ -227,7 +157,6 @@ def is_test_path(rel):
 
 
 def in_docs_set(rel):
-    """Public docs and the Cerulion verification guide and references."""
     if not rel.endswith(".md"):
         return False
     base = os.path.basename(rel)
@@ -236,17 +165,14 @@ def in_docs_set(rel):
     ))
 
 
-# ---------------------------------------------------------------------------
-# Rust lexing (comments out, strings located)
-# ---------------------------------------------------------------------------
+
+
+RUST_BOUNDARY = re.compile(r"""//|/\*|["']|b(?=[r"])|r(?=[#"])""")
+RUST_RAW_OPEN = re.compile(r'b?r(#*)"')
+RUST_BLANK = re.compile(r"[^\n]")
 
 
 def lex_rust(src, keep_strings=False):
-    """Return (code_view, literals). `code_view` is `src` with every comment and
-    every string body blanked to spaces (same length, newlines kept) so brace
-    counting, pattern search and line numbers stay exact; `literals` is a list
-    of (line, body) for every string literal outside comments. With
-    `keep_strings`, only the comments are blanked."""
     n = len(src)
     out = list(src)
     literals = []
@@ -254,16 +180,13 @@ def lex_rust(src, keep_strings=False):
     line = 1
 
     def blank(a, b):
-        for k in range(a, b):
-            if out[k] != "\n":
-                out[k] = " "
+        out[a:b] = RUST_BLANK.sub(" ", src[a:b])
 
-    while i < n:
+    while match := RUST_BOUNDARY.search(src, i):
+        start = match.start()
+        line += src.count("\n", i, start)
+        i = start
         c = src[i]
-        if c == "\n":
-            line += 1
-            i += 1
-            continue
         if src.startswith("//", i):
             j = src.find("\n", i)
             j = n if j < 0 else j
@@ -286,7 +209,7 @@ def lex_rust(src, keep_strings=False):
             blank(i, j)
             i = j
             continue
-        m = re.match(r'b?r(#*)"', src[i:i + 8])
+        m = RUST_RAW_OPEN.match(src, i, i + 8)
         if m:
             hashes = m.group(1)
             start = i + len(m.group(0))
@@ -314,7 +237,6 @@ def lex_rust(src, keep_strings=False):
             i += 1
             continue
         if c == "'":
-            # A char literal ('x', '\n', '\u{..}') versus a lifetime ('a).
             if i + 2 < n and (src[i + 2] == "'" or src[i + 1] == "\\"):
                 j = src.find("'", i + 2 if src[i + 1] != "\\" else i + 3)
                 if j > 0:
@@ -329,7 +251,6 @@ def lex_rust(src, keep_strings=False):
 
 
 def cfg_test_regions(code_view):
-    """Line ranges (1-based, inclusive) of `#[cfg(test)] mod ... { ... }` blocks."""
     lines = code_view.split("\n")
     regions = []
     i = 0
@@ -372,16 +293,12 @@ def in_regions(line, regions):
     return any(a <= line <= b for a, b in regions)
 
 
-# ---------------------------------------------------------------------------
-# Markdown helpers
-# ---------------------------------------------------------------------------
 
 FENCE_RE = re.compile(r"^(```|~~~).*?^\1[ \t]*$", re.M | re.S)
 SPAN_RE = re.compile(r"`[^`\n]+`")
 
 
 def md_code_regions(txt):
-    """Every fenced block and inline span as (start, end, text) spans."""
     out = []
     for m in FENCE_RE.finditer(txt):
         out.append((m.start(), m.end(), m.group(0)))
@@ -393,7 +310,6 @@ def md_code_regions(txt):
 
 
 def md_prose(txt):
-    """`txt` with every code region blanked (length preserved)."""
     chars = list(txt)
     for a, b, _ in md_code_regions(txt):
         for k in range(a, b):
@@ -406,13 +322,9 @@ def line_of(txt, offset):
     return txt.count("\n", 0, offset) + 1
 
 
-# ---------------------------------------------------------------------------
-# Data files: allow list, phrase list, dash ledger
-# ---------------------------------------------------------------------------
 
 
 def load_allow(root):
-    """`<path> | <class> | <match> | <reason>` per line; `*` matches any message."""
     rel = ALLOW_FILE
     full = os.path.join(root, rel)
     if not os.path.isfile(full):
@@ -438,7 +350,6 @@ def load_allow(root):
 
 
 def load_phrases(root):
-    """One contradicting phrase per line, matched case-insensitively as a substring."""
     candidates = [os.path.join(root, PHRASES_FILE), os.path.join(os.path.dirname(os.path.abspath(__file__)), "public_surface_phrases.txt")]
     for full in candidates:
         if os.path.isfile(full):
@@ -455,7 +366,6 @@ def load_phrases(root):
 
 
 def load_ledger(root):
-    """`<count> <path>` per line: the maximum dashes each shipped file may carry."""
     full = os.path.join(root, LEDGER_FILE)
     if not os.path.isfile(full):
         return {}
@@ -473,17 +383,14 @@ def load_ledger(root):
 
 
 LEDGER_HEADER = """# Dash ledger for tools/scripts/check_public_surface.sh (class shipped-text).
-# `<count> <path>`: the ceiling for typographic dashes (U+2013, U+2014)
-# in each shipped file. Missing rows allow none. Removing dashes or deleting
-# a file does not require a ledger edit. Never raise a ceiling.
+# `<count> <path>`: the count of typographic dashes (U+2013, U+2014)
+# in each shipped file. Missing rows allow none. Lower or remove a row when
+# its count drops. Never raise a ceiling.
 # `check_public_surface.sh --regenerate-dash-ledger` rewrites the ceilings
 # from the tree for a dedicated cleanup.
 """
 
 
-# ---------------------------------------------------------------------------
-# Class 1: examples-shape
-# ---------------------------------------------------------------------------
 
 GRAPH_IN_CODE_RE = re.compile(
     r"GraphRuntime::build|TransportManager::(?:init|get_or_init)|Box<dyn NodeEntry>|\bparse_graph\("
@@ -519,7 +426,6 @@ def check_examples_shape(root, files):
                                      for m in NODE_DECL_RE.finditer(code))
             if count != 1:
                 findings.append(Finding("examples-shape", lib, 1, "declares %d #[cerulion_node] types; exactly one per nodes/<type>/ crate" % count))
-    # A graph built in code, outside tests, anywhere an example lives.
     for f in files:
         if not f.endswith(".rs") or is_test_path(f):
             continue
@@ -535,7 +441,6 @@ def check_examples_shape(root, files):
             if in_regions(ln, regions):
                 continue
             findings.append(Finding("examples-shape", f, ln, "graph built in code (%s); a user never drives the runtime, only tests do" % m.group(0)))
-    # `cargo run --example` in any README, docs page or AGENTS.md.
     for f in files:
         if not in_docs_set(f):
             continue
@@ -547,85 +452,54 @@ def check_examples_shape(root, files):
     return findings
 
 
-# ---------------------------------------------------------------------------
-# Class 2: docs-refs
-# ---------------------------------------------------------------------------
 
 LINK_RE = re.compile(r"!?\[[^\]]*\]\(\s*(<[^>]*>|[^)\s]+)(?:\s+\"[^\"]*\")?\s*\)|^[ \t]*\[[^\]]+\]:[ \t]+(\S+)", re.M)
-# Raw HTML in a page (a <picture> block, an <img>, an <a>) names files too: `src`, `srcset` and `href`.
-# A `srcset` holds comma-separated candidates, each a path with an optional width or density descriptor.
 HTML_ATTR_RE = re.compile(r"\b(src|srcset|href)\s*=\s*\"([^\"]*)\"", re.I)
-PLACEHOLDER_RE = re.compile(r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$")  # STUDIO_MACOS_DOWNLOAD_URL, never LICENSE
+PLACEHOLDER_RE = re.compile(r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$")
 
 
 def kebab(name):
     return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "-", name).lower()
 
 
-# A verb family's enums: a top-level (unindented) enum of any visibility whose
-# derive list holds `Subcommand` (`#[derive(Subcommand)]`, `#[derive(Debug,
-# Subcommand)]`, ...), the derive directly above it (other attributes may sit
-# between).
 FAMILY_ENUM_RE = re.compile(r"^#\[derive\([^)\n]*\bSubcommand\b[^)\n]*\)\]\n(?:#\[[^\n]*\n)*(?:pub(?:\([a-z]+\))? )?enum (\w+) \{\n(.*?)\n\}\n", re.S | re.M)
 
 
-# A nested verb set's parent: `const PARENT: &str = "topic";` at the top level.
 NESTED_PARENT_RE = re.compile(r'^const PARENT: &str = "([a-z][a-z0-9-]*)";$', re.M)
 
 
 def code_matches(pattern, src):
-    """The matches of `pattern` that start in CODE: searched over `src` with
-    every comment removed (string literals kept, each line's trailing blanks
-    trimmed), and a match that starts inside a string literal dropped, so a
-    declaration in a comment or in a string (a doc example in a raw string)
-    is never read as code."""
     kept, blanked = [], []
     for k, b in zip(lex_rust(src, keep_strings=True)[0].split("\n"), lex_rust(src)[0].split("\n")):
         n = len(k.rstrip())
         kept.append(k[:n])
         blanked.append(b[:n])
     view, code = "\n".join(kept), "\n".join(blanked)
-    # A string body is blanked in `code` only, and every pattern here starts
-    # on a non-blank character, so a start that differs is inside a string.
     return [m for m in pattern.finditer(view) if code[m.start()] == view[m.start()]]
 
 
 def module_verbs(path, fsrc):
-    """The verbs of one family or nested-verb module: the subtree of the one
-    `Subcommand` enum no other enum in the module nests. Only code counts, so
-    an enum inside a comment or a string is never a verb."""
     fam = parse_enums(code_matches(FAMILY_ENUM_RE, fsrc))
     nested = {d["sub"] for variants in fam.values() for d in variants.values()}
     roots = [e for e in fam if e not in nested]
     if not roots:
         raise CannotRun("%s: no `#[derive(Subcommand)]` enum found; the verb parser no longer understands this verb family" % path)
-    # Exactly one: two un-nested enums mean the parser missed a nesting, and
-    # guessing would accept an action enum's verbs as top-level verbs.
     if len(roots) > 1:
         raise CannotRun("%s: %d `Subcommand` enums nest in no other (%s); a verb family has exactly one top-level verb enum" % (path, len(roots), ", ".join(sorted(roots))))
     return build_tree(fam, roots[0])
 
 
 def parse_cli_tree(src, family_srcs=(), nested_srcs=()):
-    """The clap verb tree from `#[derive(Subcommand)] pub enum ...` definitions,
-    plus every verb family module in `family_srcs` and every nested-verb module
-    in `nested_srcs` (`(path, source)` pairs), the latter under the verb its
-    `const PARENT` names."""
     enums = parse_enums(re.finditer(r"#\[derive\(Subcommand\)\]\s*\n(?:[^\n]*\n)*?pub enum (\w+) \{\n(.*?)\n\}\n", src, re.S))
     if "Commands" not in enums:
         raise CannotRun("%s: no `#[derive(Subcommand)] pub enum Commands` found; the verb parser no longer understands the CLI" % CLI_FILE)
     tree = build_tree(enums, "Commands")
     for path, fsrc in family_srcs:
-        # A family module's root is the enum no other enum in it nests: its
-        # one-variant top-level verb. Enum names are scoped per module.
         for verb, node in module_verbs(path, fsrc).items():
             if verb in tree:
                 raise CannotRun("%s: the verb `%s` is defined twice" % (path, verb))
             tree[verb] = node
     for path, fsrc in nested_srcs:
-        # A nested verb set's verbs join the subtree of the verb it names.
-        # Exactly one declaration, read from code only: a parent in a comment
-        # or a string is not the one the binary uses.
         parents = code_matches(NESTED_PARENT_RE, fsrc)
         if len(parents) != 1:
             raise CannotRun("%s: a nested verb set declares %d `const PARENT: &str = \"<verb>\";` lines, expected exactly one, so its parent verb cannot be established" % (path, len(parents)))
@@ -640,9 +514,6 @@ def parse_cli_tree(src, family_srcs=(), nested_srcs=()):
     return tree
 
 
-# rustfmt breaks after the `=` when the declaration is wider than the line and
-# the list fits on the next one, so any whitespace, a newline included, may sit
-# between `=` and `&[`.
 FAMILIES_LIST_RE = re.compile(r"^pub(?:\([a-z]+\))? static FAMILIES: &\[&dyn VerbFamily\] =\s*&\[(.*?)\];", re.S | re.M)
 FAMILY_ENTRY_RE = re.compile(r"&\s*(\w+)::\w+")
 FAMILY_MOD_RE = re.compile(r"^(?:pub(?:\([a-z]+\))? )?mod (\w+);", re.M)
@@ -652,40 +523,25 @@ NESTED_LIST_RE = re.compile(r"^pub(?:\([a-z]+\))? static NESTED: &\[&dyn NestedV
 
 
 def registered_family_paths(mod_src, files):
-    """The source files of the verb families the binary registers: each module a
-    `FAMILIES` entry names, declared by a `mod` line in the registry, as
-    `families/<module>.rs` or `families/<module>/mod.rs`. A family file with no
-    `FAMILIES` entry is not compiled into the verb set, so it is never read as
-    one. Anything the parser cannot pin down refuses the run."""
     return registered_module_paths(mod_src, files, CLI_FAMILIES_MOD, FAMILIES_LIST_RE,
                                    "static FAMILIES: &[&dyn VerbFamily]", "FAMILIES",
                                    exclude=(CLI_NESTED_DIR,))
 
 
 def registered_nested_paths(mod_src, files):
-    """The source files of the nested-verb sets the binary registers: each
-    module a `NESTED` entry in `families/nested/mod.rs` names, by the same rules
-    as [`registered_family_paths`]."""
     return registered_module_paths(mod_src, files, CLI_NESTED_MOD, NESTED_LIST_RE,
                                    "static NESTED: &[&dyn NestedVerbs]", "NESTED")
 
 
-# The production command factory, which `main` parses with: the nested-verb
-# sets are in the binary only when ITS body attaches them.
 CLI_FACTORY_FN = "cli_command"
 CLI_FACTORY_RE = re.compile(r"^(?:pub(?:\([a-z]+\))? )?fn " + CLI_FACTORY_FN + r"\(\) -> Command \{", re.M)
 NESTED_ATTACH_RE = re.compile(r"\bnested::attach\([^;]*\bnested::NESTED\b")
-# The factory's tail expression when it returns the attached command: the
-# attach result itself (optionally unwrapped), or a `match` on it whose `Ok`
-# arm returns the command it binds.
 NESTED_TAIL_RE = re.compile(r"(match\s+)?nested::attach\([^;{}]*\bnested::NESTED\s*\)(.*)", re.S)
 NESTED_UNWRAP_RE = re.compile(r"\s*(?:\.unwrap\(\)|\.expect\([^()]*\))?\s*")
 NESTED_OK_ARM_RE = re.compile(r"\{\s*Ok\((\w+)\)\s*=>\s*(\w+)\s*,")
 
 
 def fn_body(code, start):
-    """The text from the `{` that ends at `start` to its matching `}`, in a
-    code view whose comments and string bodies are blanked."""
     depth, i = 1, start
     while i < len(code) and depth:
         depth += {"{": 1, "}": -1}.get(code[i], 0)
@@ -694,9 +550,6 @@ def fn_body(code, start):
 
 
 def tail_expr(body):
-    """The tail expression of a fn body from [`fn_body`]: the text after its
-    last statement-ending `;` at the body's own nesting level, closing `}`
-    dropped, trimmed. Empty when the body ends in a statement."""
     depth, last = 0, -1
     inner = body[:-1] if body.endswith("}") else body
     for i, c in enumerate(inner):
@@ -710,8 +563,6 @@ def tail_expr(body):
 
 
 def returns_attached(tail):
-    """Whether a factory tail expression returns the command `nested::attach`
-    built, not a value computed beside it."""
     m = NESTED_TAIL_RE.fullmatch(tail)
     if not m:
         return False
@@ -723,11 +574,6 @@ def returns_attached(tail):
 
 
 def check_nested_wiring(families_mod_src):
-    """Refuse the run unless `families/mod.rs` declares the `nested` module and
-    its top-level `cli_command` factory attaches the `NESTED` registry: without
-    both, the nested verbs are not in the binary, and accepting them would let
-    docs name commands the CLI does not have. An attach anywhere else (a test,
-    a helper nothing calls) does not count."""
     code = lex_rust(families_mod_src or "")[0]
     if "nested" not in FAMILY_MOD_RE.findall(code):
         raise CannotRun("%s: no `mod nested;` line, but %s registers nested verbs: they cannot be in the binary" % (CLI_FAMILIES_MOD, CLI_NESTED_MOD))
@@ -737,14 +583,11 @@ def check_nested_wiring(families_mod_src):
     body = fn_body(code, factories[0].end())
     if not NESTED_ATTACH_RE.search(body):
         raise CannotRun("%s: `%s` makes no `nested::attach(..., nested::NESTED)` call, but %s registers nested verbs: they are not attached to the command" % (CLI_FAMILIES_MOD, CLI_FACTORY_FN, CLI_NESTED_MOD))
-    # The attach must BE the returned command: a call whose result is dropped
-    # (or bound and then ignored) leaves the nested verbs out of the binary.
     if not returns_attached(tail_expr(body)):
         raise CannotRun("%s: `%s` does not return the command `nested::attach(..., nested::NESTED)` builds, but %s registers nested verbs: they are not attached to the command it returns" % (CLI_FAMILIES_MOD, CLI_FACTORY_FN, CLI_NESTED_MOD))
 
 
 def registered_module_paths(mod_src, files, mod_path, list_re, list_decl, list_name, exclude=()):
-    """The modules the registry at `mod_path` lists in its one `list_re` static."""
     mod_dir = mod_path[: -len("mod.rs")]
     family_files = [f for f in files if f.startswith(mod_dir) and f.endswith(".rs") and f != mod_path
                     and not any(f.startswith(e) for e in exclude)]
@@ -781,7 +624,6 @@ def build_tree(enums, enum):
 
 
 def parse_enums(matches):
-    """`{enum name: {verb: {"hidden": bool, "sub": nested enum or None}}}`."""
     enums = {}
     for m in matches:
         name, body = m.group(1), m.group(2)
@@ -852,10 +694,6 @@ def check_docs_refs(root, files):
         check_nested_wiring(read_text(root, CLI_FAMILIES_MOD) if CLI_FAMILIES_MOD in files else None)
     tree = parse_cli_tree(cli_src, family_srcs, nested_srcs)
     crate_names = sorted({f.split("/")[1] for f in files if f.startswith("crates/") and f.count("/") >= 2})
-    # The umbrella crate's directory, crates/cerulion, never sat at the root
-    # before the move, and `cerulion/` is ordinary text in docs (the
-    # `cerulion/ops/1` protocol string, topic and key names), so it is not a
-    # pre-move spelling.
     stale_names = [n for n in crate_names if n != "cerulion"] + ["test_fixtures", "scripts"]
     stale_re = re.compile(r"(?<![\w/.-])(" + "|".join(re.escape(n) for n in stale_names) + r")/(?=[\w.])")
     user_api_re = re.compile(r"\bUSER_API\.md\b")
@@ -879,10 +717,6 @@ def check_docs_refs(root, files):
             resolved = os.path.normpath(os.path.join(os.path.dirname(f), target)) if not target.startswith("/") else target.lstrip("/")
             if os.path.exists(os.path.join(root, resolved)):
                 continue
-            # Resolution comes first, so the placeholder SHAPE alone never fires: a
-            # tracked file spelled ALL_CAPS_WITH_UNDERSCORE is a link target like
-            # any other. A target of that shape resolving to nothing is reported as
-            # a token, because the message then names what a reader must replace.
             if PLACEHOLDER_RE.match(target):
                 findings.append(Finding("docs-refs", f, line_of(prose, at), "link target %s is an unreplaced placeholder token; no file in the tree resolves it" % target))
                 continue
@@ -895,9 +729,6 @@ def check_docs_refs(root, files):
     return findings, tree
 
 
-# ---------------------------------------------------------------------------
-# Class 3: unreferenced-media
-# ---------------------------------------------------------------------------
 
 
 def check_unreferenced_media(root, files):
@@ -913,9 +744,6 @@ def check_unreferenced_media(root, files):
     return findings
 
 
-# ---------------------------------------------------------------------------
-# Class 4: bench-citation
-# ---------------------------------------------------------------------------
 
 
 def check_bench_citation(root, files):
@@ -933,9 +761,6 @@ def check_bench_citation(root, files):
     return findings
 
 
-# ---------------------------------------------------------------------------
-# Class 5: shipped-text
-# ---------------------------------------------------------------------------
 
 
 def snippet(text):
@@ -943,7 +768,8 @@ def snippet(text):
 
 
 def dash_surface(rel, txt):
-    """(dash count, [(line, snippet)]) over the file's scanned surface."""
+    if not DASH_RE.search(txt):
+        return 0, []
     hits = []
     if rel.endswith(".rs"):
         _code, literals = lex_rust(txt)
@@ -983,34 +809,16 @@ def compute_dash_counts(root, files):
     return counts
 
 
-# A SECOND suffix behind a correct mention, on the SAME line. Across a line break
-# it would read the next line's opening word, and a notice lists holders one per
-# line with the form FIRST in several countries. Case-SENSITIVE, deliberately: an
-# upper-case `AB` after the name is a company form, a lower-case `ab` is an
-# English or a Latin word.
 TRAILING_SUFFIX_RE = re.compile(LEGAL_SPACE + r"+" + LEGAL_SUFFIX)
 
 
 def mention_is_the_declared_spelling(text, canonical):
-    """Whether a mention reads as the declaration. A final full stop is ASYMMETRIC:
-    one the page ADDED is punctuation, because a declared `Ltd` at the end of a
-    sentence and the same name plus a stop cannot be told apart; one the page
-    DROPPED is a finding, because the family is matched longest first and so
-    carries the stop whenever the page wrote one, which means a match without it
-    is a page that left it out somewhere the two CAN be told apart. Everything
-    else is exact: the letters, their case, the comma before the suffix, and
-    which word of the family the suffix is."""
     if text == canonical:
         return True
     return not canonical.endswith(".") and text.endswith(".") and text[:-1] == canonical
 
 
 def legal_name(root):
-    """The project's legal name, as DECLARED in ENTITY_FILE. Every defect of
-    that file is exit 3 rather than a guess: the class compares every mention in
-    the tree against this one string, so a name nobody chose makes every later
-    comparison meaningless, and a name carrying whitespace can never be matched
-    byte for byte by anything."""
     full = os.path.join(root, ENTITY_FILE)
     if not os.path.isfile(full):
         raise CannotRun("%s is missing: it declares the legal name every mention is compared against" % ENTITY_FILE)
@@ -1026,15 +834,6 @@ def legal_name(root):
         raise CannotRun("%s declares %d names: the legal name is ONE line, so a second is a name nobody chose between" % (ENTITY_FILE, len(lines)))
     if lines[0] != lines[0].strip():
         raise CannotRun("%s declares a name with leading or trailing whitespace: the comparison is byte for byte, so the spelling must be exact" % ENTITY_FILE)
-    # WHAT A NAME MAY HOLD, listed positively. A character a reader cannot see
-    # is the one defect the matchability check below cannot catch: the
-    # declaration matches ITSELF, and every mention written the visible way then
-    # fails to match, so the class reads green over an unchecked tree. Listing
-    # the invisible characters to refuse is unbounded (a combining mark, a
-    # variation selector, a filler letter and a homoglyph are all invisible or
-    # indistinguishable and live in four different categories), so this lists
-    # what a name MAY hold instead. A name outside it is refused loudly, and a
-    # project whose name needs more can widen this line deliberately.
     for c in lines[0]:
         if c not in LEGAL_NAME_CHARS:
             raise CannotRun("%s declares a name holding %s, which is outside the characters a declared name may "
@@ -1047,18 +846,7 @@ def legal_name(root):
 
 
 def legal_name_mentions(canonical):
-    """The regex that finds every MENTION of the declared name, however it is
-    spelled. It keys on the FIRST word of the name, and the words between that
-    and the suffix may only be the OTHER words of the declared name, in any
-    number up to how many there are. That is what lets a mention which drops a
-    name word still be judged (a rename leaves those behind) while `Cerulion
-    works with Foo Inc.` is ordinary prose about two companies and not a
-    mention of either. Case is ignored, the gap covers a comma and one hard
-    wrap, and the suffix is the family in LEGAL_SUFFIX."""
     name_part = re.sub(LEGAL_SPACE + r"*,?" + LEGAL_SPACE + r"*" + LEGAL_SUFFIX + r"\s*$", "", canonical).strip()
-    # Split on the SAME punctuation the gap treats as a separator, so a comma
-    # inside the declared name does not get glued to a word and make the
-    # comma-less spelling, the likeliest defect, invisible.
     words = [w for w in re.split(r"[\s,]+", name_part) if w]
     if not words:
         raise CannotRun("%s declares `%s`, which is a suffix and no name: the rule would have nothing to look for"
@@ -1066,20 +854,11 @@ def legal_name_mentions(canonical):
     head = re.escape(words[0])
     interior = ""
     if len(words) > 1:
-        # GREEDY: the longest run of the name's own words before a suffix is the
-        # mention. Lazy would stop at the first word that happens to be a suffix,
-        # so a name of the `Acme Robotics Co., Ltd.` shape would match its own
-        # head and report its own correct spelling as wrong.
         interior = (r"(?:" + LEGAL_GAP + r"(?:" + "|".join(re.escape(w) for w in words[1:]) + r")){0,%d}" % len(words[1:]))
     return re.compile(r"(?i)\b" + head + interior + LEGAL_GAP + LEGAL_SUFFIX)
 
 
 def visible(text):
-    """`text` with every character a reader cannot see written out, so a message
-    never prints two strings that differ and look identical. The declared name
-    is printable ASCII by LEGAL_NAME_CHARS, so passing IT through here is
-    provably the identity today; it stays because the set is one line and a
-    project that widens it should not have to remember this call site."""
     out = []
     for c in text:
         if c == "\\":
@@ -1100,20 +879,7 @@ def visible(text):
 
 
 def legal_name_mentions_checked(canonical):
-    """The mention regex, proven to find the declared name itself. A declaration
-    the rule cannot match is the one defect this class cannot survive: it reads
-    green over a tree where every mention is wrong, or red over one where every
-    mention is right, and both look like a working gate. An invisible character
-    inside the name, a byte-order mark, a name with no suffix the family knows,
-    and a name longer than the pattern can span all land here."""
     rx = legal_name_mentions(canonical)
-    # Proved with the operation the rule PERFORMS. `fullmatch` would accept a
-    # declaration whose own text the scan reads as a SHORTER mention, and the
-    # class would then report the declared spelling as wrong on every page.
-    # IN CONTEXT, not on the canonical alone. A declaration read correctly when it
-    # stands by itself can still read as something else at the end of a sentence,
-    # in a list, or between two words, and the class would then refuse the very
-    # spelling it declares on every page that gets it right.
     for before, after in (("", ""), ("", "."), ("", ","), ("", "\n"), ("shipped by ", " today"), ("* ", "\n")):
         probe = before + canonical + after
         found = [m.group(0) for m in rx.finditer(probe)]
@@ -1129,17 +895,6 @@ def legal_name_mentions_checked(canonical):
 
 
 def legal_name_findings(root, files, canonical):
-    """(findings, mentions). Every mention of the declared name in shipped text
-    reads exactly as ENTITY_FILE declares it: an upper-case holder line, an
-    added comma, a wrap and a different suffix are one defect, because a reader
-    cannot tell which spelling binds. A word in front of the name is not a
-    defect, because the scan looks for the name and not for what precedes it.
-
-    The COUNT is returned because ZERO of them is the one result this class
-    cannot tell from success: a declaration whose first word was retyped matches
-    nothing, and a scan that matches nothing prints the line a perfect tree
-    prints. The floor below makes that a finding, and the count reaches the
-    summary so a reader of a green run can see what was judged."""
     rx = legal_name_mentions_checked(canonical)
     findings, mentions = [], 0
     for f in sorted(files):
@@ -1147,13 +902,8 @@ def legal_name_findings(root, files, canonical):
         if txt is None:
             continue
         for m in rx.finditer(txt):
-            # EVERY mention counts, right or wrong: the count exists to say the
-            # scan found the name at all, not to say how often it was misspelled.
             mentions += 1
             if mention_is_the_declared_spelling(m.group(0), canonical):
-                # A SECOND suffix behind a correct mention is its own defect:
-                # `<name> Inc. LLC` reads as two forms of the company and a
-                # reader cannot tell which one binds.
                 after = TRAILING_SUFFIX_RE.match(txt, m.end())
                 if after is None:
                     continue
@@ -1174,27 +924,29 @@ def legal_name_findings(root, files, canonical):
     return findings, mentions
 
 
-def check_shipped_text(root, files, phrases, ledger):
-    """(findings, one line for the summary naming what the legal-name rule
-    judged). A summary that does not say WHAT was judged cannot tell a reader
-    that the rule ran over nothing."""
+def check_shipped_text(root, files, phrases, ledger, dash_counts=None):
     findings = []
-    phrase_res = [(p, re.compile(re.escape(p), re.I)) for p in phrases]
+    phrase_res = [(p, re.compile(re.escape(p), re.I), p.lower() if p.isascii() else None) for p in phrases]
     for f in shipped_files(files):
         txt = read_text(root, f)
         if txt is None:
             continue
         n, hits = dash_surface(f, txt)
+        if n and dash_counts is not None:
+            dash_counts[f] = n
         known = ledger.get(f, 0)
         if n > known:
             first = hits[known] if known < len(hits) else hits[-1]
             findings.append(Finding("shipped-text", f, first[0], "typographic dash in shipped text (%d in the file, ledger allows %d): `%s`" % (n, known, first[1])))
-        if f != "CHANGELOG.md":
+        if f != "CHANGELOG.md" and "CER-" in txt:
             for m in TRACKER_RE.finditer(txt):
                 findings.append(Finding("shipped-text", f, line_of(txt, m.start()), "tracker id `%s` in shipped text (only CHANGELOG.md may carry one)" % m.group(0)))
         for m in TODO_OWNER_RE.finditer(txt):
             findings.append(Finding("shipped-text", f, line_of(txt, m.start()), "`%s(%s)` names an owner; a shipped TODO carries a reason, not a person" % (m.group(1), m.group(2))))
-        for phrase, rx in phrase_res:
+        folded = txt.casefold().replace("\u0131", "i").replace("i\u0307", "i")
+        for phrase, rx, ascii_key in phrase_res:
+            if ascii_key is not None and ascii_key not in folded:
+                continue
             for m in rx.finditer(txt):
                 findings.append(Finding("shipped-text", f, line_of(txt, m.start()), "`%s` is a claim the README contradicts (listed in %s)" % (phrase, PHRASES_FILE)))
         if f.endswith(".md"):
@@ -1209,16 +961,11 @@ def check_shipped_text(root, files, phrases, ledger):
     return findings, legal_tail
 
 
-# ---------------------------------------------------------------------------
-# Class 6: work-state
-# ---------------------------------------------------------------------------
 
-# What the class never reads: raw benchmark evidence, the vendored message and
-# binding trees, lockfiles, the legal texts, and the gate's own scripts and data
-# files (they spell the patterns in order to refuse them).
 WORKSTATE_EXCLUDE_RE = re.compile(
     r"^(?:docs/benchmarks/results/"
     r"|docs/legal/"
+    r"|lint/baselines/.*\.json$"
     r"|\.github/CLA/"
     r"|crates/native_ros2_messages/(?:msg/|upstream_msg_manifest\.txt$)"
     r"|crates/rmw_cerulion/src/ffi/vendored_bindings\.rs$"
@@ -1226,12 +973,7 @@ WORKSTATE_EXCLUDE_RE = re.compile(
     r")|(?:^|/)(?:Cargo\.lock|LICENSE(?:-[A-Z0-9]+)?)$"
 )
 WORKSTATE_KEY_RE = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$")
-# Keys that may never be ledgered: the wording is a hard failure wherever it
-# appears, so the only way past it is a rewrite or an allow entry naming the one
-# line. A ledger row would pre-authorise the next one, which for these is the
-# whole point of the key.
 WORKSTATE_NEVER_LEDGERED = ("approval-voice",)
-# Below this many files the scan runs in this process; above it, in a pool.
 WORKSTATE_POOL_MIN_FILES = 400
 JOBS_ENV = "CHECK_PUBLIC_SURFACE_JOBS"
 
@@ -1251,7 +993,6 @@ WORKSTATE_LEDGER_HEADER = """# Work-state ledger for tools/scripts/check_public_
 
 
 def is_user_facing(rel):
-    """The pages a user reads first. They may never be ledgered."""
     if rel in ("README.md", "CHANGELOG.md"):
         return True
     if rel.startswith("docs/"):
@@ -1264,11 +1005,6 @@ def is_user_facing(rel):
 
 
 def load_workstate_patterns(root):
-    """`<key> | <python regex> | <what to write instead>` per line, in file order.
-    The file is the single source of truth, so every defect in it stops the run:
-    a missing file, a line of another shape, a regex that does not compile or
-    that matches the empty string, a repeated key, a file with no entry. A
-    skipped line would be a class that silently stopped matching."""
     full = os.path.join(root, WORKSTATE_FILE)
     if not os.path.isfile(full):
         raise CannotRun("%s is missing: the work-state class cannot run without its patterns" % WORKSTATE_FILE)
@@ -1305,7 +1041,6 @@ def load_workstate_patterns(root):
 
 
 def load_workstate_ledger(root, keys):
-    """`<count> <key> <path>` per line -> {(path, key): (count, line number)}."""
     full = os.path.join(root, WORKSTATE_LEDGER_FILE)
     if not os.path.isfile(full):
         return {}
@@ -1328,7 +1063,6 @@ def load_workstate_ledger(root, keys):
 
 
 def around(line, m, width=96):
-    """The line, or a window of it around the match, on one line."""
     flat = re.sub(r"\s+", " ", line.strip())
     if len(flat) <= width:
         return flat
@@ -1339,7 +1073,6 @@ def around(line, m, width=96):
 
 
 def workstate_scan_text(txt, compiled):
-    """[(line, key, matched text, snippet)]: at most one hit per line per key."""
     hits = []
     for no, line in enumerate(txt.split("\n"), 1):
         for key, rx in compiled:
@@ -1350,7 +1083,6 @@ def workstate_scan_text(txt, compiled):
 
 
 def _workstate_scan_chunk(job):
-    """One pool task: scan `rels` under `root`. Module level so it pickles."""
     root, rels, specs = job
     compiled = [(key, re.compile(source)) for key, source in specs]
     out = []
@@ -1371,10 +1103,6 @@ def workstate_jobs():
 
 
 def workstate_scan(root, scanned, patterns):
-    """({path: hits}, mode). The regexes are the cost (nine passes over every
-    line of the tree), so a large tree is split over a process pool; a pool that
-    cannot start (a sandbox without semaphores) falls back to this process. Both
-    paths run the same function over the same files, so the result is the same."""
     specs = [(key, source) for key, source, _ in patterns]
     jobs, forced = workstate_jobs()
     if jobs > 1 and (forced or len(scanned) >= WORKSTATE_POOL_MIN_FILES):
@@ -1410,9 +1138,6 @@ def workstate_message(key, matched, shown):
 
 
 def workstate_live_hits(root, files, patterns, allow):
-    """(scanned files, {path: {key: [(line, message)]}}, mode): every hit the allow
-    list does not excuse. The allow list works on the HIT, before the count, so a
-    legitimate line (an MCAP chunk number, a bounding box) is never ledger debt."""
     scanned = [f for f in files if not WORKSTATE_EXCLUDE_RE.search(f)]
     raw, mode = workstate_scan(root, scanned, patterns)
     entries = [e for e in allow if e["cls"] == "work-state"]
@@ -1431,14 +1156,16 @@ def workstate_live_hits(root, files, patterns, allow):
     return scanned, live, mode
 
 
-def check_workstate(root, files, patterns, ledger, allow):
+def check_workstate(root, files, patterns, ledger, allow, word_counts=None):
     findings, notes = [], []
     scanned, live, _mode = workstate_live_hits(root, files, patterns, allow)
+    if word_counts is not None:
+        word_counts.update({(path, key): len(lines) for path, keys in live.items() for key, lines in keys.items()})
     fired = set()
     scanned_set = set(scanned)
     for path in sorted(set(live) | {p for p, _ in ledger}):
         if path not in scanned_set:
-            continue  # a ledger line for a file that is not scanned is reported below
+            continue
         user_facing = is_user_facing(path)
         for key, _source, _instead in patterns:
             hits = live.get(path, {}).get(key, [])
@@ -1463,9 +1190,6 @@ def check_workstate(root, files, patterns, ledger, allow):
     return findings, notes
 
 
-# ---------------------------------------------------------------------------
-# Class 7: numbers-without-data
-# ---------------------------------------------------------------------------
 
 NUM = r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?"
 UNITS = r"(?:µs|μs|us|ns|ms|Hz|kHz|MiB/s|replies/s)"
@@ -1478,7 +1202,6 @@ ONE_SIG_FIG_RE = re.compile(r"^[1-9]0*$")
 
 
 def doc_figures(txt):
-    """[(line, number-string)] for every measured figure the page states."""
     out = []
     lines = txt.split("\n")
     in_table = False
@@ -1506,9 +1229,6 @@ def doc_figures(txt):
 
 
 def package_numbers(root, files):
-    """Every number a shipped package states, plus the µs/ms renderings of its
-    nanosecond CSV cells (µs at two decimals and as an integer, ms at one decimal:
-    the HEADLINE convention)."""
     nums = set()
     for f in files:
         if not f.startswith("docs/benchmarks/results/"):
@@ -1558,32 +1278,13 @@ def check_numbers(root, files):
     return findings
 
 
-# ---------------------------------------------------------------------------
-# Class 8: agent-file-ref
-# ---------------------------------------------------------------------------
 
-# The two names an agent instruction file is spelled with, and the token shape
-# that finds one named inside a page. A path separator or an include marker may
-# sit in front of the token (`crates/x/AGENTS.md`, `@AGENTS.md`); a letter,
-# digit, underscore, dot or hyphen may not: `MY_AGENTS.md` and `AGENTS.mdown`
-# are other files. The two guards are ASYMMETRIC about `.`: the lookbehind
-# refuses it, so `x.AGENTS.md` is another file, and the lookahead permits it,
-# so a sentence-final `AGENTS.md.` is the token and `AGENTS.md.bak` carries it
-# too.
 AGENT_FILE_NAMES = ("AGENTS.md", "CLAUDE.md")
 AGENT_FILE_RE = re.compile(r"(?<![A-Za-z0-9_.-])(" + "|".join(re.escape(n) for n in AGENT_FILE_NAMES)
                            + r")(?![A-Za-z0-9_-])")
 
 
 def check_agent_file_ref(root, files):
-    """A user-facing page never names an agent instruction file. Returns the
-    findings and what the class judged.
-
-    The scan reads RAW text rather than the prose view: such a path ships
-    backticked, and the prose view blanks every backticked span. A file whose own
-    basename is one of the two names is out of the scan BY NAME, whatever it
-    holds: `docs/CLAUDE.md` is one line naming the other file. One finding per
-    line, because a line can spell a name twice."""
     findings = []
     judged = 0
     for f in files:
@@ -1603,18 +1304,11 @@ def check_agent_file_ref(root, files):
     return findings, "agent-file-ref over %d user-facing file(s)" % judged
 
 
-# ---------------------------------------------------------------------------
-# Class 9: string-literal-rewrite (a rule with a named shape, not a tree check)
-# ---------------------------------------------------------------------------
 
 PREFIX_RE = re.compile(r'prefix\s*[:=]\s*"([^"]+)"')
 
 
 def literal_rewrite_shape(src):
-    """The shape of the launch-week incident, as an oracle: every absolute topic
-    literal that sits under the graph prefix must still start with `/<prefix>/`.
-    Returns the offending literals. A tree cannot know which literals belong
-    together, which is why this is a rule and a fixture, never a gate."""
     code, literals = lex_rust(src)
     prefixes = PREFIX_RE.findall(src)
     if not prefixes:
@@ -1626,18 +1320,9 @@ def literal_rewrite_shape(src):
     return bad
 
 
-# ---------------------------------------------------------------------------
-# The run
-# ---------------------------------------------------------------------------
 
 
-def run_tree(root, out=sys.stdout):
-    # The text cache is keyed by (root, path) and lives for the process, so a
-    # SECOND run over a tree whose files changed in between reads what the first
-    # run saw. One run per process is the shipped case and never notices; the
-    # self-test drives many runs over one tree, where a stale read decides an arm
-    # on content nobody wrote. The regenerators below clear it for the same
-    # reason: a ledger written from stale text is checked in.
+def run_tree(root, out=sys.stdout, *, dash_counts=None, word_counts=None):
     _text_cache.clear()
     root = os.path.abspath(root)
     files = tracked_files(root)
@@ -1655,15 +1340,14 @@ def run_tree(root, out=sys.stdout):
     findings.extend(f2)
     findings.extend(check_unreferenced_media(root, files))
     findings.extend(check_bench_citation(root, files))
-    f5, legal_tail = check_shipped_text(root, files, phrases, ledger)
+    f5, legal_tail = check_shipped_text(root, files, phrases, ledger, dash_counts)
     findings.extend(f5)
-    f6, n6 = check_workstate(root, files, patterns, ws_ledger, allow)
+    f6, n6 = check_workstate(root, files, patterns, ws_ledger, allow, word_counts)
     findings.extend(f6)
     notes.extend(n6)
     findings.extend(check_numbers(root, files))
     f8, agent_tail = check_agent_file_ref(root, files)
     findings.extend(f8)
-    # Allow entries excuse a finding by path + class + message substring.
     kept = []
     for fd in findings:
         excused = False
@@ -1701,8 +1385,6 @@ def run_tree(root, out=sys.stdout):
 
 
 def regenerate_ledger(root, out=sys.stdout):
-    """Rewrite the dash ledger from the tree: the live dash count per shipped
-    file."""
     _text_cache.clear()
     root = os.path.abspath(root)
     files = tracked_files(root)
@@ -1717,9 +1399,6 @@ def regenerate_ledger(root, out=sys.stdout):
 
 
 def regenerate_workstate_ledger(root, out=sys.stdout):
-    """Rewrite the work-state ledger from the tree: the live count per file and
-    key, after the allow list. A user-facing page is never written: it keeps
-    failing until it reads zero."""
     _text_cache.clear()
     root = os.path.abspath(root)
     files = tracked_files(root)
@@ -1746,10 +1425,6 @@ def regenerate_workstate_ledger(root, out=sys.stdout):
     return 0
 
 
-# ---------------------------------------------------------------------------
-# Self-test: one fixture tree with a positive (caught) and a negative (not
-# caught) arm per class, checked against a hand-written expected set.
-# ---------------------------------------------------------------------------
 
 FIXTURE_CLI = '''use clap::{Parser, Subcommand};
 
@@ -1840,7 +1515,6 @@ mod tests {
 }
 '''
 
-# A registry with one family, `schema`; the `orphan` file beside it has no entry.
 FIXTURE_FAMILIES_MOD = '''mod schema;
 
 // mod orphan; and &orphan::Orphan below are comments, never registrations.
@@ -1850,8 +1524,6 @@ pub(crate) static FAMILIES: &[&dyn VerbFamily] = &[&schema::Schema /* , &orphan:
 mod tests {}
 '''
 
-# A registry with three families, its list on the line after the `=` as rustfmt
-# wraps a declaration wider than the line.
 FIXTURE_FAMILIES_MOD_WRAPPED = '''mod doctor;
 mod schema;
 mod service;
@@ -2007,10 +1679,6 @@ FIXTURE_CAREFUL = '''fn topics() {
 '''
 
 
-# Work-state fixtures. One CAUGHT line per pattern key, and beside each key a
-# legitimate neighbour that must stay silent. This file is outside the class's
-# scan (the gate spells the wording in order to refuse it), so the fixture
-# text is written plainly.
 WORKSTATE_CAUGHT = [
     ("hardware-status", "[ROBOT-GATED] the pair has never run over a real link", "ROBOT-GATED"),
     ("who-decided", "the default changed by founder ruling", "founder"),
@@ -2097,7 +1765,6 @@ def build_fixture(root):
     with open(os.path.join(here, "public_surface_phrases.txt"), encoding="utf-8") as fh:
         phrases = fh.read()
     _put(root, PHRASES_FILE, phrases)
-    # The REAL pattern file: the arms below prove the shipped patterns still match.
     with open(os.path.join(here, os.path.basename(WORKSTATE_FILE)), encoding="utf-8") as fh:
         _put(root, WORKSTATE_FILE, fh.read())
     _put(root, ENTITY_FILE, "# the declared legal name\nAcme Systems Inc.\n")
@@ -2105,14 +1772,11 @@ def build_fixture(root):
     _put(root, "crates/ws/src/caught.rs", "".join("// %s\n" % line for _key, line, _m in WORKSTATE_CAUGHT) + "pub fn f() {}\n")
     _put(root, "crates/ws/src/controls.rs", "".join("// %s\n" % line for _key, line in WORKSTATE_NEIGHBOURS) + "pub fn g() {}\n")
     _put(root, "crates/ws/tests/it.rs", "// a test comment ships too: see Phase 4 of the plan\n#[test] fn t() {}\n")
-    # At its count: two ledgered lines, plus a legitimate MCAP line the allow list names (never ledger debt).
     _put(root, "crates/ws_ledger/src/at.rs", "// chunk 1 wired the seam\n// chunk 2 wired the drain\n// the reader finds seq 0 in chunk 7 of the recording\npub fn f() {}\n")
     _put(root, "crates/ws_ledger/src/above.rs", "// chunk 1 wired the seam\n// chunk 2 wired the drain\npub fn f() {}\n")
     _put(root, "crates/ws_ledger/src/below.rs", "// chunk 1 wired the seam\npub fn f() {}\n")
     _put(root, "docs/ws_page.md", "# Limits\n\nThe honest wall is client isolation.\n")
     _put(root, "docs/ws_allowed.md", "# Recording\n\nA reader seeks to seq 0 in chunk 2 of the file.\n")
-    # An allow entry names ONE line: two waivers here, and a third line of the
-    # same wording that nothing excuses and the gate must still report.
     _put(root, "crates/ws_allowed/src/lib.rs",
          "// Undo: git revert <this commit> to put the file back\n"
          "// the tool does not reverse this commit either\n"
@@ -2147,10 +1811,6 @@ def build_fixture(root):
     _put(root, "crates/test_fixtures/fx/src/lib.rs", 'pub const S: &str = "fixture \u2014 exempt";\n')
     _put(root, ".github/workflows/ci.yml", "name: CI \u2014 dashed\non: push\njobs:\n  a:\n    steps:\n      - name: plain step\n        run: echo hi # a \u2014 comment\n")
     _put(root, "CHANGELOG.md", "## 0.2.0\n- C" + "ER-999 may be cited here\n")
-    # The legal name, one variant per file so each fails on its own arm, beside
-    # the shapes that must stay silent: the declared spelling, the same name with
-    # a word in front, a longer word the name only prefixes, and the word the
-    # trailing guard exists for.
     _put(root, "README.md", FIXTURE_README
          + "\nPublished by Acme Systems Inc., and by The Acme Systems Inc., the same name with a word in front.\n"
          + "ACME SYSTEMS INC. shouts it, while MyAcme Systems, Inc. and Acme Systems Incidentally are other words.\n"
@@ -2160,32 +1820,20 @@ def build_fixture(root):
          + "Acme Robotics Inc. is a different company that shares one word.\n")
     _put(root, "CITATION.cff",
          'cff-version: 1.2.0\nauthors:\n  - name: "Acme Systems, Inc. and contributors"\n')
-    # OUTSIDE the four files the old rule read: the scan is the shipped set now.
     _put(root, "crates/lib_clean/src/legal.rs",
          "//! Shipped by Acme Systems Ltd.\n"
          "//! Earlier releases said Acme Inc., which DROPS a word of the name.\n"
          "//! The notes wrap it as Acme\n//! Systems Corp. behind a comment prefix.\n"
          "//! A narrow column wraps it over Acme\n//! Systems\n//! Ltd. three lines.\n"
          "pub fn legal() {}\n")
-    # The suffixes no other fixture reaches, one per line.
     _put(root, "docs/legal/AUTHORS",
          "Acme Systems Incorporated\nAcme Systems Corporation\nAcme Systems Limited\n"
          "Acme Systems GmbH\nAcme Systems Co.\n"
-         # the short forms without their period, and a no-break space no reader sees
          "Acme Systems Inc\nAcme\u00a0Systems Inc.\n"
-         # a wrap behind a quote marker and behind a hash, the two prefixes no
-         # other fixture reaches
          "> Acme\n> Systems Ltd.\n"
          "# Acme\n# Systems Corp.\n"
-         # a correct mention with a SECOND suffix behind it
          "Acme Systems Inc. LLC\n")
-    # A HARD WRAP inside the NAME, which a pattern joining the name words with a
-    # plain space would not see.
     _put(root, ".github/CLA/individual.md", "# Agreement\n\nThis agreement is with Acme\nSystems Inc. and nobody else.\n")
-    # A notice shaped like a real one: the project's own line first, an INDENTED
-    # third-party copyright line, and a lowercase attribution. None of it is
-    # consulted, because the name is declared rather than parsed out of prose,
-    # and none of it is refused, because a vendor does not carry the name.
     _put(root, "docs/legal/NOTICE",
          "Acme Systems\n"
          "Copyright (c) 2026 Acme Systems Inc. and the Acme Systems Contributors\n"
@@ -2197,20 +1845,11 @@ def build_fixture(root):
     _put(root, ".agents/skills/verify-cerulion/references/features/timer.md",
          "[Missing journey](missing-journey.md) and [launch](../../SKILL.md).\n")
     _put(root, ".agents/skills/verify-cerulion/SKILL.md", "# Verify Cerulion\n")
-    # The NEIGHBOUR of the placeholder rule: a target of the placeholder SHAPE
-    # that resolves is a link like any other. No `.md`, so `in_docs_set` keeps it
-    # out of the docs-refs page walk and it is only ever a link target.
     _put(root, "docs/RELEASE_NOTES", "an all-caps file a page may link\n")
-    # Named after an agent instruction file, so outside the agent-file-ref scan:
-    # the include shim and the guide itself. docs/guide.md holds the shim's line
-    # byte for byte under another name, and reports.
     _put(root, "docs/CLAUDE.md", "@AGENTS.md\n")
     _put(root, "docs/guide.md", "@AGENTS.md\n")
     _put(root, "docs/AGENTS.md", "This guide points at `crates/x/AGENTS.md`.\n")
-    # docs/internals/ is outside is_user_facing, so the same mention is silent.
     _put(root, "docs/internals/gates.md", "The gate list is in `crates/cerulion_core/AGENTS.md`.\n")
-    # Excluded by BASENAME, at a path no hand-written path list would hold: an
-    # implementation comparing whole paths reports this file and fails its arm.
     _put(root, ".github/nested/deep/AGENTS.md", "A nested guide names `crates/y/AGENTS.md`.\n")
     _put(root, "docs/PERFORMANCE.md", "# Performance\n\nThe 64 B p50 is 4.08 µs.\n")
     _put(root, "docs/media/used.svg", "<svg/>\n")
@@ -2255,7 +1894,6 @@ def build_fixture(root):
             raise CannotRun("fixture git %s failed: %s" % (cmd[1], r.stderr.decode("utf-8", "replace")))
 
 
-# (class, path, substring of the message) for every finding the fixture must raise.
 EXPECTED = [
     ("examples-shape", "examples/bad_ws", "no graphs/*.yaml"),
     ("examples-shape", "examples/bad_ws/nodes/two/src/lib.rs", "declares 2 #[cerulion_node]"),
@@ -2278,10 +1916,7 @@ EXPECTED = [
     ("docs-refs", "docs/page.md", "`cerulion replay` is not a cerulion verb"),
     ("docs-refs", "docs/page.md", "`cerulion account devices purge` is not a cerulion verb"),
     ("docs-refs", "docs/page.md", "`cerulion bogus` is not a cerulion verb"),
-    # A family source with no `FAMILIES` entry is not a verb the binary parses.
     ("docs-refs", "docs/page.md", "`cerulion orphan` is not a cerulion verb"),
-    # README.md and docs/user-api.md spell every verb in a table cell, so the
-    # class has to reach one: this is that arm.
     ("docs-refs", "docs/page.md", "`cerulion graph liftoff` is not a cerulion verb"),
     ("docs-refs", "docs/page.md", "pre-move path spelling `cerulion_core/`"),
     ("docs-refs", "docs/page.md", "pre-move path spelling `scripts/`"),
@@ -2306,7 +1941,6 @@ EXPECTED = [
     ("shipped-text", "docs/page.md", "a pictograph on a shipped page (U+FE0F)"),
     ("shipped-text", "README.md", "the legal name reads `ACME SYSTEMS INC.` here and `Acme Systems Inc.` in " + ENTITY_FILE),
     ("shipped-text", "CITATION.cff", "the legal name reads `Acme Systems, Inc.` here and `Acme Systems Inc.` in " + ENTITY_FILE),
-    # the only row that pins a LINE as well as a message: the class gains a position oracle
     (":3: shipped-text", ".github/CLA/individual.md", "the legal name reads `Acme\\nSystems Inc.` here and `Acme Systems Inc.` in " + ENTITY_FILE),
     ("shipped-text", "docs/legal/NOTICE", "the legal name reads `Acme Systems LLC` here and `Acme Systems Inc.` in " + ENTITY_FILE),
     ("shipped-text", "crates/lib_clean/src/legal.rs", "the legal name reads `Acme Systems Ltd.` here and `Acme Systems Inc.` in " + ENTITY_FILE),
@@ -2363,8 +1997,6 @@ def self_test(out=sys.stdout):
         arm("verb-tree-family-duplicate", False, "a family redefining `graph` was accepted")
     except CannotRun:
         arm("verb-tree-family-duplicate", True)
-    # A root that derives more than `Subcommand` is still the root, so its action
-    # enum's verbs never become top-level verbs.
     tree = parse_cli_tree(FIXTURE_CLI, [("families/schema.rs", FIXTURE_FAMILY.replace(
         "#[derive(Subcommand)]\nenum SchemaCmd", "#[derive(Debug, Subcommand)]\nenum SchemaCmd"))])
     arm("verb-tree-family-debug-derived-root", tree == dict(EXPECTED_TREE, schema={"create": {}, "list": {}}), repr(tree))
@@ -2377,11 +2009,9 @@ def self_test(out=sys.stdout):
     nested_src = 'const PARENT: &str = "graph";\n\n#[derive(Subcommand)]\nenum GraphExtra {\n    Inspect {\n        name: String,\n    },\n}\n'
     tree = parse_cli_tree(FIXTURE_CLI, (), [("families/nested/graph_extra.rs", nested_src)])
     arm("verb-tree-nested", tree == dict(EXPECTED_TREE, graph=dict(EXPECTED_TREE["graph"], inspect={})), repr(tree))
-    # A parent or an enum inside a comment is not code: the real declaration decides.
     commented = '/*\nconst PARENT: &str = "nope";\n*/\n// const PARENT: &str = "nope";\n/*\n#[derive(Subcommand)]\nenum Ghost {\n    Haunt,\n}\n*/\n' + nested_src
     tree = parse_cli_tree(FIXTURE_CLI, (), [("families/nested/graph_extra.rs", commented)])
     arm("verb-tree-nested-commented-decoys", tree == dict(EXPECTED_TREE, graph=dict(EXPECTED_TREE["graph"], inspect={})), repr(tree))
-    # Nor is one inside a string: a raw-string doc example is text, not a declaration.
     in_string = 'const DOC: &str = r#"\nconst PARENT: &str = "nope";\n#[derive(Subcommand)]\nenum Ghost {\n    Haunt,\n}\n"#;\n\n' + nested_src
     tree = parse_cli_tree(FIXTURE_CLI, (), [("families/nested/graph_extra.rs", in_string)])
     arm("verb-tree-nested-string-decoys", tree == dict(EXPECTED_TREE, graph=dict(EXPECTED_TREE["graph"], inspect={})), repr(tree))
@@ -2408,14 +2038,12 @@ def self_test(out=sys.stdout):
     nested_files = [CLI_NESTED_MOD, CLI_NESTED_DIR + "graph_extra.rs", CLI_NESTED_DIR + "orphan.rs"]
     arm("nested-registered-only", registered_nested_paths(nested_mod, nested_files) == [CLI_NESTED_DIR + "graph_extra.rs"],
         repr(registered_nested_paths(nested_mod, nested_files)))
-    # The same registry with a second set, its list wrapped onto the next line by rustfmt.
     nested_mod_wrapped = ("mod graph_extra;\nmod topic_extra;\n\npub(crate) static NESTED: &[&dyn NestedVerbs] =\n"
                           "    &[&graph_extra::GraphExtra, &topic_extra::TopicExtra];\n")
     wrapped_nested_files = nested_files + [CLI_NESTED_DIR + "topic_extra.rs"]
     arm("nested-wrapped-list", registered_nested_paths(nested_mod_wrapped, wrapped_nested_files)
         == ["crates/cerulion_cli/src/families/nested/graph_extra.rs", "crates/cerulion_cli/src/families/nested/topic_extra.rs"],
         repr(registered_nested_paths(nested_mod_wrapped, wrapped_nested_files)))
-    # A nested set is never read as a top-level family.
     arm("nested-not-a-family", registered_family_paths(FIXTURE_FAMILIES_MOD, fams + nested_files) == [CLI_FAMILIES_DIR + "schema.rs"])
     for name, mod_src in (("nested-no-registry", None), ("nested-no-list", "mod graph_extra;\n"),
                           ("nested-undeclared-module", nested_mod.replace("mod graph_extra;", ""))):
@@ -2424,7 +2052,6 @@ def self_test(out=sys.stdout):
             arm(name, False, "the registry was accepted")
         except CannotRun:
             arm(name, True)
-    # The nested verbs count only when the production factory attaches them.
     wired = ("mod nested;\n\npub(crate) fn cli_command() -> Command {\n"
              "    let cmd = build(Cli::command());\n"
              "    match nested::attach(cmd, nested::NESTED) {\n        Ok(cmd) => cmd,\n        Err(e) => panic!(\"{e}\"),\n    }\n}\n")
@@ -2470,7 +2097,6 @@ def self_test(out=sys.stdout):
         except CannotRun:
             arm(name, True)
     arm("kebab", kebab("RunWorker") == "run-worker" and kebab("Ros2") == "ros2")
-    # The lexer: strings located, comments blanked, char literals and lifetimes skipped.
     code, lits = lex_rust('fn f<\'a>(x: &\'a str) { let c = \'"\'; let s = "q \u2014 \\" e"; /* c \u2014 */ // t \u2014\n let r = r#"raw \u2014 "#; }')
     arm("lexer-literals", [b for _, b in lits] == ['q \u2014 \\" e', 'raw \u2014 '], repr(lits))
     arm("lexer-code-view", "\u2014" not in code and "r#" in code and len(code) > 0)
@@ -2478,15 +2104,11 @@ def self_test(out=sys.stdout):
     arm("cfg-test-region", len(regions) == 1 and regions[0][0] == 19 and regions[0][1] >= 24, repr(regions))
     arm("literal-rewrite-damaged", literal_rewrite_shape(FIXTURE_DAMAGED) == ["/producer/out"])
     arm("literal-rewrite-careful", literal_rewrite_shape(FIXTURE_CAREFUL) == [])
-    # Work-state: which pages are user-facing, and what the class never reads.
     arm("user-facing-oracle",
         all(is_user_facing(f) for f in ("README.md", "CHANGELOG.md", "docs/page.md", "docs/media/a.svg", "docs/AGENTS.md", "examples/go2/README.md",
                                         "crates/cerulion_bag/README.md", ".github/CONTRIBUTING.md"))
         and not any(is_user_facing(f) for f in ("AGENTS.md", "docs/internals/design.md", "examples/go2/nodes/n/src/lib.rs", "crates/cerulion_bag/AGENTS.md",
                                                 "crates/cerulion_bag/src/lib.rs", ".github/workflows/ci.yml", "tools/scripts/install.sh")))
-    # The token is a whole filename: a path separator or an include marker may
-    # sit in front of it, a filename character may not, and `.` is refused in
-    # front and permitted behind.
     agent_probe = ("crates/x/AGENTS.md @AGENTS.md AGENTS.md docs/CLAUDE.md MY_AGENTS.md AGENTS.mdown xCLAUDE.md"
                    " AGENTS.md. x.AGENTS.md AGENTS.md.bak")
     arm("agent-file-token-oracle",
@@ -2498,12 +2120,10 @@ def self_test(out=sys.stdout):
                                                      ".github/CLA/individual.md", "LICENSE", "tools/scripts/check_public_surface.py",
                                                      "tools/scripts/check_public_surface.sh", "tools/scripts/leak_scan.py", WORKSTATE_FILE,
                                                      WORKSTATE_LEDGER_FILE, ALLOW_FILE, "crates/native_ros2_messages/msg/std_msgs/String.msg",
-                                                     "crates/rmw_cerulion/src/ffi/vendored_bindings.rs"))
+                                                     "crates/rmw_cerulion/src/ffi/vendored_bindings.rs", "lint/baselines/prose_comments.json"))
         and not any(WORKSTATE_EXCLUDE_RE.search(f) for f in ("crates/cerulion_core/src/lib.rs", "tools/scripts/check_agents_md.sh", "docs/benchmarks/README.md",
-                                                             "crates/native_ros2_messages/src/lib.rs", "docs/page.md", "AGENTS.md", "benches/latency/bench.py")))
-    # The fixture writes its own declaration, so nothing above proves the SHIPPED
-    # one parses. This drives the REAL functions over the real file: a copy of
-    # their parsing here would pass while the run against the tree exits 3.
+                                                             "crates/native_ros2_messages/src/lib.rs", "docs/page.md", "AGENTS.md", "benches/latency/bench.py",
+                                                             "lint/baselines/notes.md", "lint/rules.json", "other/lint/baselines/counts.json")))
     here_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     shipped_name, shipped_err = None, None
     try:
@@ -2513,13 +2133,9 @@ def self_test(out=sys.stdout):
         shipped_err = str(exc)
     arm("the-shipped-declaration-parses-and-is-matchable", shipped_err is None,
         shipped_err or repr(shipped_name))
-    # Not scanned by the text classes, and not read by work-state: the file
-    # spells the name in order to refuse every other spelling of it.
     arm("the-declaration-is-a-data-file",
         ENTITY_FILE in DATA_FILES and ENTITY_FILE not in shipped_files([ENTITY_FILE])
         and WORKSTATE_EXCLUDE_RE.search(ENTITY_FILE) is not None)
-    # `visible` writes out what a reader cannot see. Every branch of it, and the
-    # promise that it is the identity over a declared name.
     arm("visible-writes-out-what-cannot-be-seen",
         visible("a\\b") == "a\\\\b" and visible("a\nb") == "a\\nb" and visible("a\tb") == "a\\tb"
         and visible("a\rb") == "a\\rb" and visible("a\u00a0b") == "a\\u00a0b"
@@ -2528,16 +2144,12 @@ def self_test(out=sys.stdout):
         repr([visible("a\\b"), visible("a\nb"), visible("a\U0001F680b")]))
     arm("visible-is-the-identity-over-a-declared-name",
         all(visible(c) == c for c in LEGAL_NAME_CHARS), repr(sorted(LEGAL_NAME_CHARS)))
-    # Every character the set permits really is usable in a declaration, and the
-    # suffix family a message names is the family the pattern matches.
     arm("every-permitted-character-builds-a-usable-name",
         all(legal_name_mentions_checked("A%sB Inc." % c).search("A%sB Inc." % c) is not None
             for c in sorted(LEGAL_NAME_CHARS) if c not in " .,"),
         "one of the permitted characters cannot appear in a declared name")
     arm("the-refusal-names-the-suffixes-the-pattern-holds",
         all(re.compile(LEGAL_SUFFIX).fullmatch(w) for w in LEGAL_SUFFIX_WORDS), repr(LEGAL_SUFFIX_WORDS))
-    # One per suffix: a name DECLARED with it is found whole, a variant of that
-    # name is found and is not the declaration, and the near miss stays silent.
     for _w in LEGAL_SUFFIX_WORDS:
         _name = "Acme Systems " + _w
         try:
@@ -2553,20 +2165,15 @@ def self_test(out=sys.stdout):
             and _variant is not None and _variant.group(0) != _name
             and _near is None,
             repr([_whole and _whole.group(0), _variant and _variant.group(0), _near and _near.group(0)]))
-    # A name whose head carries a regex character is a literal, not a pattern.
     arm("a-head-with-a-regex-character-is-a-literal",
         legal_name_mentions("A.B Inc.").search("AxB Inc.") is None
         and legal_name_mentions("A.B Inc.").search("A.B Inc.") is not None)
     arm("an-interior-word-with-a-regex-character-is-a-literal",
         legal_name_mentions("Acme S.T Inc.").search("Acme SxT Inc.") is None
         and legal_name_mentions("Acme S.T Inc.").search("Acme S.T Inc.") is not None)
-    # 9: a comma inside the declared name is a separator, so the comma-less
-    # spelling, the likeliest defect, is still a mention.
     arm("a-comma-in-the-declared-name-is-a-separator",
         legal_name_mentions("Acme, Systems Inc.").search("Acme Systems Inc.") is not None
         and legal_name_mentions("Acme, Systems Inc.").search("Acme, Systems Inc.") is not None)
-    # A final full stop is ASYMMETRIC: one the page added is punctuation, one it
-    # dropped is a finding. Nothing else about a mention is forgiven.
     arm("a-final-stop-is-punctuation-when-the-declaration-omits-it",
         all(mention_is_the_declared_spelling(
                 legal_name_mentions_checked(d).search("Shipped by %s. Next." % d).group(0), d)
@@ -2579,63 +2186,41 @@ def self_test(out=sys.stdout):
         and not mention_is_the_declared_spelling("Acme Systems, Inc.", "Acme Systems Inc.")
         and not mention_is_the_declared_spelling("Acme Systems Ltd.", "Acme Systems Inc.")
         and not mention_is_the_declared_spelling("Acme Inc.", "Acme Systems Inc."))
-    # A second suffix counts only on the SAME line: a notice lists holders one per
-    # line and several countries write the form first.
     arm("a-second-suffix-counts-only-on-the-same-line",
         TRAILING_SUFFIX_RE.match(" LLC") is not None
         and TRAILING_SUFFIX_RE.match("\nAB Volvo") is None
         and TRAILING_SUFFIX_RE.match(" ab initio") is None)
-    # The shell header carries a THIRD copy of the family, in prose a contributor
-    # reads. A comment cannot derive from the constant, so it is pinned instead.
     _sh_family = ""
     try:
         _sh = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "check_public_surface.sh"),
                    encoding="utf-8").read()
-        # BOTH delimiters are required: `split` on a missing one returns the
-        # whole string, which would widen the window to the end of the header
-        # and let a form named anywhere else in it stand in for the list.
         if "THE SUFFIX FAMILY is" in _sh and "; the same list" in _sh.split("THE SUFFIX FAMILY is", 1)[1]:
             _sh_family = _sh.split("THE SUFFIX FAMILY is", 1)[1].split("; the same list", 1)[0]
             _sh_family = " ".join(_sh_family.replace("#", " ").split())
     except OSError:
         _sh_family = ""
-    # A run that continues past the suffix is another word, whatever script it
-    # is in: truncating it would report an identifier as a misspelled name.
     arm("a-suffix-that-runs-on-is-not-a-suffix",
         all(legal_name_mentions("Acme Inc.").search("Acme " + t) is None
             for t in ("Inc1", "Inc_", "Inc\u00e9", "Incidentally", "Incs"))
         and legal_name_mentions("Acme Inc.").search("Acme Inc.") is not None
         and legal_name_mentions("Acme Inc.").search("Acme Incorporated") is not None)
-    # The trailing guard excludes a PERIOD as well as a letter: without that,
-    # `Inc` is satisfied by the `Inc.` the list also carries, so dropping the
-    # bare form from the header went unnoticed.
     arm("the-header-names-the-family-the-pattern-holds",
         bool(_sh_family)
         and all(re.search(r"(?<![A-Za-z.])" + re.escape(w) + r"(?![A-Za-z.])", _sh_family)
                 for w in LEGAL_SUFFIX_WORDS),
         repr(_sh_family))
-    # The per-suffix arms are GENERATED by walking this list, so a form deleted
-    # from it deletes its own arm and the count falls with nothing reading it.
-    # This written-out second copy is what makes a deletion loud.
     arm("the-suffix-family-is-the-list-it-is-meant-to-be",
         LEGAL_SUFFIX_WORDS == ("Inc", "Inc.", "Incorporated", "Corp", "Corp.", "Corporation", "Co.",
                                "LLC", "LLP", "Ltd", "Ltd.", "Limited", "PLC", "GmbH", "AG",
                                "S.A.", "B.V.", "AB", "Oy", "A/S"), repr(LEGAL_SUFFIX_WORDS))
-    # 6a: the same for the punctuation the set permits, which the loop below
-    # iterates over and therefore cannot notice losing.
     arm("the-character-set-holds-the-punctuation-a-name-takes",
         frozenset("&.,-'/()") <= LEGAL_NAME_CHARS, repr(sorted(LEGAL_NAME_CHARS)))
-    # 8: the refusal names the family, rather than a copy of it that can drift.
     arm("the-refusal-message-names-every-suffix",
         all(w in ", ".join(LEGAL_SUFFIX_WORDS) for w in LEGAL_SUFFIX_WORDS))
-    # GREEDY: the longest run of the name's own words before a suffix.
     arm("the-longest-run-of-name-words-is-the-mention",
         [x.group(0) for x in legal_name_mentions("Acme Robotics Co., Ltd.").finditer("Acme Robotics Co., Ltd.")]
         == ["Acme Robotics Co., Ltd."])
     arm("one-sig-fig", all(ONE_SIG_FIG_RE.match(x) for x in ("100", "10", "2", "500")) and not any(ONE_SIG_FIG_RE.match(x) for x in ("87", "104", "4.08", "311")))
-    # The shell header opens with the class count as a WORD, hand-written beside
-    # `len(CLASSES)`. The arm reads that line and maps the word through a table;
-    # a word the table does not hold is a failure, not a pass.
     count_words = {"seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12}
     header_line = open(os.path.join(here_root, "tools/scripts/check_public_surface.sh"), encoding="utf-8").read().split("\n")[3]
     header_words = header_line.split()
@@ -2657,12 +2242,10 @@ def self_test(out=sys.stdout):
         findings = [l for l in lines if re.match(r"^\S+:\d+: [a-z-]+: ", l)]
         arm("every-finding-has-file-line-class", all(re.match(r"^[^:]+:\d+: (%s): .+" % "|".join(re.escape(c) for c in CLASSES), l) for l in findings))
         for cls, path, sub in EXPECTED:
-            # a `cls` written as ":<line>: <class>" pins the line number too
             marker = (cls + ": ") if cls.startswith(":") else (": %s: " % cls)
             hit = [l for l in findings if l.startswith(path + ":") and marker in l and sub in l]
             arm("expected:%s:%s:%s" % (cls, path, sub), len(hit) >= 1, "\n" + text)
         arm("no-unexpected-findings", len(findings) == len(EXPECTED), "expected %d findings, got %d:\n%s" % (len(EXPECTED), len(findings), text))
-        # Negative controls, each named: the clean arm of every class must stay silent.
         for path in ("examples/good_ws", "examples/good_ws/nodes/timer/src/lib.rs", "examples/good_ws/nodes/timer/tests/harness.rs",
                      "examples/good_ws/nodes/alternate/src/lib.rs", "examples/good_ws/nodes/alternate/src/implementation.rs",
                      "examples/good_ws/nodes/out_of_line/src/lib.rs",
@@ -2673,11 +2256,6 @@ def self_test(out=sys.stdout):
                      "docs/CLAUDE.md", "docs/AGENTS.md", "docs/internals/gates.md",
                      ".github/nested/deep/AGENTS.md"):
             arm("control:" + path, not any(l.startswith(path + ":") for l in findings), "\n" + text)
-        # A control is a substring that must NOT appear in the findings. Deleting
-        # the fixture text it controls would make it pass while proving nothing,
-        # so each control's text is asserted PRESENT in the tree first.
-        # Its own loop names, because the arms after it report the run's text as
-        # their failure detail and a loop variable called `text` rebinds that.
         for ctl_text, ctl_rel in ((" Acme Systems Co-operative ", "README.md"),
                           (" Acme works with Foo Inc. ", "README.md"),
                           (" Acme Robotics Systems Inc. ", "README.md"),
@@ -2702,8 +2280,6 @@ def self_test(out=sys.stdout):
                     "git revert <this commit>", "does not reverse this commit", "RELEASE_NOTES",
                     "docs/CLAUDE.md", "docs/AGENTS.md:", "docs/internals/"):
             arm("control-message:" + sub, not any(sub in l for l in findings), "\n" + text)
-        # Work-state, key by key, against the REAL pattern file: the caught line fires
-        # its own key, and the legitimate neighbour fires no key at all.
         ws_patterns = load_workstate_patterns(root)
         ws_compiled = dict((key, re.compile(source)) for key, source, _instead in ws_patterns)
         arm("work-state-key-set", sorted(ws_compiled) == sorted(set(key for key, _l, _m in WORKSTATE_CAUGHT)), repr(sorted(ws_compiled)))
@@ -2721,20 +2297,15 @@ def self_test(out=sys.stdout):
             not any(l.startswith("note: docs-refs:") for l in lines)
             and any(l.startswith("docs/page.md:") and "STUDIO_MACOS_DOWNLOAD_URL is an unreplaced placeholder token" in l for l in findings), text)
         arm("allow-entry-excused-gate-only", not any(l.startswith("examples/gate_only:") and "no Cargo.toml" in l for l in findings))
-        # agent-file-ref: the exclusion is the NAME. docs/CLAUDE.md and
-        # docs/guide.md hold the same line byte for byte, and only the one not
-        # named after an agent instruction file reports.
         agent_lines = [l for l in findings if ": agent-file-ref: " in l]
         arm("the-agent-file-exclusion-is-the-name-not-the-content",
             open(os.path.join(root, "docs/CLAUDE.md"), encoding="utf-8").read()
             == open(os.path.join(root, "docs/guide.md"), encoding="utf-8").read()
             and any(l.startswith("docs/guide.md:1: agent-file-ref: ") for l in agent_lines)
             and not any(l.startswith("docs/CLAUDE.md:") for l in agent_lines), "\n".join(agent_lines))
-        # A line that spells both names is ONE finding.
         arm("one-agent-file-finding-per-line",
             len([l for l in agent_lines if l.startswith("docs/page.md:")]) == 2, "\n".join(agent_lines))
         arm("remedy-per-failing-class", all(any(l.startswith("remedy: %s: " % c) for l in lines) for c in CLASSES if c != "string-literal-rewrite"), text)
-        # A tree with nothing wrong is reported OK with exit 0 (the run cannot be vacuous).
         clean = os.path.join(tmp, "clean")
         os.makedirs(clean)
         _put(clean, CLI_FILE, FIXTURE_CLI)
@@ -2749,16 +2320,10 @@ def self_test(out=sys.stdout):
         buf2 = io.StringIO()
         rc2 = run_tree(clean, buf2)
         arm("clean-tree-exit-0", rc2 == 0 and buf2.getvalue().startswith("check_public_surface: OK ("), buf2.getvalue())
-        # The summary has to SAY what the legal-name rule judged. A tail nobody
-        # reads is a tail that can report the wrong name, or none.
         arm("the-summary-names-what-the-legal-name-rule-judged",
             "legal-name=`Acme Systems Inc.` in 2 mention(s)" in buf2.getvalue(), buf2.getvalue())
-        # The same for agent-file-ref: README.md is the one user-facing file this
-        # tree tracks, so the count is the predicate's own reach.
         arm("the-summary-names-what-the-agent-file-rule-judged",
             "agent-file-ref over 1 user-facing file(s)" in buf2.getvalue(), buf2.getvalue())
-        # And the floor FIRES: a tree that never writes the declared name is not
-        # a clean tree, it is a rule that found nothing.
         named = open(os.path.join(clean, "README.md"), encoding="utf-8").read()
         _put(clean, "README.md", "# clean\n\nRun `cerulion graph run demo`.\n")
         buf2c = io.StringIO()
@@ -2766,10 +2331,6 @@ def self_test(out=sys.stdout):
         arm("a-tree-that-never-writes-the-name-is-a-finding",
             rc2c == 1 and "is written nowhere in shipped text" in buf2c.getvalue()
             and "in 0 mention(s)" in buf2c.getvalue(), buf2c.getvalue())
-        # And that finding CANNOT be waived. An allow entry naming it is ignored
-        # and is itself reported as a waiver that excused nothing. This runs the
-        # tree with the waiver in place: asserting the constant holds the message
-        # would pass with the guard deleted from run_tree.
         _put(clean, ALLOW_FILE,
              "%s | shipped-text | is written nowhere | the floor is the guard this class stands behind\n" % ENTITY_FILE)
         buf2d = io.StringIO()
@@ -2779,10 +2340,6 @@ def self_test(out=sys.stdout):
             and "stale allow entry" in buf2d.getvalue(), buf2d.getvalue())
         os.remove(os.path.join(clean, ALLOW_FILE))
         _put(clean, "README.md", named)
-        # The text cache is keyed by (root, path) for the life of the process, so a
-        # SECOND pass over this tree has to read each file as it is NOW. Each of the
-        # three entry points that fills the cache gets an arm: a run, and both
-        # regenerators, which would otherwise write a ledger from what a run saw.
         clean_readme = open(os.path.join(clean, "README.md"), encoding="utf-8").read()
         _put(clean, "README.md", clean_readme + "\nAcme Systems, Inc. is the wrong spelling.\n")
         buf2b = io.StringIO()
@@ -2804,9 +2361,6 @@ def self_test(out=sys.stdout):
         _put(clean, CLI_FILE, clean_cli)
         os.remove(os.path.join(clean, WORKSTATE_LEDGER_FILE))
         _put(clean, "README.md", clean_readme)
-        # Fail closed, work-state: a pattern line of another shape stops the run (it is
-        # never skipped: a skipped line is a key that silently stopped matching), and so
-        # does every other defect of the pattern file, the ledger and the allow list.
         def cannot_run(name, needle, call):
             try:
                 call()
@@ -2814,9 +2368,6 @@ def self_test(out=sys.stdout):
             except CannotRun as exc:
                 arm(name, needle in str(exc), str(exc))
 
-        # The legal name is DECLARED, so every defect of the file that declares it
-        # is exit 3: a name nobody chose makes every later comparison meaningless,
-        # and a name carrying whitespace can never match anything byte for byte.
         entity_body = open(os.path.join(clean, ENTITY_FILE), encoding="utf-8").read()
         for name, body, needle in (
                 ("legal-name-file-empty-stops-the-run", "# only a comment\n", "declares no name"),
@@ -2833,13 +2384,7 @@ def self_test(out=sys.stdout):
                 ("legal-name-with-a-homoglyph-stops-the-run", "Acme Systems \u0406nc.\n", "U+0406, which is outside")):
             _put(clean, ENTITY_FILE, body)
             cannot_run(name, needle, lambda: run_tree(clean, io.StringIO()))
-        # Unreadable is the branch a hardcoded fallback would hide: it is the one
-        # defect of this file that does not change the file's TEXT.
         entity_path = os.path.join(clean, ENTITY_FILE)
-        # UNREADABLE without a file mode: a mode keeps nobody out when the run is
-        # root, which is the ordinary container, and an arm that skips in that
-        # case passes without testing anything. Bytes that are not text reach the
-        # same branch whoever runs it.
         with open(entity_path, "wb") as fh:
             fh.write(b"\xff\xfe" + "Acme Systems Inc.".encode("utf-16-le"))
         cannot_run("legal-name-file-unreadable-stops-the-run", "cannot read",
@@ -2862,7 +2407,6 @@ def self_test(out=sys.stdout):
                 ("pattern-file-empty", "# only a comment\n", "holds no pattern")):
             _put(clean, WORKSTATE_FILE, body)
             cannot_run(name, needle, lambda: load_workstate_patterns(clean))
-        # A MISSING pattern file cannot run: exit 3 through main(), never a pass.
         os.remove(os.path.join(clean, WORKSTATE_FILE))
         cannot_run("missing-pattern-file-cannot-run", WORKSTATE_FILE + " is missing", lambda: run_tree(clean, io.StringIO()))
         import contextlib
@@ -2883,16 +2427,13 @@ def self_test(out=sys.stdout):
         _put(clean, ALLOW_FILE, "README.md | work-state | * | a whole-file waiver is refused for this class\n")
         cannot_run("work-state-allow-star-refused", "names the one finding", lambda: load_allow(clean))
         os.remove(os.path.join(clean, ALLOW_FILE))
-        # Fail closed: a tree without the CLI definition cannot run (exit 3), never passes.
         os.remove(os.path.join(clean, CLI_FILE))
         subprocess.run(["git", "add", "-A"], cwd=clean, capture_output=True, check=True)
         cannot_run("no-cli-fails-closed", CLI_FILE, lambda: run_tree(clean, io.StringIO()))
-        # The ledger regenerator writes exactly the counts the gate reads back as clean.
         regenerate_ledger(root, io.StringIO())
         buf3 = io.StringIO()
         run_tree(root, buf3)
         arm("regenerated-ledger-clears-dash-findings", not any(re.match(r"^\S+:\d+: shipped-text: .*dash", l) for l in buf3.getvalue().split("\n")), buf3.getvalue())
-        # The pool and the single process read the same hits (same function, same files).
         scanned = [f for f in tracked_files(root) if not WORKSTATE_EXCLUDE_RE.search(f)]
         saved_jobs = os.environ.get(JOBS_ENV)
         try:
@@ -2909,15 +2450,11 @@ def self_test(out=sys.stdout):
                 os.environ[JOBS_ENV] = saved_jobs
         arm("serial-scan-found-the-fixture", serial_mode == "one process" and sum(len(v) for v in serial.values()) >= len(WORKSTATE_CAUGHT), serial_mode)
         arm("pool-equals-serial", pooled == serial, "%s: %r" % (pooled_mode, pooled))
-        # The work-state regenerator writes the counts the gate reads back as clean, never
-        # lists a user-facing page (it keeps failing), and never counts an allowed line.
         regenerate_workstate_ledger(root, io.StringIO())
         regenerated = open(os.path.join(root, WORKSTATE_LEDGER_FILE), encoding="utf-8").read()
         buf4 = io.StringIO()
         run_tree(root, buf4)
         ws_after = [l for l in buf4.getvalue().split("\n") if ": work-state: " in l and not l.startswith(("note:", "remedy:"))]
-        # What a regenerated ledger CANNOT silence: the user-facing page, and the
-        # key that may never be ledgered at all.
         never_ledgered_rows = sum(1 for key, _l, _m in WORKSTATE_CAUGHT if key in WORKSTATE_NEVER_LEDGERED)
         arm("regenerated-work-state-ledger-leaves-the-user-facing-page-and-the-never-ledgered-key",
             len(ws_after) == never_ledgered_rows + 1 and any(l.startswith("docs/ws_page.md:3: ") for l in ws_after)

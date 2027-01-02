@@ -90,6 +90,8 @@ mod plugin_codegen;
 mod plugin_impl;
 mod registry;
 mod state_derive;
+#[cfg(test)]
+mod trigger_cases;
 mod validate;
 
 use proc_macro::TokenStream;

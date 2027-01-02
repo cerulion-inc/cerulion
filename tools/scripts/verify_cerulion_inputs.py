@@ -37,10 +37,15 @@ def rendered_inputs(offline):
     return "\n".join([f"# Regenerate with: {REGENERATE}", *sorted(paths)]) + "\n"
 
 
-def main():
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--offline", action="store_true", help="resolve with the local Cargo cache")
+    return parser
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
     try:
         actual = rendered_inputs(args.offline)

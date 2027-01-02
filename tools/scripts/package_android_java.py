@@ -100,12 +100,17 @@ class Parser(argparse.ArgumentParser):
         refuse(message)
 
 
-def main():
+def build_parser():
     parser = Parser(description="Package the cerulion_android Java facade as a release asset.")
     parser.add_argument("--version", required=True, help="the release version, X.Y.Z or X.Y.Z-<pre>")
     parser.add_argument("--out", required=True, type=pathlib.Path, help="directory to write the asset into")
     parser.add_argument("--crate-dir", type=pathlib.Path, default=DEFAULT_CRATE,
                         help="the cerulion_android crate directory (default: this checkout's)")
+    return parser
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
     if not VERSION.fullmatch(args.version):
         refuse(f"version {args.version!r} is not X.Y.Z or X.Y.Z-<pre>")

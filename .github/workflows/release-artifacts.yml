@@ -66,6 +66,8 @@ jobs:
             runs_on: ubuntu-22.04-arm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Build librmw_cerulion.so inside ros:jazzy
         env:
@@ -105,6 +107,8 @@ jobs:
             runs_on: ubuntu-22.04-arm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Build librmw_cerulion.so inside ros:lyrical
         env:
@@ -141,6 +145,8 @@ jobs:
             runs_on: ubuntu-22.04-arm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Build librmw_cerulion.so inside ros:humble
         env:
@@ -200,6 +206,8 @@ jobs:
             runs_on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # Tags and the workspace version must match so archives, binaries, crates,
       # and binstall metadata all identify the same release. A prerelease tag
@@ -480,6 +488,8 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Package the facade
         id: package
@@ -517,6 +527,8 @@ jobs:
             runs_on: ubuntu-22.04-arm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # Computed here rather than read off the `build` job: a matrix job's
       # outputs come from whichever leg finishes last, and the macOS legs
@@ -576,6 +588,8 @@ jobs:
     steps:
       - name: Read the workspace version
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Download the Linux archives
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -649,6 +663,8 @@ jobs:
             runs_on: ubuntu-22.04-arm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Download the Linux archive for this target
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -834,6 +850,7 @@ jobs:
       - name: Checkout release source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           # The release under test, not the dispatched branch: the installer
           # and the crates-io wait script must be the tag's own. Qualified, so
           # a branch of the same name can never shadow the release tag.
@@ -1102,6 +1119,8 @@ jobs:
       # The formula is rendered by a script that ships in the tree, so the
       # shape that reaches users can be checked without cutting a release.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
         if: steps.gate.outputs.update == 'true'
 
       - name: Propose the formula for this release

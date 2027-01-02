@@ -621,10 +621,61 @@ impl From<&MacroPolicy> for PolicyJson {
 }
 
 impl PolicyJson {
+    fn populated_fields(&self) -> impl Iterator<Item = &'static str> {
+        [
+            self.period_ms.is_some().then_some("period_ms"),
+            self.sync_window_ms.is_some().then_some("sync_window_ms"),
+            self.unbounded_sync.then_some("unbounded_sync"),
+            self.data_trigger.is_some().then_some("data_trigger"),
+            self.external.then_some("external"),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    /// Count the populated policy variants. `false` and `None` are absent.
+    pub fn variant_count(&self) -> usize {
+        self.populated_fields().count()
+    }
+
+    /// Decode an optional policy from wire metadata.
+    /// An empty policy decodes to `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the names of the conflicting fields if multiple variants are populated.
+    /// Rejects zero `period_ms` or `sync_window_ms`, and an empty or
+    /// whitespace-only `data_trigger.input_name`.
+    pub fn try_into_macro_policy(self) -> Result<Option<MacroPolicy>, String> {
+        if self.variant_count() > 1 {
+            let fields = self.populated_fields().collect::<Vec<_>>().join(", ");
+            return Err(format!(
+                "conflicting trigger policy fields: {fields}; specify only one"
+            ));
+        }
+        if self.period_ms == Some(0) {
+            return Err("invalid trigger policy field: period_ms must be > 0".into());
+        }
+        if self.sync_window_ms == Some(0) {
+            return Err("invalid trigger policy field: sync_window_ms must be > 0".into());
+        }
+        if self
+            .data_trigger
+            .as_ref()
+            .is_some_and(|payload| payload.input_name.trim().is_empty())
+        {
+            return Err(
+                "invalid trigger policy field: data_trigger.input_name must be non-empty".into(),
+            );
+        }
+        Ok(self.into_macro_policy())
+    }
+
     /// Inverse of `From<&MacroPolicy>`. Returns the highest-
     /// priority variant present (Period > Sync > UnboundedSync >
     /// DataTrigger > External). All variants are mutually
     /// exclusive in macro-emitted JSON.
+    /// Use [`Self::try_into_macro_policy`] when reading wire metadata.
     pub fn into_macro_policy(self) -> Option<MacroPolicy> {
         if let Some(period_ms) = self.period_ms {
             return Some(MacroPolicy::Period { period_ms });
@@ -4435,12 +4486,7 @@ impl DylibNodeEntry {
             }
         }
 
-        // The variants are mutually exclusive in macro-emitted
-        // JSON (the macro's compile-time validator rejects combos
-        // like `period_ms` + `#[input(trigger)]`). `into_macro_policy`
-        // applies the documented variant priority (Period > Sync >
-        // UnboundedSync > DataTrigger > External).
-        let policy = parsed.policy.and_then(PolicyJson::into_macro_policy);
+        let policy = parsed.policy.unwrap_or_default().try_into_macro_policy()?;
 
         // ABI v6 + ABI v8: normalise each
         // input entry to a named record. The legacy bare-string variant
@@ -6911,27 +6957,137 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_info_json_data_trigger_with_period_loses_to_period() {
-        // Adversarial: a malformed cdylib that emitted BOTH
-        // `period_ms` AND `data_trigger` would have its policy
-        // resolved by match-arm priority. The match arms are listed
-        // in (period, deadline, sync, data_trigger, external) order,
-        // so period wins. This is defensive: the macro-side
-        // validator already rejects `period_ms` + `#[input(trigger)]`
-        // at compile time, so a real macro can't produce this combo.
-        // If the cdylib is hand-rolled or corrupted, we don't crash
-        // — we pick the first variant we see.
-        let json = r#"{
-            "inputs": ["count"],
-            "outputs": [],
-            "policy": {"period_ms": 10, "data_trigger": {"input_name": "count"}}
-        }"#;
-        let info = DylibNodeEntry::parse_info_json(json).unwrap();
-        assert!(
-            matches!(info.policy, Some(MacroPolicy::Period { period_ms: 10 })),
-            "period must win when both keys present; got {:?}",
-            info.policy
+    fn policy_json_round_trips_each_variant() {
+        use serde_json::{json, Value};
+
+        for (policy, wire) in [
+            (
+                MacroPolicy::Period { period_ms: 1 },
+                json!({"period_ms": 1}),
+            ),
+            (
+                MacroPolicy::Sync { window_ms: 1 },
+                json!({"sync_window_ms": 1}),
+            ),
+            (MacroPolicy::UnboundedSync, json!({"unbounded_sync": true})),
+            (MacroPolicy::External, json!({"external": true})),
+            (
+                MacroPolicy::DataTrigger {
+                    input_name: "count".into(),
+                },
+                json!({"data_trigger": {"input_name": "count"}}),
+            ),
+        ] {
+            assert_eq!(
+                serde_json::to_value(PolicyJson::from(&policy)).unwrap(),
+                wire
+            );
+            let decoded: PolicyJson = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(decoded.variant_count(), 1);
+            assert_eq!(decoded.try_into_macro_policy(), Ok(Some(policy.clone())));
+
+            let info = json!({"inputs": ["count"], "policy": wire});
+            assert_eq!(
+                DylibNodeEntry::parse_info_json(&info.to_string())
+                    .unwrap()
+                    .policy(),
+                Some(policy)
+            );
+        }
+
+        let inactive = r#"{"period_ms":null,"sync_window_ms":null,"unbounded_sync":false,"external":false,"data_trigger":null}"#;
+        let decoded: PolicyJson = serde_json::from_str(inactive).unwrap();
+        assert_eq!(decoded.variant_count(), 0);
+        assert_eq!(decoded.try_into_macro_policy(), Ok(None));
+
+        let mut wire: Value = serde_json::from_str(inactive).unwrap();
+        wire["external"] = json!(true);
+        let decoded: PolicyJson = serde_json::from_value(wire).unwrap();
+        assert_eq!(
+            decoded.try_into_macro_policy(),
+            Ok(Some(MacroPolicy::External))
         );
+    }
+
+    #[test]
+    fn invalid_policy_values_are_rejected_by_conversion_and_cdylib_ingress() {
+        use serde_json::json;
+
+        for (wire, diagnostic) in [
+            (json!({"period_ms": 0}), "period_ms must be > 0"),
+            (json!({"sync_window_ms": 0}), "sync_window_ms must be > 0"),
+            (
+                json!({"data_trigger": {"input_name": ""}}),
+                "data_trigger.input_name must be non-empty",
+            ),
+            (
+                json!({"data_trigger": {"input_name": "   "}}),
+                "data_trigger.input_name must be non-empty",
+            ),
+        ] {
+            let expected = format!("invalid trigger policy field: {diagnostic}");
+            let policy: PolicyJson = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(
+                policy.try_into_macro_policy(),
+                Err(expected.clone()),
+                "{wire}"
+            );
+
+            let info = json!({"inputs": ["count"], "policy": wire});
+            assert_eq!(
+                DylibNodeEntry::parse_info_json(&info.to_string()).unwrap_err(),
+                expected,
+                "{info}"
+            );
+        }
+    }
+
+    #[test]
+    fn conflicting_policy_json_is_rejected_by_conversion_and_cdylib_ingress() {
+        use serde_json::json;
+
+        // In legacy priority order, so the old unchecked converter's first
+        // populated field remains independently pinned for all ten pairs.
+        let fields = [
+            (
+                "period_ms",
+                json!(10),
+                MacroPolicy::Period { period_ms: 10 },
+            ),
+            (
+                "sync_window_ms",
+                json!(30),
+                MacroPolicy::Sync { window_ms: 30 },
+            ),
+            ("unbounded_sync", json!(true), MacroPolicy::UnboundedSync),
+            (
+                "data_trigger",
+                json!({"input_name": "count"}),
+                MacroPolicy::DataTrigger {
+                    input_name: "count".into(),
+                },
+            ),
+            ("external", json!(true), MacroPolicy::External),
+        ];
+        for (i, (first, first_value, legacy)) in fields.iter().enumerate() {
+            for (second, second_value, _) in &fields[i + 1..] {
+                let wire = json!({(*first): first_value, (*second): second_value});
+                let policy: PolicyJson = serde_json::from_value(wire.clone()).unwrap();
+                assert_eq!(policy.variant_count(), 2);
+                assert_eq!(policy.clone().into_macro_policy().as_ref(), Some(legacy));
+                let error = policy
+                    .try_into_macro_policy()
+                    .expect_err("conflicting variants");
+                assert!(error.contains("conflicting trigger policy fields"));
+                assert!(error.contains(*first) && error.contains(*second), "{error}");
+
+                let info = json!({"inputs": ["count"], "policy": wire});
+                assert_eq!(
+                    DylibNodeEntry::parse_info_json(&info.to_string()).unwrap_err(),
+                    error
+                );
+            }
+        }
     }
 
     #[test]

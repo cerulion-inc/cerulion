@@ -94,6 +94,8 @@ jobs:
       CARGO_TERM_COLOR: never
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # zstd is for actions/cache, which compresses with it where it is installed
       # and only finds archives of the compression it would write. The hosted
       # runner that saves the shared git dependency cache has it.
@@ -221,6 +223,8 @@ jobs:
     timeout-minutes: 350
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # Register the arm64 binfmt handler on the host so `docker run --platform
       # linux/arm64` executes arm64 binaries under QEMU. Done with the canonical

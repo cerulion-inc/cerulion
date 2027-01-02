@@ -117,8 +117,8 @@ pub use topology::{
     PacedTopicWarning, RefineInputs, TriggerEdges,
 };
 pub use validation::{
-    check_sync_window_periods, validate_graph, validate_graph_with, SyncWindowKind,
-    SyncWindowPeriodWarning, ValidationOptions,
+    check_sync_window_periods, validate_graph, validate_graph_config, validate_graph_with,
+    SyncWindowKind, SyncWindowPeriodWarning, ValidatedGraphConfig, ValidationOptions,
 };
 pub use waitset::{check_waitset_attachment_capacity, WAITSET_MAX_ATTACHMENTS};
 

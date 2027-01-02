@@ -459,7 +459,7 @@ subscribe) lives on the **default iceoryx2 namespace**, the same
 echo/hz/list/info`, and every external iceoryx2 process use. That is what
 makes a default multi-process deployment interoperate:
 
-- `cerulion topic echo/hz/list/info` see (and can tap) a live mp run's
+- `cerulion topic echo`, `cerulion topic hz`, `cerulion topic list` and `cerulion topic info` see (and can tap) a live mp run's
   topics with zero configuration;
 - **cross-graph absolute topics** work, e.g. two graphs both publishing
   `/tf` (a `multi_publisher_topics` accumulate-all topic) connect whether

@@ -1,0 +1,5 @@
+{
+  "crates/cerulion_core/src/graph/runtime.rs": 3,
+  "crates/cerulion_core/src/graph/waitset.rs": 2,
+  "crates/cerulion_core/src/scheduler/mod.rs": 1
+}

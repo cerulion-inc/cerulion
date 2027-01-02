@@ -3849,8 +3849,8 @@ def _load_or_build_python_client_inputs(repo, cache_path):
     return root_metadata, py_metadata, ci_text, test_files, embedded_files
 
 
-def main(argv):
-    parser = argparse.ArgumentParser(description='Per-binary test selection, shadow mode.')
+def build_parser():
+    parser = argparse.ArgumentParser(description='Select test binaries for changed paths.')
     parser.add_argument('--base', help='the base commit')
     parser.add_argument('--head', default='HEAD', help='the head commit (default HEAD)')
     parser.add_argument('--repo', default=None, help='repository root (default: this checkout)')
@@ -3861,6 +3861,11 @@ def main(argv):
     parser.add_argument('--python-client', action='store_true',
                         help='classify changed paths from stdin for crates/cerulion_py')
     parser.add_argument('--fixture-dump', action='store_true', help=argparse.SUPPRESS)
+    return parser
+
+
+def main(argv):
+    parser = build_parser()
     args = parser.parse_args(argv)
     if args.self_test:
         return self_test()

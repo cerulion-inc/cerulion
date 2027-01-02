@@ -46,3 +46,17 @@ features = ["pyo3/extension-module"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py310"
+force-exclude = true
+extend-exclude = ["**/harness/measured", "**/harness/provenance"]
+
+[tool.ruff.lint]
+select = ["E9", "F63", "F7", "F82", "E722", "B006"]
+
+[tool.pyright]
+pythonVersion = "3.10"
+typeCheckingMode = "strict"
+include = ["python/cerulion/_events.py", "python/cerulion/_version.py"]
+exclude = ["**/harness/measured", "**/harness/provenance"]

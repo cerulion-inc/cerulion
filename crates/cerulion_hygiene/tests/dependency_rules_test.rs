@@ -336,7 +336,7 @@ struct Metadata {
     resolve: Resolve,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct Package {
     id: String,
     name: String,
@@ -351,7 +351,7 @@ struct Package {
     dependencies: Vec<ManifestDep>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct ManifestDep {
     /// The real package name, dashes and all, never the local alias.
     name: String,
@@ -408,7 +408,7 @@ fn metadata() -> &'static Metadata {
         // toolchain that built the binary rather than whatever is on PATH.
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
         let out = Command::new(&cargo)
-            .args(["metadata", "--format-version", "1"])
+            .args(["metadata", "--locked", "--format-version", "1"])
             .current_dir(repo_root())
             .output()
             .unwrap_or_else(|e| panic!("could not run `{cargo} metadata`: {e}"));
@@ -857,7 +857,7 @@ fn the_resolver_covers_every_package_cargo_tree_reports() {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
     let out = Command::new(&cargo)
         .args([
-            "tree", "-e", "normal", "--prefix", "none", "--format", "{p}",
+            "tree", "--locked", "-e", "normal", "--prefix", "none", "--format", "{p}",
         ])
         .current_dir(repo_root())
         .output()
@@ -1486,28 +1486,30 @@ fn the_lean_crates_declare_exactly_their_allowed_dependencies() {
     let g = Graph::new(metadata());
     for rule in LEAN_CRATES {
         let pkg = g.by_id[g.member(rule.package)];
-        let declared: BTreeSet<&str> = pkg
-            .dependencies
-            .iter()
-            // Everything but `[dev-dependencies]`, which is what the rule
-            // says: a BUILD dependency compiles during a plain `cargo build`
-            // as surely as a normal one, so excluding it here would leave a
-            // lean crate able to take one and stay green.
-            .filter(|d| d.kind.as_deref() != Some("dev"))
-            .map(|d| d.name.as_str())
-            .collect();
-        let allowed: BTreeSet<&str> = rule.allowed.iter().copied().collect();
-        let arrived: Vec<&&str> = declared.difference(&allowed).collect();
-        let departed: Vec<&&str> = allowed.difference(&declared).collect();
-        assert!(
-            arrived.is_empty() && departed.is_empty(),
+        verify_lean_dependencies(pkg, rule).unwrap_or_else(|error| panic!("{error}"));
+    }
+}
+
+fn verify_lean_dependencies(pkg: &Package, rule: &LeanCrate) -> Result<(), String> {
+    let declared: BTreeSet<&str> = pkg
+        .dependencies
+        .iter()
+        // Build dependencies also compile during a plain cargo build.
+        .filter(|d| d.kind.as_deref() != Some("dev"))
+        .map(|d| d.name.as_str())
+        .collect();
+    let allowed: BTreeSet<&str> = rule.allowed.iter().copied().collect();
+    let arrived: Vec<&&str> = declared.difference(&allowed).collect();
+    let departed: Vec<&&str> = allowed.difference(&declared).collect();
+    if !arrived.is_empty() || !departed.is_empty() {
+        return Err(format!(
             "{}'s dependencies no longer match the rule it states.\narrived: {arrived:?}\n\
              departed: {departed:?}\nRULE: {}\nChange the sentence and this list together, or \
              not at all.",
-            rule.package,
-            rule.source,
-        );
+            rule.package, rule.source,
+        ));
     }
+    Ok(())
 }
 
 /// SOURCE SENTENCES: the `source` field of each [`ConfinedCrate`] entry,
@@ -1584,6 +1586,28 @@ fn is_non_permissive_member(name: &str) -> bool {
     non_permissive_member_names().contains(name)
 }
 
+fn verify_documented_permissive_members<'a>(
+    members: impl IntoIterator<Item = &'a Package>,
+) -> Result<(), String> {
+    let licenses: BTreeMap<_, _> = members
+        .into_iter()
+        .map(|pkg| (pkg.name.as_str(), pkg.license.as_deref()))
+        .collect();
+    for &name in DOCUMENTED_PERMISSIVE_MEMBERS {
+        let actual = match licenses.get(name) {
+            Some(Some(PERMISSIVE_LICENSE)) => continue,
+            Some(Some(license)) => format!("declares {license}"),
+            Some(None) => "does not declare a license".to_string(),
+            None => "is missing from workspace members".to_string(),
+        };
+        return Err(format!(
+            "`{name}` {actual}; expected license `{PERMISSIVE_LICENSE}` as stated in the README \
+             and remote-access.md section 2."
+        ));
+    }
+    Ok(())
+}
+
 /// SOURCE SENTENCES. `docs/internals/remote-access.md` section 2: the
 /// permissive crates "never depend on an AGPL crate". README.md: "The
 /// client-side `cerulion_wire`, `cerulion_link`, `cerulion_ops_proto` and
@@ -1602,14 +1626,10 @@ fn the_permissive_crates_reach_no_agpl_crate() {
         .map(String::as_str)
         .filter(|id| g.by_id[id].license.as_deref() == Some(PERMISSIVE_LICENSE))
         .collect();
-    let names: BTreeSet<&str> = permissive.iter().map(|id| g.name(id)).collect();
-    for documented in DOCUMENTED_PERMISSIVE_MEMBERS {
-        assert!(
-            names.contains(documented),
-            "`{documented}` no longer declares license `{PERMISSIVE_LICENSE}` (permissive \
-             members found: {names:?}). The README and remote-access.md section 2 say it does."
-        );
-    }
+    verify_documented_permissive_members(
+        meta.workspace_members.iter().map(|id| g.by_id[id.as_str()]),
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
     assert!(
         is_non_permissive_member("cerud") && is_non_permissive_member("cerulion_core"),
         "the AGPL member set is missing `cerud` or `cerulion_core`, so the predicate below \
@@ -1664,7 +1684,27 @@ fn is_test_fixture_manifest(root: &Path, manifest_path: &Path) -> bool {
 /// `crates/cerulion_viz/AGENTS.md`: "NOT default-members."
 #[test]
 fn the_heavy_members_stay_out_of_default_members() {
-    let meta = metadata();
+    let WorkspaceMembership {
+        default,
+        members,
+        test_fixtures,
+    } = workspace_membership(metadata());
+    verify_default_members(
+        &default,
+        &members,
+        &test_fixtures,
+        EXCLUDED_FROM_DEFAULT_MEMBERS,
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+}
+
+struct WorkspaceMembership<'a> {
+    default: BTreeSet<&'a str>,
+    members: BTreeSet<&'a str>,
+    test_fixtures: BTreeSet<&'a str>,
+}
+
+fn workspace_membership(meta: &Metadata) -> WorkspaceMembership<'_> {
     let g = Graph::new(meta);
     let root = repo_root();
     let default: BTreeSet<&str> = meta
@@ -1681,53 +1721,204 @@ fn the_heavy_members_stay_out_of_default_members() {
         .map(|pkg| pkg.name.as_str())
         .collect();
 
-    assert!(
-        !test_fixtures.is_empty(),
-        "is_test_fixture_manifest matched no workspace member under crates/test_fixtures/, \
-         so the test-fixture default-members exclusion below would pass vacuously"
-    );
+    WorkspaceMembership {
+        default,
+        members,
+        test_fixtures,
+    }
+}
 
-    let fixtures_in_default: Vec<&&str> = test_fixtures.intersection(&default).collect();
-    assert!(
-        fixtures_in_default.is_empty(),
-        "{fixtures_in_default:?} live under crates/test_fixtures/ and entered `default-members`, \
-         which makes every plain `cargo build` compile and link test-only fixture crates. Keep \
-         them as `members` only and build fixtures explicitly with `-p <fixture>`."
-    );
-
-    // Both directions, so neither half of the list can go stale on its own.
-    let declared: BTreeSet<&str> = EXCLUDED_FROM_DEFAULT_MEMBERS
-        .iter()
-        .map(|(name, _)| *name)
-        .collect();
-    let unaccounted: Vec<&&str> = members
-        .difference(&default)
-        .filter(|name| !declared.contains(**name) && !test_fixtures.contains(**name))
-        .collect();
-    assert!(
-        unaccounted.is_empty(),
-        "{unaccounted:?} left `default-members` and nothing here says why. A member drops out \
-         of the default build for a reason; write the reason into \
-         EXCLUDED_FROM_DEFAULT_MEMBERS, or put the member back."
-    );
-
-    for (package, what_it_pulls) in EXCLUDED_FROM_DEFAULT_MEMBERS {
-        assert!(
-            members.contains(package),
-            "`{package}` is named here as a deliberate `default-members` exclusion but is not a \
-             workspace member at all; a stale exclusion hides the next real one"
-        );
-        assert!(
-            !test_fixtures.contains(package),
-            "`{package}` is already covered by the crates/test_fixtures/ exclusion rule; remove \
-             the duplicate entry from EXCLUDED_FROM_DEFAULT_MEMBERS"
-        );
-        assert!(
-            !default.contains(package),
-            "`{package}` is in `default-members`, which puts {what_it_pulls} into every plain \
-             `cargo build`. It is a `members` entry on purpose; build it with `-p {package}`."
+fn verify_default_members(
+    default: &BTreeSet<&str>,
+    members: &BTreeSet<&str>,
+    test_fixtures: &BTreeSet<&str>,
+    exclusions: &[(&str, &str)],
+) -> Result<(), String> {
+    if test_fixtures.is_empty() {
+        return Err(
+            "no workspace member under crates/test_fixtures/; cannot verify the test-fixture \
+                    default-members exclusion"
+                .to_string(),
         );
     }
+    let fixtures_in_default: Vec<&&str> = test_fixtures.intersection(default).collect();
+    if !fixtures_in_default.is_empty() {
+        return Err(format!(
+            "{fixtures_in_default:?} live under crates/test_fixtures/ and entered `default-members`. \
+             Keep them as `members` only and build fixtures explicitly with `-p <fixture>`."
+        ));
+    }
+
+    // Both directions, so neither half of the list can go stale on its own.
+    let declared: BTreeSet<&str> = exclusions.iter().map(|(name, _)| *name).collect();
+    let unaccounted: Vec<&&str> = members
+        .difference(default)
+        .filter(|name| !declared.contains(**name) && !test_fixtures.contains(**name))
+        .collect();
+    if !unaccounted.is_empty() {
+        return Err(format!(
+            "{unaccounted:?} left `default-members` and nothing here says why. Write the reason \
+             into EXCLUDED_FROM_DEFAULT_MEMBERS, or put the member back."
+        ));
+    }
+
+    for (package, what_it_pulls) in exclusions {
+        if !members.contains(package) {
+            return Err(format!(
+                "`{package}` is named here as a deliberate `default-members` exclusion but is not a \
+                 workspace member; restore the member or retire its exclusion deliberately."
+            ));
+        }
+        if test_fixtures.contains(package) {
+            return Err(format!(
+                "`{package}` is already covered by the crates/test_fixtures/ exclusion rule; remove \
+                 the duplicate entry from EXCLUDED_FROM_DEFAULT_MEMBERS."
+            ));
+        }
+        if default.contains(package) {
+            return Err(format!(
+                "`{package}` is in `default-members`, which puts {what_it_pulls} into every plain \
+                 `cargo build`. Keep it in `members` and build it with `-p {package}`."
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_lean_rule_rejects_added_and_removed_manifest_dependencies() {
+    let g = Graph::new(metadata());
+    let rule = LEAN_CRATES
+        .iter()
+        .find(|rule| rule.package == "cerulion_codegen")
+        .unwrap();
+    let base = g.by_id[g.member(rule.package)];
+    verify_lean_dependencies(base, rule).expect("the tracked manifest must match the rule");
+
+    let mut added = base.clone();
+    added.dependencies.push(ManifestDep {
+        name: "iroh".into(),
+        rename: Some("transport".into()),
+        optional: false,
+        uses_default_features: false,
+        features: Vec::new(),
+        kind: Some("build".into()),
+    });
+    let error =
+        verify_lean_dependencies(&added, rule).expect_err("added build dependency must fail");
+    assert!(
+        error.contains("cerulion_codegen") && error.contains("arrived: [\"iroh\"]"),
+        "{error}"
+    );
+
+    let mut removed = base.clone();
+    removed.dependencies.retain(|dep| dep.name != "serde");
+    let error = verify_lean_dependencies(&removed, rule)
+        .expect_err("removed required dependency must fail");
+    assert!(
+        error.contains("cerulion_codegen") && error.contains("departed: [\"serde\"]"),
+        "{error}"
+    );
+}
+
+#[test]
+fn the_license_rule_rejects_a_changed_license_or_lost_permissive_member() {
+    let meta = metadata();
+    let g = Graph::new(meta);
+    let members: Vec<_> = meta
+        .workspace_members
+        .iter()
+        .map(|id| g.by_id[id.as_str()])
+        .collect();
+    verify_documented_permissive_members(members.iter().copied()).unwrap();
+    let mut changed = g.by_id[g.member("cerulion_ops_proto")].clone();
+    changed.license = Some("AGPL-3.0-only".into());
+    let rest: Vec<_> = members
+        .iter()
+        .copied()
+        .filter(|pkg| pkg.name != changed.name)
+        .collect();
+    let error = verify_documented_permissive_members(rest.iter().copied().chain([&changed]))
+        .expect_err("changed license must fail");
+    assert!(
+        error.contains("cerulion_ops_proto") && error.contains("declares AGPL-3.0-only"),
+        "{error}"
+    );
+    let error = verify_documented_permissive_members(rest)
+        .expect_err("removed permissive member must fail");
+    assert!(
+        error.contains("cerulion_ops_proto") && error.contains("missing from workspace members"),
+        "{error}"
+    );
+}
+
+#[test]
+fn the_workspace_rule_rejects_a_lost_member_or_exclusion() {
+    let WorkspaceMembership {
+        mut default,
+        mut members,
+        test_fixtures,
+    } = workspace_membership(metadata());
+    verify_default_members(
+        &default,
+        &members,
+        &test_fixtures,
+        EXCLUDED_FROM_DEFAULT_MEMBERS,
+    )
+    .unwrap();
+    let exclusions: Vec<_> = EXCLUDED_FROM_DEFAULT_MEMBERS
+        .iter()
+        .copied()
+        .filter(|(name, _)| *name != "cerulion_netd")
+        .collect();
+    let error = verify_default_members(&default, &members, &test_fixtures, &exclusions)
+        .expect_err("removed exclusion must fail");
+    assert!(
+        error.contains("cerulion_netd") && error.contains("left `default-members`"),
+        "{error}"
+    );
+
+    assert!(default.insert("cerulion_netd"));
+    let error = verify_default_members(
+        &default,
+        &members,
+        &test_fixtures,
+        EXCLUDED_FROM_DEFAULT_MEMBERS,
+    )
+    .expect_err("adding an excluded member must fail");
+    assert!(
+        error.contains("`cerulion_netd` is in `default-members`"),
+        "{error}"
+    );
+    assert!(default.remove("cerulion_netd"));
+
+    let fixture = *test_fixtures.first().expect("a workspace test fixture");
+    assert!(default.insert(fixture));
+    let error = verify_default_members(
+        &default,
+        &members,
+        &test_fixtures,
+        EXCLUDED_FROM_DEFAULT_MEMBERS,
+    )
+    .expect_err("adding a test fixture must fail");
+    assert!(
+        error.contains(fixture) && error.contains("entered `default-members`"),
+        "{error}"
+    );
+    assert!(default.remove(fixture));
+
+    assert!(members.remove("cerulion_netd"));
+    let error = verify_default_members(
+        &default,
+        &members,
+        &test_fixtures,
+        EXCLUDED_FROM_DEFAULT_MEMBERS,
+    )
+    .expect_err("removed member must fail");
+    assert!(
+        error.contains("cerulion_netd") && error.contains("not a workspace member"),
+        "{error}"
+    );
 }
 
 // ---------------------------------------------------------------------------

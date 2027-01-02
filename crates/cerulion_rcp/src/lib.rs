@@ -190,6 +190,10 @@ struct ReasonArgs<G> {
 impl CommandFrame {
     /// Parse and validate a JSON command frame from `driver.command_topic`.
     pub fn parse(json: &str) -> Result<Self, FrameError> {
+        ValidatedCommandFrame::parse(json).map(ValidatedCommandFrame::into_inner)
+    }
+
+    fn parse_raw(json: &str) -> Result<Self, FrameError> {
         refuse_arrays(json)?;
         let raw: RawCommandFrame<'_> = serde_json::from_str(json)?;
         let args = raw.args.get();
@@ -222,8 +226,7 @@ impl CommandFrame {
             _ => return Err(FrameError::UnknownTool(raw.tool)),
         };
         let call_id = raw.call_id;
-        let frame = Self { call_id, command };
-        frame.validate().map(|()| frame)
+        Ok(Self { call_id, command })
     }
 
     /// Validate all value invariants on this command frame.
@@ -247,8 +250,70 @@ impl CommandFrame {
 
     /// Validate and serialize this command frame to compact deterministic JSON.
     pub fn to_json(&self) -> Result<String, FrameError> {
-        self.validate()?;
-        Ok(serde_json::to_string(self)?)
+        ValidatedCommandFrame::borrow_checked(self)?.to_json()
+    }
+}
+
+/// A command frame checked once by [`CommandFrame::validate`].
+///
+/// Borrow the frame for read access, or take it back for editing and validation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValidatedCommandFrame(CommandFrame);
+
+struct ValidatedFrameRef<'a>(&'a CommandFrame);
+
+impl ValidatedFrameRef<'_> {
+    fn to_json(&self) -> Result<String, FrameError> {
+        Ok(serde_json::to_string(self.0)?)
+    }
+}
+
+impl ValidatedCommandFrame {
+    /// Parse and validate a JSON command frame.
+    pub fn parse(json: &str) -> Result<Self, FrameError> {
+        Self::try_new(CommandFrame::parse_raw(json)?)
+    }
+
+    /// Validate a command frame built in memory.
+    pub fn try_new(frame: CommandFrame) -> Result<Self, FrameError> {
+        Self::borrow_checked(&frame)?;
+        Ok(Self(frame))
+    }
+
+    fn borrow_checked(frame: &CommandFrame) -> Result<ValidatedFrameRef<'_>, FrameError> {
+        frame.validate()?;
+        Ok(ValidatedFrameRef(frame))
+    }
+
+    /// Borrow the validated frame.
+    pub fn as_frame(&self) -> &CommandFrame {
+        &self.0
+    }
+
+    /// Return the underlying frame for ownership or editing.
+    pub fn into_inner(self) -> CommandFrame {
+        self.0
+    }
+
+    /// Serialize to compact deterministic JSON without repeating frame validation.
+    pub fn to_json(&self) -> Result<String, FrameError> {
+        ValidatedFrameRef(self.as_frame()).to_json()
+    }
+}
+
+impl TryFrom<CommandFrame> for ValidatedCommandFrame {
+    type Error = FrameError;
+
+    fn try_from(frame: CommandFrame) -> Result<Self, Self::Error> {
+        Self::try_new(frame)
+    }
+}
+
+impl std::ops::Deref for ValidatedCommandFrame {
+    type Target = CommandFrame;
+
+    fn deref(&self) -> &Self::Target {
+        self.as_frame()
     }
 }
 

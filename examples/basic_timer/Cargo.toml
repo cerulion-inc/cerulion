@@ -32,3 +32,21 @@ iceoryx2-pal-configuration = { git = "https://github.com/cerulion-inc/iceoryx2",
 iceoryx2-pal-os-api = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "052adfe2bcb2bcc880fd412ffcd5ec1f959617df" }
 iceoryx2-pal-posix = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "052adfe2bcb2bcc880fd412ffcd5ec1f959617df" }
 iceoryx2-pal-print = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "052adfe2bcb2bcc880fd412ffcd5ec1f959617df" }
+
+[workspace.lints.rust]
+dead_code = "deny"
+unused_imports = "deny"
+unused_variables = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(feature, values("cdylib"))',
+    'cfg(cerulion_rmw_vendored_bindings)',
+    'cfg(cerulion_rmw_generated_bindings)',
+] }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+disallowed_macros = "deny"
+disallowed_methods = "deny"

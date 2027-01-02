@@ -835,8 +835,7 @@ def self_test():
     return 0
 
 
-def run(argv):
-    """The command line. Returns an exit code; never raises SelectionError."""
+def build_parser():
     parser = argparse.ArgumentParser(
         prog='ci_selected_packages.py',
         description='Print the touched workspace packages plus their reverse-dependency closure.')
@@ -848,6 +847,12 @@ def run(argv):
     parser.add_argument('--self-test', action='store_true', help='run the self-test and exit')
     parser.add_argument('packages', nargs='*', metavar='PACKAGE',
                         help='touched workspace package names, or the single word `all`')
+    return parser
+
+
+def run(argv):
+    """The command line. Returns an exit code; never raises SelectionError."""
+    parser = build_parser()
     args = parser.parse_args(argv)
 
     if args.self_test:

@@ -230,6 +230,8 @@ def test_iterator_does_not_retain_last_frame(session):
     for frame in sub:
         assert frame.to_bytes() == b"iter"
         break
+    else:
+        raise AssertionError("subscriber did not yield the published frame")
     del frame
     _hold_all_borrowed(sub, pub)
 

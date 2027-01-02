@@ -293,9 +293,15 @@ class QueueReuseTest(unittest.TestCase):
                 re.fullmatch(r"\$\{\{\s*needs\.([a-z0-9-]+)\.result\s*\}\}", step.env.get(key).value)[1]: key
                 for key in step.env.keys() if key != "QUEUE_REUSED"
             }
-            self.assertEqual(set(part_env), set(needs) - {"changes"})
+            self.assertEqual(set(part_env), set(needs))
             script = step.run.replace("${{ github.event_name }}", "push")
             results = dict.fromkeys(part_env.values(), "success")
+            for state in ("skipped", "failure", "cancelled"):
+                with self.subTest(aggregate=job_id, part="changes", state=state):
+                    env = dict(os.environ, **results, QUEUE_REUSED="|changes|", GITHUB_EVENT_NAME="push")
+                    env[part_env["changes"]] = state
+                    proc = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+                    self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             for part in parts:
                 for state, proof, passes in (
                     ("skipped", f"|{part}|", True), ("skipped", f"|{part}-other|", False),

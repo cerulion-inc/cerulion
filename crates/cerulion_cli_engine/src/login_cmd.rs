@@ -200,8 +200,8 @@ struct ErrorBody {
 
 #[derive(Deserialize)]
 struct RegisterDeviceResponse {
-    #[allow(dead_code)]
-    device_id: String,
+    #[serde(rename = "device_id")]
+    _device_id: String,
     device_cert: String,
     intermediate: String,
     account_id: String,
@@ -3180,9 +3180,8 @@ fn register_device_key_attempt(
 struct ChallengeResponse {
     challenge: String,
     account_id: String,
-    #[allow(dead_code)]
-    #[serde(default)]
-    expires_in: u64,
+    #[serde(default, rename = "expires_in")]
+    _expires_in: u64,
 }
 
 /// Fetch a fresh proof-of-possession challenge (`POST /v1/devices/challenge`,

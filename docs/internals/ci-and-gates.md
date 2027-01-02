@@ -609,7 +609,7 @@ warm namespaces (`cargo-Linux-main-`, `cargo-Linux-shard1-main-` falling back to
 `cargo-Linux-main-`, `cargo-macOS-main-`, `cargo-macOS-shard1-main-`, and
 `cargo-macOS-shard2-main-`).
 
-`tools/scripts/ci_test_shard.sh --with <package>` remains supported and tested by
+The shard runner's `--with <package>` option remains supported and tested by
 `ci_test_coverage_test.rs`, while the macro trybuild suites (`node_macro_ui` and
 `test_node_macro_cdylib`) now run in their own dedicated parallel jobs (`crate-linux-node-macro-ui`,
 `crate-linux-node-macro-cdylib`, `crate-macos-node-macro-ui`, and
@@ -653,7 +653,7 @@ dispatches keep running the full suite.
 
 ### Build once per shard (`tools/scripts/ci_built_tests.py`)
 
-A `cargo test -p X` per package resolves features for X alone, so a leg that runs several
+A `cargo test -p <package>` invocation resolves features for that package alone, so a leg that runs several
 packages that way rebuilds every crate they share (`cerulion_core` and the third-party tree
 under it, up to a dozen times per leg). The runner builds a group of packages in ONE cargo
 invocation and runs the prebuilt test binaries the way `cargo test` runs them.
@@ -679,7 +679,7 @@ invocation and runs the prebuilt test binaries the way `cargo test` runs them.
   does), cargo's order and cargo's fail-fast rule. A serial package keeps
   `-- --test-threads=1`, so its tests still run one at a time inside that one process, which
   the tests that read process state rely on (a leaked global subscriber, a leftover-manager
-  check). Because the line still carries `cargo test -p X`, the coverage walk and
+  check). Because the line still carries `cargo test -p <package>`, the coverage walk and
   `serial_discipline_test` read it as before.
 * **Audit.** `audit` fails when a built binary had no whole run (one with no test name
   filter and no libtest argument but `--test-threads=N`, `--nocapture`, `--show-output`,
@@ -688,8 +688,8 @@ invocation and runs the prebuilt test binaries the way `cargo test` runs them.
   floor of test binaries; or when cargo compiled a unit or ran a build script outside a
   declared build step. Every compiling step is wrapped in `ci_built_tests.py phase NAME --
   CMD`, and an `invoked.timestamp` under `target/debug/.fingerprint` or `target/debug/build`
-  dates each compile and build-script run, so a package step that went back to plain
-  `cargo test -p` is a red audit. It prints the units each build step compiled and the
+  dates each compile and build-script run, so a package step that runs Cargo without
+  the wrapper fails the audit. It prints the units each build step compiled and the
   crates built more than once. A test that builds into the job's target directory declares
   each of its builds itself, as a `phase` run from inside its `run` step, when
   `$RUNNER_TEMP/ci-built-tests/groups.json` exists: when run under `ci_built_tests.py`,
@@ -922,7 +922,7 @@ count and memory right after checkout, and uploads one artifact per job and matr
 step) and one `cargo-timing-<timestamp>-<hash>.html` report per cargo command, under the path
 of the target directory it came from (`target/cargo-timings/`,
 `examples/go2/target/cargo-timings/`). Download it from the run's summary page or with
-`gh run download <run id> --pattern 'cargo-timings-*'`. The collect and upload steps run
+`gh run download <run-id> --pattern 'cargo-timings-*'`. The collect and upload steps run
 under `always()`, so a red or timed-out job still uploads. The collect step moves the reports
 out of the job's target directories before any cache save and deletes one it cannot move; it
 fails the job only when it can neither move nor delete a report, or passes its 2 minute step

@@ -1,21 +1,5 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Verify the Cerulion harness: run its offline gates, start its sim server, drive one episode the way an MCP
-client does, and keep the evidence. Standard library only.
-
-    hv.py doctor                      is this checkout and its server worth driving? read-only
-    hv.py test                        unit tests on a clean Python, the transport tests, shellcheck, verify
-    hv.py up [--task T] [--cli PATH]  start a sim server for this checkout on a free loopback port
-    hv.py tools [--episode L]         start or join episode L; save its instructions, tools and resources
-    hv.py call TOOL [JSON] [--episode L]
-    hv.py read URI [--episode L]
-    hv.py episode [ID] [--solved]     this run's episodes and verdicts; --solved: exit 1 unless solved
-    hv.py smoke                       a scripted bowl-on-plate episode on the running server; exit 0 if solved
-    hv.py stdio                       the stdio transport end to end, on a server of its own
-    hv.py down                        stop the server this checkout started; evidence stays
-
-Exit codes: 0 ok, 1 a check or a request failed, 2 usage, 3 the tool answered with is_error.
-"""
 import argparse
 import base64
 import contextlib
@@ -97,14 +81,14 @@ def rpc(url, method, params, query, n=1, timeout=900):
     except urllib.error.HTTPError as exc:
         kind, body = exc.headers.get("content-type", ""), exc.read().decode("utf-8", "replace")
     except (urllib.error.URLError, OSError) as exc:
-        sys.exit(f"hv: {url}/mcp cannot be reached ({exc}); run `hv.py doctor`")
+        raise SystemExit(f"hv: {url}/mcp cannot be reached ({exc}); run `hv.py doctor`") from exc
     try:
         if kind.startswith("text/event-stream"):
             docs = [json.loads(line[5:]) for line in body.splitlines() if line.startswith("data:")]
         else:
             docs = [json.loads(body)] if body.strip() else []
     except ValueError:
-        sys.exit(f"hv: the answer to {method} is not JSON: {body[:400]}")
+        raise SystemExit(f"hv: the answer to {method} is not JSON: {body[:400]}") from None
     answer = next((d for d in docs if d.get("id") == n), None)
     if answer is None:
         sys.exit(f"hv: no answer to {method} from {url}/mcp{query}: {body[:400]}")
@@ -112,7 +96,6 @@ def rpc(url, method, params, query, n=1, timeout=900):
 
 
 def processes():
-    """{pid: (ppid, command)} of every process."""
     rows = {}
     out = subprocess.run(["ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True).stdout
     for line in out.splitlines():
@@ -127,7 +110,6 @@ def address(meta):
 
 
 def server_process(meta, rows=None):
-    # Another checkout's server can answer on a reused port, so only the process tree this run started counts.
     rows = processes() if rows is None else rows
     tree, frontier = set(), [meta["pid"]]
     while frontier:
@@ -146,8 +128,6 @@ def save_meta(run, meta):
 
 
 def record_label(run, meta, label, state, eid):
-    """Add episode eid under label in run.json. Drive verbs can run in parallel, so the update reloads the file
-    under a lock instead of writing back the copy this process read."""
     import fcntl
     with open(run / "run.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -162,7 +142,6 @@ def record_label(run, meta, label, state, eid):
 
 
 def live_run(h):
-    """The run this checkout started, once its server is the process that answers at its address."""
     run, meta = current_run(h)
     if not meta.get("server_pid") or server_process(meta) != meta["server_pid"]:
         sys.exit(f"hv: the server of run {run} is gone, and its address may answer for another server; "
@@ -171,8 +150,6 @@ def live_run(h):
 
 
 def episode_query(run, meta, label, task, discover=False):
-    """The query that reaches episode label, and the server/discover answer when one was sent. The server tells
-    episodes without a session apart by start state and label, so a label keeps the state it was opened with."""
     labels = meta.setdefault("labels", {})
     known = labels.get(label)
     state = task or (known or {}).get("task") or meta["default_state"]
@@ -203,7 +180,6 @@ def evidence(run, name):
 
 
 def python_without_mcp_sdk():
-    # harness/tests skips its transport cases without an MCP SDK and fails them against an unpinned one.
     names = []
     if shutil.which("uv"):
         for version in ("3.12", "3.13", "3.11", "3.10"):
@@ -268,7 +244,8 @@ def cmd_test(ns):
     steps, good = [], True
     if py:
         steps.append(("unit tests, " + version + " without an MCP SDK",
-                      [py, "-I", "-B", "-m", "unittest", "discover", "-s", tests], h.parent))
+                      [py, "-I", "-B", str(REPO / "tools/scripts/run_harness_tests.py"),
+                       "--harness-dir", str(h)], h.parent))
     else:
         good = report(False, "unit tests", "no clean Python; see hv.py doctor")
     venv = h / "venv" / "bin" / "python"
@@ -450,7 +427,6 @@ def cmd_read(ns):
 
 
 def verdict_line(run, url, eid):
-    """(fetched, solved, the one-line summary) of episode eid, its record saved as evidence."""
     status, body = get(f"{url}/api/episode/{eid}")
     folder, base = evidence(run, f"episode-record-{eid}")
     (folder / f"{base}.json").write_text(body)
@@ -481,7 +457,6 @@ def cmd_episode(ns):
 
 
 def cmd_smoke(ns):
-    """bowl-on-plate by a fixed script: one scene look, one put from the bowl to the plate."""
     h = harness_dir(ns.harness)
     run, meta = live_run(h)
     q, hello, _ = episode_query(run, meta, "smoke-" + stamp(), "bowl-on-plate")
@@ -501,9 +476,6 @@ def cmd_smoke(ns):
 
 
 def work_folders(meta):
-    """This run's episode work folders: those whose owner file names this run's server, and those of the
-    episodes it drove. The simulators run in sessions of their own, so the server's process group does not
-    hold them, and they outlive a server that crashed."""
     settings = json.loads((Path(meta["harness"]) / "playground" / "settings.json").read_text())
     root = Path(settings["work_root"].replace("{uid}", str(os.getuid())))
     owner = str(meta.get("server_pid"))
@@ -675,8 +647,8 @@ def cmd_stdio(ns):
     return 0 if good else 1
 
 
-def main(argv=None):
-    p = argparse.ArgumentParser(prog="hv.py", description=__doc__.split("\n\n")[0])
+def build_parser():
+    p = argparse.ArgumentParser(prog="hv.py", description="Verify the Cerulion harness and save the evidence")
     p.add_argument("--harness", help="the harness folder (default: this checkout's harness/, or HV_HARNESS)")
     sub = p.add_subparsers(dest="verb", required=True)
     d = sub.add_parser("doctor")
@@ -707,7 +679,11 @@ def main(argv=None):
     o.add_argument("--wait", type=int, default=600, help="seconds to wait for each answer (default 600)")
     w = sub.add_parser("down")
     w.add_argument("--wait", type=int, default=120, help="seconds to let the server score and stop (default 120)")
-    ns = p.parse_args(argv)
+    return p
+
+
+def main(argv=None):
+    ns = build_parser().parse_args(argv)
     verbs = {"doctor": cmd_doctor, "test": cmd_test, "up": cmd_up, "tools": cmd_tools, "call": cmd_call,
              "read": cmd_read, "episode": cmd_episode, "smoke": cmd_smoke, "stdio": cmd_stdio, "down": cmd_down}
     return verbs[ns.verb](ns)

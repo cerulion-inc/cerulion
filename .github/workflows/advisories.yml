@@ -60,6 +60,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # The installer, version and checksum `ci.yml`'s Dependency Audit job
       # uses, behind a restore of the pinned tool tarballs `ci.yml`'s

@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Collect unit-level fleet evidence from an explicit, trusted CI test command."""
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack, closing, contextmanager, suppress
@@ -28,7 +27,6 @@ def valid_decisions(values):
 
 
 def record(*, unit, model, firmware, status, commands, decisions=None):
-    """Call after checking the actual observations in a launch test."""
     result = dict(job=os.environ["FLEET_JOB"], observed_unit=unit,
                   observed_model=model, observed_firmware=firmware,
                   status=status, commands=commands)
@@ -41,7 +39,6 @@ def record(*, unit, model, firmware, status, commands, decisions=None):
 
 
 def compare_fields(report, expected):
-    """Match selected JSON observations without coercing numbers or booleans."""
     if (not isinstance(expected, dict) or not expected or not isinstance(report, dict)
             or not all(isinstance(k, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}", k)
                        for k in expected)):
@@ -73,11 +70,6 @@ _NO_REFERENCE = object()
 def run_json_test(command, *, unit_env, session_env, report_env, session_field,
                   identity_fields, check, report_dir=None, decisions_field=None,
                   expected_fields=_NO_REFERENCE):
-    """Run a trusted vendor test and record its independently checked JSON output.
-
-    check(report) must validate the application outcome and return (status, commands).
-    The fleet collector supervises the whole process group, including this child.
-    """
     names = (unit_env, session_env, report_env)
     if (not all(isinstance(k, str) and re.fullmatch(r"[A-Z_][A-Z0-9_]*", k)
                 and k not in os.environ for k in names) or len(set(names)) != 3):
@@ -99,8 +91,6 @@ def run_json_test(command, *, unit_env, session_env, report_env, session_field,
     if not parent.is_dir() or report.is_symlink() or report.exists():
         raise ValueError(f"Expected a fresh report path: {report}")
     env = dict(os.environ)
-    # Only the adapter may write the collector's result. Pass the vendor its
-    # own report path and session instead of the collector's recording API.
     del env["FLEET_RESULT"]
     env.update({unit_env: env["FLEET_UNIT"], session_env: job, report_env: str(report)})
     subprocess.run(command, env=env, check=True)
@@ -150,7 +140,6 @@ def file_version(info):
 
 @contextmanager
 def public_file(path, versions):
-    # Open each component without following links. Never block opening a FIFO.
     with ExitStack() as stack:
         if re.search(r"(^|/)(\.env|\.ssh|credentials?|secrets?|id_rsa|id_ed25519)([./]|$)|\.(key|pem|p12)$",
                      path.as_posix(), re.IGNORECASE):
@@ -244,7 +233,6 @@ def check(args, folder):
 
 
 def wait_for_exit(pid, args, deadline):
-    # Leave the leader unreaped so its group ID cannot be reused during cleanup.
     if hasattr(os, "waitid"):
         while not args.interrupted and time.monotonic() < deadline:
             status = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
@@ -252,7 +240,6 @@ def wait_for_exit(pid, args, deadline):
                 return True
             time.sleep(0.01)
         return False
-    # Older macOS Python lacks waitid. NOTE_EXIT also leaves the child waitable.
     with closing(select.kqueue()) as queue:
         event = select.kevent(pid, filter=select.KQ_FILTER_PROC, flags=select.KQ_EV_ADD,
                               fflags=select.KQ_NOTE_EXIT)
@@ -272,8 +259,6 @@ def signal_group(pid, sig):
     except ProcessLookupError:
         pass
     except PermissionError:
-        # Darwin returns EPERM for a group containing only the zombie leader.
-        # The bounded wait below still requires its exit.
         if sys.platform != "darwin":
             raise
 
@@ -284,8 +269,6 @@ def finish_group(process, graceful):
         time.sleep(0.25)
     signal_group(process.pid, signal.SIGKILL)
     process.wait(timeout=2)
-    # On Linux we inherit orphans from the isolated group, even under a CI
-    # container's non-reaping PID 1. Other Unix systems reparent them to init.
     deadline = time.monotonic() + 2
     with suppress(ChildProcessError):
         while time.monotonic() < deadline:
@@ -416,12 +399,9 @@ def run_cases(args, checks, stamp, evidence, in_progress):
     if not pending:
         return False
 
-    # Individual receipts cannot show an interruption during the final check.
     in_progress.touch(exist_ok=False)
     sync_directory(args.out)
 
-    # Only the head of each unit is eligible. The earliest eligible inventory
-    # position wins, preserving serial order with the default of one job.
     ready = [queue.popleft() for queue in pending.values()]
     heapq.heapify(ready)
     running = {}
@@ -429,8 +409,6 @@ def run_cases(args, checks, stamp, evidence, in_progress):
     previous = len(evidence["receipts"])
 
     def publish():
-        # Copies may omit the marker. Keep completed jobs visible without
-        # claiming success until the private candidate has been validated.
         receipts = evidence["receipts"][:previous]
         for index in sorted(completed):
             receipt = completed[index]
@@ -463,7 +441,6 @@ def run_cases(args, checks, stamp, evidence, in_progress):
                     if queue and can_continue_unit(row, receipt):
                         heapq.heappush(ready, queue.popleft())
         except BaseException:
-            # A collector error must stop active groups before the pool joins.
             args.interrupted = True
             raise
         finally:
@@ -482,8 +459,6 @@ def lock_output(stack, out, mode):
 
 
 def finalize(args, inventory, evidence, identity, versions):
-    # Stage on the destination filesystem so the checked bytes can be
-    # published with a single rename, without modifying the public inventory.
     with tempfile.TemporaryDirectory(dir=args.out) as folder:
         candidate = Path(folder)
         (candidate / "fleet.json").write_bytes(inventory)
@@ -520,6 +495,8 @@ def collect(args, stack):
         previous = load(out / "command.json")
         if isinstance(previous, dict) != (args.inputs is not None):
             raise ValueError("Cannot switch between --inputs and --build-id. Start a fresh run.")
+    else:
+        run = previous = None
     if args.inputs is not None:
         inventory, identity, versions = declared_inputs(args, previous if args.resume else None)
         args.build_id = digest(identity)
@@ -574,8 +551,6 @@ def collect(args, stack):
         save(out / "command.json", identity)
         save(results, evidence)
 
-    # The checker validated these same bytes. Keep references private to
-    # scheduling, not in the request passed to each test.
     for row, pair in zip(report["checks"], json.loads(inventory)["pairs"]):
         if "expected_decisions" in pair:
             row["expected_decisions"] = pair["expected_decisions"]
@@ -612,7 +587,6 @@ def main():
     try:
         if sys.platform.startswith("linux"):
             import ctypes
-            # PR_SET_CHILD_SUBREAPER applies only to this collector.
             if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) != 0:
                 raise ValueError("Cannot supervise test descendants")
         if not command or not command[0]:

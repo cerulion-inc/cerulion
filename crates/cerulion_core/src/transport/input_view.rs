@@ -47,11 +47,11 @@ use super::shm_sample::SampleHandle;
 /// Rc-backed); the swap to `ipc_threadsafe::Service` made samples `Send`,
 /// so do NOT remove the `PhantomData` marker as "redundant".
 //
-// `sample` is held to keep the SHM slot alive; `reader` is the accessor
+// `_sample` is held to keep the SHM slot alive; `reader` is the accessor
 // that user code reaches via Deref.
 pub struct InputView<'sample, T: ShmMessage + 'sample> {
     /// Held iceoryx2 inbound sample. Released on drop.
-    sample: SampleHandle<'sample>,
+    _sample: SampleHandle<'sample>,
 
     /// SHM-backed reader — the codegen-emitted `<Name><'sample>` type.
     /// Constructed from `&'sample [u8]` over `[WireHeader::SIZE..total_size]` of the
@@ -60,7 +60,7 @@ pub struct InputView<'sample, T: ShmMessage + 'sample> {
 
     /// The frame's wire header, as the checks that admitted the frame parsed it.
     ///
-    /// Thirty-two bytes carried by value. Every construction site has the parsed
+    /// 40 bytes carried by value. Every construction site has the parsed
     /// header in hand one line earlier, and [`Self::wire_header`] hands this copy
     /// back, so a node body that reads the header costs no second parse of the same
     /// bytes on a path whose rule is one parse per frame.
@@ -88,10 +88,8 @@ impl<'sample, T: ShmMessage + 'sample> InputView<'sample, T> {
     /// Construct an `InputView` from an inbound sample and a reader over
     /// its payload.
     ///
-    /// Crate-private, with exactly two callers: `CerulionSubscriber::try_view`
-    /// on the receive path and [`super::bounded_view::BoundedFrame::serve_as`]
-    /// on the scheduler-bounded one. A node reaches the view only as
-    /// `self.<input>` inside `tick`, and cannot tell which caller built it.
+    /// Used by the receive, bounded frame and accumulator paths. A node
+    /// reads the input through the same view regardless of its source.
     ///
     /// The caller is responsible for validating that the sample's
     /// WireHeader's `schema_hash` matches `T::SCHEMA_HASH`. Mismatch
@@ -101,34 +99,23 @@ impl<'sample, T: ShmMessage + 'sample> InputView<'sample, T> {
     /// `header` is that validated header. Each caller holds it already: the two
     /// paths through `validate_wire_frame` take its first return value, and the
     /// spin read parses the header itself to read the sequence it waits for.
-    #[allow(dead_code)] // Constructor used by CerulionSubscriber::try_view.
     pub(crate) fn new(
         sample: SampleHandle<'sample>,
         reader: T::Reader<'sample>,
         header: WireHeader,
     ) -> Self {
         Self {
-            sample,
+            _sample: sample,
             reader,
             header,
             _not_send: PhantomData,
         }
     }
 
-    /// Access the held SHM bytes directly (excludes WireHeader).
-    ///
-    /// Most user code reaches the message via `Deref` to `T::Reader<'_>`;
-    /// this escape hatch exists for tests and replay infrastructure that
-    /// need the raw payload.
-    #[allow(dead_code)] // Used by replay/codegen tests.
-    pub(crate) fn sample_bytes(&self) -> &[u8] {
-        self.sample.bytes()
-    }
-
     /// The full [`WireHeader`] of the frame this view serves.
     ///
     /// A copy of the header the frame checks parsed before this view existed, so
-    /// the accessor is a thirty-two byte read rather than a second parse of the
+    /// the accessor copies 40 bytes rather than parsing the
     /// same bytes. The header is the SERVED frame's: for a held latest-value input,
     /// served through `SampleHandle`'s `InboundRef` variant, it carries the held
     /// frame's original values, unchanged across silent steps.

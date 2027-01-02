@@ -11,22 +11,15 @@ document; when a row and the file's own header disagree, the header wins; fix th
   program). Run per crate, and shared-memory binaries individually.
 - `cargo test -p cerulion_core` runs binaries one after another, but each binary's tests
   run on parallel threads; that is exactly what the `tt1` rows cannot tolerate.
-- CI SHARDS this crate 4 ways on Linux and 3 ways on macOS.
-  `./tools/scripts/ci_test_shard.sh cerulion_core <n> <count>` enumerates `tests/*.rs` at
-  depth 1 and takes every file whose position is `index mod count`, so a new test file
-  joins a shard with nothing to edit, with ONE named exception: the script PINS
-  `macro_compile_fail_test` to shard `PINNED_SHARD % count` (2 of 4 on Linux, 2 of 3 on
-  macOS) and holds it out of the rotation. The blocking trybuild suite it held is now the
-  `node_macro_ui` package, whose tests run in that same shard's nextest invocation
-  (`--with node_macro_ui`); the pin keeps every
-  other file on the shard the package map was balanced against. `PINNED_TEST` in that
-  script is where the bar for adding a second pinned name lives. `--check` proves the
-  pin landed where declared, and that the partition is total and disjoint. The script execs
-  `cargo nextest run --profile ci` (install: `tools/scripts/install_nextest.sh`). It does
-  NOT pass `--test-threads=1`, and the absence is deliberate: nextest gives each test its
-  own PROCESS, and what genuinely cannot run beside a sibling is fenced BY NAME in
-  `.config/nextest.toml` instead. Every shard (four on Linux, three on macOS) is the
-  pre-merge bar; one shard is a targeted smoke check.
+- CI shards this crate 8 ways on Linux and 9 ways on macOS.
+  `./tools/scripts/ci_test_shard.sh cerulion_core <shard> <count>` sorts top-level
+  integration tests and assigns them by `index mod count`. It keeps
+  `macro_compile_fail_test` out of rotation at `PINNED_SHARD % count` to preserve
+  the file-to-shard balance. `node_macro_ui` runs in its own CI step in
+  [the workflow](../../.github/workflows/ci.yml). The shard script's `--check`
+  verifies the pin and proves the partition is total and disjoint. Shards run
+  under nextest, which runs each test in its own process and applies serial
+  fences from `.config/nextest.toml`. Run every shard for merge verification.
 - Most binaries here mint a per-test SHM root (`init_for_test` / `generate_isolated_config`
   / `build_for_test`) and share no namespace with anything, so they run in parallel under
   nextest. The `tt1` rows below are the ones that genuinely cannot: under nextest that is
@@ -65,7 +58,7 @@ cargo test -p cerulion_core --test <name> -- --test-threads=1
 
 # One CI shard, exactly as CI runs it (execs `cargo nextest run --profile ci`;
 # install nextest with tools/scripts/install_nextest.sh):
-./tools/scripts/ci_test_shard.sh cerulion_core 0 4
+./tools/scripts/ci_test_shard.sh cerulion_core 0 8
 
 # Release-only latency gates:
 cargo test -p cerulion_core --test latency_threshold_test --release -- --test-threads=1
@@ -92,8 +85,9 @@ cargo test -p cerulion_core --test gateway_iox2_test
 # zero_copy_hot_path_test, gateway_iox2_test). local_transport_test runs first: it
 # needs the fixtures built WITHOUT the feature. The job's next step rebuilds
 # test_node_macro_cdylib and test_node_raw_ffi_template_cdylib with the feature
-# on their core dependency. It reruns the macro load, ABI transport-tag and
-# data-flow arms, plus the raw-FFI load and init/tick/shutdown happy path:
+# on their core dependency. CI checks the macro ABI transport tag, the raw
+# fixture via CheckedNodeLibrary, and refusal of a matching transport tag
+# via DylibNodeEntry::load.
 cargo build -p test_node_macro_cdylib -p test_node_cdylib
 cargo test -p cerulion_core --features local-transport --test local_transport_test -- --test-threads=1
 
@@ -456,7 +450,7 @@ needs a real `GraphRuntime`, a real SHM mapping or a real `fork(2)` to be observ
 
 | Test file | Pins | Serial | Fixtures (`cargo build -p …` first) |
 |---|---|---|---|
-| `macro_cdylib_test.rs` | Macro-generated cdylib loads + runs via `DylibNodeEntry`; the `local-transport` CI job reruns its load, ABI transport-tag and data-flow arms against `test_node_macro_cdylib` rebuilt with the `local-transport` feature enabled on its core dependency. | tt1 (its data-flow arm takes the global `TransportManager`, and it carries no `#[serial]`) | `test_node_macro_cdylib`, `test_node_cdylib`, `test_node_macro_external_cdylib`, `test_node_failing_cdylib` |
+| `macro_cdylib_test.rs` | The regular lanes check macro cdylib loading and delivery. The `local-transport` job checks the ABI transport tag of the rebuilt `test_node_macro_cdylib`; it checks loader refusal separately in `local_transport_test.rs`. | tt1 (its data-flow arm takes the global `TransportManager`, and it carries no `#[serial]`) | `test_node_macro_cdylib`, `test_node_cdylib`, `test_node_macro_external_cdylib`, `test_node_failing_cdylib` |
 | `macro_cdylib_policy_round_trip_test.rs` | Macro → info-JSON → runtime policy round-trip oracle; bounded subprocess pins helper exit and join for host/context shutdown requests, twice each. | parallel | `test_node_macro_unbounded_sync_cdylib`, `test_node_nondeterministic_cdylib` |
 | `macro_cdylib_overflow_test.rs` | Variable-schema spill round-trip across the FFI. | tt1 | cdylib fixture (header) |
 | `info_json_key_parity_test.rs` | The cdylib info-JSON emitter and its host parser agree on the KEY SET, read as TEXT on both sides (the emitter lives in a proc-macro crate, the parser is a private cfg-gated fn). It matters because the two tiers fail differently: the OUTER info structs are `#[serde(default)]`, so a key the emitter starts writing that the parser never learned is not an error: it is dropped, the field takes its default, and the node runs with the setting silently absent. The nested `PolicyJson` is the strict exception (`deny_unknown_fields`), so an unknown key THERE fails the parse loudly instead. Either way the emitter can also go wrong by writing nothing: a missing policy key leaves the host with no policy and the node falls back to a plain data trigger, so a node whose policy gates on ALL its inputs fires on any one of them instead. The invariant is therefore two-sided: the key sets must agree, and a key the emitter omits must be one whose parser-side default is the semantic the node declared. The macro-side half, "every advertised attribute reaches the emitter", is `cerulion_macros::codegen::advertised_attribute_parity_tests`; this file is the other half: whatever the emitter writes, the host must have somewhere to put it. | parallel | none |

@@ -3,14 +3,86 @@
 //! An intentional field, name, module or layout change needs a new boundary major.
 use cerulion_node_abi::*;
 use stabby::IStable;
+use std::collections::{BTreeMap, BTreeSet};
+use std::mem::{align_of, offset_of, size_of};
+
+#[derive(Clone, Copy)]
+struct LayoutOracle<'a> {
+    id: u64,
+    size: usize,
+    alignment: usize,
+    offsets: &'a [(&'a str, usize)],
+}
+
+fn verify_layout<T: IStable>(
+    name: &str,
+    oracle: LayoutOracle<'_>,
+    fields: impl Iterator<Item = &'static str>,
+    measured_offsets: &[(&str, usize)],
+) -> Result<(), String> {
+    if T::ID != oracle.id {
+        return Err(format!("{name} ID: expected {}, got {}", oracle.id, T::ID));
+    }
+    for (dimension, expected, actual) in [
+        ("size", oracle.size, size_of::<T>()),
+        ("alignment", oracle.alignment, align_of::<T>()),
+    ] {
+        if expected != actual {
+            return Err(format!(
+                "{name} {dimension}: expected {expected}, got {actual}"
+            ));
+        }
+    }
+    let fields: BTreeSet<_> = fields.collect();
+    let expected: BTreeMap<_, _> = oracle.offsets.iter().copied().collect();
+    if expected.len() != oracle.offsets.len() {
+        return Err(format!("{name} field offsets: duplicate oracle entry"));
+    }
+    for field in expected.keys() {
+        if !fields.contains(field) {
+            return Err(format!(
+                "{name} field offsets: unexpected oracle entry for {field}"
+            ));
+        }
+    }
+    let measured: BTreeMap<_, _> = measured_offsets.iter().copied().collect();
+    for field in fields {
+        let expected = expected
+            .get(field)
+            .ok_or_else(|| format!("{name} field offsets: missing oracle entry for {field}"))?;
+        let actual = measured
+            .get(field)
+            .ok_or_else(|| format!("{name} field offsets: no measurement for {field}"))?;
+        if expected != actual {
+            return Err(format!(
+                "{name}.{field} offset: expected {expected}, got {actual}"
+            ));
+        }
+    }
+    Ok(())
+}
 
 macro_rules! frozen {
+    (BootstrapFn, $id:literal, $size:literal, $align:literal;) => {
+        verify_layout::<BootstrapFn>(
+            "BootstrapFn",
+            LayoutOracle { id: $id, size: $size, alignment: $align, offsets: &[] },
+            std::iter::empty(),
+            &[],
+        ).unwrap_or_else(|error| panic!("{error}"));
+    };
     ($ty:ty, $id:literal, $size:literal, $align:literal; $($field:ident = $offset:literal),* $(,)?) => {
-        assert_eq!(<$ty as IStable>::ID, $id, concat!(stringify!($ty), " ID"));
-        assert_eq!(std::mem::size_of::<$ty>(), $size, concat!(stringify!($ty), " size"));
-        assert_eq!(std::mem::align_of::<$ty>(), $align, concat!(stringify!($ty), " alignment"));
-        $(assert_eq!(std::mem::offset_of!($ty, $field), $offset,
-            concat!(stringify!($ty), ".", stringify!($field)));)*
+        verify_layout::<$ty>(
+            stringify!($ty),
+            LayoutOracle {
+                id: $id,
+                size: $size,
+                alignment: $align,
+                offsets: &[$((stringify!($field), $offset)),*],
+            },
+            <$ty as IStable>::REPORT.fields().map(|field| field.name.as_str()),
+            &[$((stringify!($field), offset_of!($ty, $field))),*],
+        ).unwrap_or_else(|error| panic!("{error}"));
     };
 }
 
@@ -194,4 +266,70 @@ fn frozen_major_one_ids_sizes_alignments_and_every_field_offset() {
     );
     frozen!(BootstrapFn, 11651157913773210172, 8, 8;
     );
+}
+
+#[test]
+fn the_layout_checker_rejects_every_mutated_dimension() {
+    let baseline = LayoutOracle {
+        id: 5605723357302546148,
+        size: 16,
+        alignment: 8,
+        offsets: &[("ptr", 0), ("len", 8)],
+    };
+    let verify = |oracle| {
+        verify_layout::<Bytes>(
+            "Bytes",
+            oracle,
+            Bytes::REPORT.fields().map(|field| field.name.as_str()),
+            &[
+                ("ptr", offset_of!(Bytes, ptr)),
+                ("len", offset_of!(Bytes, len)),
+            ],
+        )
+    };
+    verify(baseline).expect("unmodified fixture must match Bytes");
+    for (mutant, expected) in [
+        (LayoutOracle { id: 1, ..baseline }, "Bytes ID"),
+        (
+            LayoutOracle {
+                size: 8,
+                ..baseline
+            },
+            "Bytes size",
+        ),
+        (
+            LayoutOracle {
+                alignment: 4,
+                ..baseline
+            },
+            "Bytes alignment",
+        ),
+        (
+            LayoutOracle {
+                offsets: &[("ptr", 0), ("len", 9)],
+                ..baseline
+            },
+            "Bytes.len offset",
+        ),
+        (
+            LayoutOracle {
+                offsets: &[("ptr", 0)],
+                ..baseline
+            },
+            "Bytes field offsets: missing oracle entry for len",
+        ),
+        (
+            LayoutOracle {
+                offsets: &[("ptr", 0), ("len", 8), ("extra", 0)],
+                ..baseline
+            },
+            "Bytes field offsets: unexpected oracle entry for extra",
+        ),
+    ] {
+        let error = verify(mutant).expect_err("a mutated layout oracle must fail");
+        assert!(
+            error.contains(expected),
+            "expected {expected:?}, got {error:?}"
+        );
+    }
 }

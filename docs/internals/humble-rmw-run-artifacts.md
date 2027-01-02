@@ -16,7 +16,7 @@ You need the GitHub CLI, signed in with `gh auth login`, and read access to
 `cerulion-inc/cerulion`. Set the run id:
 
 ```bash
-RUN_ID=<run id>
+RUN_ID=<run-id>
 ```
 
 Find the version from the artifact names:

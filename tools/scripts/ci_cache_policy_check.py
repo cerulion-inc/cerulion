@@ -1,59 +1,9 @@
 #!/usr/bin/env python3
-"""ci_cache_policy_check.py — hold the cache-save policy in the workflows.
-
-    python3 tools/scripts/ci_cache_policy_check.py .github/workflows
-    python3 tools/scripts/ci_cache_policy_check.py .github/workflows/ci.yml ...
-    python3 tools/scripts/ci_cache_policy_check.py --self-test
-
-WHY THIS EXISTS. Large archives and stale generations consume the repository's
-cache capacity. The workflows gate every `actions/cache/save` step behind a policy
--- a list of namespaces that may save (`CACHE_SAVE_NAMESPACES`, default
-`macOS Linux py-macOS py-Linux macOS-shard1 macOS-shard2`), main-only unless `CACHE_SAVE_ON_PULL_REQUEST` lifts it -- and a
-prune step runs directly before each save of a lockfile-keyed archive so the
-namespace prunes stale keys while allowing a fallback during shared Linux cache
-replacement. Every one of those
-conditions lives in an `if:` expression, which no runner evaluates until the job
-is already running and which nothing else in the tree reads. This file reads
-them.
-
-The failure this guards against is not a wrong expression, it is a MISSING one:
-a new job copied from an old one, a save step whose gate was dropped during a
-rebase, or a namespace token that no longer matches the key it gates. All three
-are silent -- the workflow is still valid YAML, the job still runs, and the only
-symptom is the store filling up again a week later.
-
-IT READS THE WHOLE DIRECTORY. A path that names a directory is walked for
-`*.yml`/`*.yaml`, and the Lint step passes `.github/workflows`. Naming the files
-by hand is what let two workflows write into the same store with the combined
-`actions/cache@` action, ungated and unpruned, while this checker reported the
-two files it had been told about as clean. Every file is read; the policy rules
-themselves apply to the files that bear the policy (a save step, or the policy
-`env` block), and the structural rules apply everywhere.
-
-Stdlib only: PyYAML is not installed on the runners, so the reader below is a
-purpose-built one for the YAML subset these workflows use. It refuses anything
-outside that subset with a parse error naming the line rather than skipping it,
-because a reader that silently ignores what it cannot understand reports a
-green file it never read. A job that calls a reusable workflow (`uses:` at job
-level), or that carries no `steps:`, is refused for the same reason: the reader
-would otherwise contribute zero steps for it and every rule would pass on a job
-nobody read.
-
-Exit 0 every rule holds, 1 one line per violation on stdout, 2 usage or a file
-it cannot parse.
-
-`--self-test` builds workflows in memory, asserts they pass, then applies one
-mutation per rule and asserts each mutant reports exactly that rule. The CI step
-that runs it is the only thing that proves this checker is not inert.
-"""
 
 import os
 import re
 import sys
 
-# ---------------------------------------------------------------------------
-# YAML subset reader
-# ---------------------------------------------------------------------------
 
 
 class ParseError(Exception):
@@ -123,12 +73,6 @@ def _is_key_line(text):
 
 
 def _strip_plain_comment(text):
-    """Cut a plain scalar at the first ` #` that is not inside a quoted run.
-
-    `uses: actions/cache/save@<sha> # v4.3.0` must not keep the comment, and
-    `${{ hashFiles('**/Cargo.lock') }}` must not be cut at a `#` that does not
-    exist -- the quote tracking is what keeps the two apart.
-    """
     quote = None
     for i, ch in enumerate(text):
         if quote is not None:
@@ -142,7 +86,6 @@ def _strip_plain_comment(text):
 
 
 def _read_quoted(text, line):
-    """Return (value, remainder) for a single- or double-quoted scalar."""
     quote = text[0]
     out = []
     i = 1
@@ -190,14 +133,6 @@ def _unquote_key(raw, line):
 
 
 class Parser(object):
-    """An indentation reader for the workflow subset, with line numbers.
-
-    Understands: mappings, block sequences, plain/single/double-quoted scalars,
-    the `|`, `|-`, `>` and `>-` block scalars, simple inline lists (`[main]`),
-    and comment or blank lines anywhere outside a block scalar. Everything else
-    -- anchors, aliases, tags, flow mappings, tab indentation, `+` chomping --
-    is a parse error naming its line.
-    """
 
     def __init__(self, text):
         self.lines = text.split("\n")
@@ -221,7 +156,6 @@ class Parser(object):
             raise ParseError(i + 1, "trailing content after the document mapping")
         return node
 
-    # -- line helpers -------------------------------------------------------
 
     def _indent(self, i):
         raw = self.lines[i]
@@ -240,7 +174,6 @@ class Parser(object):
         body = self.lines[i][indent:]
         return body.startswith("-") and (len(body) == 1 or body[1] == " ")
 
-    # -- structure ----------------------------------------------------------
 
     def _parse_block(self, i, indent):
         if self._is_seq_line(i, indent):
@@ -307,8 +240,6 @@ class Parser(object):
             inner = indent + 1 + pad
             probe = " " * inner + rest.lstrip(" ")
             if _is_key_line(probe):
-                # Rewrite `- key: v` to `  key: v` in place so the item parses as
-                # an ordinary mapping. The line number is untouched.
                 self.lines[i] = probe
                 item, i = self._parse_map(i, inner)
                 node.items.append(item)
@@ -337,10 +268,6 @@ class Parser(object):
         if text[0] in "&*":
             raise ParseError(line, "YAML anchors and aliases are outside this reader's subset")
         if text[0] == "{":
-            # `permissions: {}` and `workflow_dispatch: {}` are the only flow
-            # mappings the workflows use, and an EMPTY one has an unambiguous
-            # meaning the rules below need (a job or workflow that grants no
-            # permission at all). A non-empty one is still refused.
             head = text.split("#", 1)[0].strip()
             if head == "{}":
                 return Map(line), i + 1
@@ -429,13 +356,6 @@ class Parser(object):
         if style == "|":
             text = "\n".join(body)
         else:
-            # Folding, with the more-indented rule. A line indented further
-            # than the block keeps its own line break on both sides (YAML
-            # folds only the lines at the block's own indentation), which is
-            # how a hand-wrapped `if:` expression reads. Every rule here
-            # compares whitespace-normalised text, so the distinction changes
-            # no verdict -- it is here so the reader reports what the file
-            # says rather than refusing a shape GitHub accepts.
             chunks = []
             prev_more = False
             for entry in body:
@@ -458,9 +378,6 @@ class Parser(object):
         return Scalar(text, line), j
 
 
-# ---------------------------------------------------------------------------
-# workflow model
-# ---------------------------------------------------------------------------
 
 
 def _scalar_of(node, line, what):
@@ -541,9 +458,6 @@ class Job(object):
         self.job_id = job_id
         self.node = node
         self.line = node.line
-        # A job this reader cannot enumerate is REFUSED, not skipped. Before
-        # this rule a reusable-workflow call contributed zero steps and every
-        # rule below passed on it in silence.
         if node.has("uses"):
             raise ParseError(
                 node.line_of("uses"),
@@ -572,9 +486,6 @@ class Job(object):
             self.steps.append(Step(item, job_id, index))
 
 
-# ---------------------------------------------------------------------------
-# policy vocabulary
-# ---------------------------------------------------------------------------
 
 SAVE_USES_PREFIX = "actions/cache/save@"
 COMBINED_USES_PREFIX = "actions/cache@"
@@ -584,12 +495,7 @@ PRUNE_RUN_RE = re.compile(
 )
 PRUNE_TOOLS_STEP_NAME = "Install the cache prune tools (gh, jq)"
 PRUNE_STEP_ID = "cache-prune"
-# What the prune step tells the save step after it. `false` on exactly one path:
-# a default-branch run behind the tip, which deletes nothing and must therefore
-# upload nothing, so it cannot consume capacity needed by the tip.
 PROCEED_CLAUSE = "steps.%s.outputs.proceed == 'true'" % PRUNE_STEP_ID
-# The fork half is load-bearing: a pull request from a fork gets a read-only
-# token, so the prune's delete would fail the job outright.
 MAIN_ONLY_CLAUSE = (
     "(github.ref == 'refs/heads/main' || (env.CACHE_SAVE_ON_PULL_REQUEST != '' "
     "&& github.event.pull_request.head.repo.full_name == github.repository))"
@@ -601,24 +507,13 @@ NS_CONTAINS_HEAD = "contains(format(' {0} ', env.CACHE_SAVE_NAMESPACES), "
 CACHE_HIT_RE = re.compile(r"^steps\.[A-Za-z0-9_.\-]+\.outputs\.cache-hit != 'true'$")
 CACHE_HIT_MARKER = ".outputs.cache-hit != 'true' && "
 CACHE_HIT_PREFIX_RE = re.compile(r"^steps\.[A-Za-z0-9_.\-]+\.outputs\.cache-hit != 'true' && $")
-# A job-shape guard such as `steps.present.outputs.present == 'true'`. It can
-# only ever NARROW the gate (every clause is a conjunct), which is why it is in
-# the closed set; anything else in an `if:` here is refused.
 STEP_OUTPUT_GUARD_RE = re.compile(
     r"^steps\.[A-Za-z0-9_.\-]+\.outputs\.[A-Za-z0-9_.\-]+ == '[A-Za-z0-9_.\-]+'$"
 )
-# The gate every step of a job whose `runs-on` follows the classifier's `code`
-# class carries. On a change that reaches no package that job's legs land on
-# another runner, and `runner.os` in the key then names THAT runner's
-# namespace, so a prune or save there would act on another job's archive. A
-# conjunct like the others, so it only ever narrows the gate.
 SELECTION_CODE_CLAUSE = "needs.changes.outputs.code == 'true'"
 TOOL_CACHE_PATH_RE = re.compile(r"^(?:~/\.cargo/bin/[A-Za-z0-9_.\-]+|"
                                 r"~/\.cache/cerulion-tool-tarballs|"
                                 r"~/\.cargo/git/db)$")
-# The tool caches whose key a script derives from the pins, by path. The key of
-# one must be that script's output: a key written by hand would keep its value
-# when a pin moves, and every restore would then hit an archive of the old pins.
 TOOL_CACHE_KEY_SCRIPTS = {
     "~/.cache/cerulion-tool-tarballs": "tools/scripts/tool_tarball_cache.sh key",
     "~/.cargo/git/db": "tools/scripts/git_dep_cache.sh key",
@@ -639,7 +534,6 @@ POLICY_ENV_NAMES = tuple(sorted(POLICY_ENV))
 
 
 def norm(text):
-    """Collapse every whitespace run to a single space, as the rules compare."""
     return " ".join((text or "").split())
 
 
@@ -648,14 +542,6 @@ def is_lockhash_key(key):
 
 
 def namespace_templates(key):
-    """The namespace template(s) of a lockhash key, widest match last.
-
-    The key is the template plus an optional `-<scope>` and the lockfile hash;
-    the leading `cargo-` is shared by every key and carries no namespace. The
-    rmw-distros keys additionally carry a `-${{ steps.<id>.outputs.<name> }}`
-    header-tree hash which is a cache generation, not a namespace, so a variant
-    with it dropped is offered too.
-    """
     hits = list(HASHFILES_RE.finditer(key))
     if not hits:
         return []
@@ -673,7 +559,6 @@ def namespace_templates(key):
 
 
 def token_fragment(template):
-    """The `if:` text that tests one namespace token against the policy list."""
     args = []
 
     def replace(mo):
@@ -695,14 +580,6 @@ def namespace_clauses(key):
 
 
 def _split_top(text, op, other):
-    """Split `text` at every depth-0 `op`, reporting whether `other` appears there.
-
-    Returns `(parts, saw_other)`. For `&&`, `saw_other` is the whole point:
-    `... || true` appended to a gate keeps every required substring and every
-    equality the other rules test, and turns the gate off. A parenthesised
-    alternative (the main-only clause, the namespace gate) is inside one
-    conjunct and is not a depth-0 `||`.
-    """
     parts = []
     current = []
     depth = 0
@@ -754,7 +631,6 @@ def split_disjuncts(text):
 
 
 def _strip_outer_parens(text):
-    """`(a || b)` -> `a || b`, only when the first `(` closes on the last char."""
     while text.startswith("(") and text.endswith(")"):
         depth = 0
         for index, ch in enumerate(text):
@@ -764,6 +640,8 @@ def _strip_outer_parens(text):
                 depth -= 1
                 if depth == 0:
                     break
+        else:
+            break
         if index != len(text) - 1:
             return text
         text = text[1:-1].strip()
@@ -771,11 +649,6 @@ def _strip_outer_parens(text):
 
 
 def is_unscoped_key(key):
-    """True when the key carries no `-<main|pr>-` scope segment before its hash.
-
-    Derived the same way `namespace_templates` finds the scope, so the two can
-    never disagree about which keys are scoped.
-    """
     hits = list(HASHFILES_RE.finditer(key))
     if not hits:
         return False
@@ -785,16 +658,6 @@ def is_unscoped_key(key):
 
 
 def job_excludes_pull_request(cond):
-    """True when a job-level `if:` can never be true on a pull-request run.
-
-    Two shapes, both in ci.yml today: a depth-0 conjunct
-    `github.event_name != 'pull_request'` (fuzz, miri, cross-aarch64), and
-    an allowlist -- a disjunction of `github.event_name == '<event>'` terms
-    naming no pull request (the two latency jobs). The allowlist is accepted
-    inside any depth-0 conjunct, not only as the whole expression: a conjunct
-    can only narrow the job, so one that excludes pull requests excludes them
-    for the job.
-    """
     cond = norm(cond)
     if not cond:
         return False
@@ -820,9 +683,6 @@ def job_excludes_pull_request(cond):
 def classify_conjunct(part, ns_clauses):
     if CACHE_HIT_RE.match(part):
         return "cache-hit"
-    # Tested before the generic step-output guard below, which would also match
-    # it: the two are separate members of the closed set, so a save may carry
-    # both (examples-replay carries its own `present` guard beside this one).
     if part == PROCEED_CLAUSE:
         return "prune-proceed"
     if part == SHARD_CLAUSE:
@@ -841,7 +701,6 @@ def classify_conjunct(part, ns_clauses):
 
 
 def _check_closed_conjunction(add, line, what, cond, allowed, ns_clauses):
-    """R8. The gate is a conjunction of clauses from a CLOSED set, each once."""
     conjuncts, saw_or = split_conjuncts(cond)
     if saw_or:
         add(
@@ -871,47 +730,12 @@ def _check_closed_conjunction(add, line, what, cond, allowed, ns_clauses):
     return seen
 
 
-# ---------------------------------------------------------------------------
-# the rules
-# ---------------------------------------------------------------------------
 
-# The gates, as conjunctions:
-#
-#   prune  = [matrix.shard == 0 &&] [a step-output guard &&]
-#            github.event_name != 'merge_group' && <main-only>
-#            [&& needs.changes.outputs.code == 'true']
-#   save   = steps.<restore id>.outputs.cache-hit != 'true' && <the prune's if>
-#            && steps.cache-prune.outputs.proceed == 'true' && <namespace gate>
-#
-# The `code` conjunct is for a job whose runner follows that class. In a job
-# that needs `changes` it never narrows a default-branch run: the classifier
-# selects every package on `push` and `workflow_dispatch`, so `code` is `true`
-# there. In a job that does not, it reads the empty string, so that job's
-# prune and save never run and its namespace stays restore-only.
-# `ci_test_coverage_test` requires a routed job to need `changes`.
-#
-# The `proceed` conjunct is what keeps a default-branch run BEHIND THE TIP from
-# uploading. Such a run skips the prune (correctly: only the tip may delete) and
-# would otherwise still save, putting a second generation of its namespace in
-# the store beside the tip's, consuming capacity without helping the tip.
-#
-# The prune deliberately does NOT carry the namespace gate. When it did, a
-# namespace the policy does not name was never pruned and its stale archives
-# stayed for ever (a pull request's restore refreshes an entry's last-access
-# time, so GitHub's idle eviction never fires on one). Now every default-branch
-# run of a job that has a prune step prunes, keeping exactly that job's current
-# key -- which empties a restore-only namespace, and that is the intent.
 PRUNE_ALLOWED = ("shard", "step-output guard", "merge-group", "main-only", "selection-code")
 SAVE_ALLOWED = ("cache-hit",) + PRUNE_ALLOWED + ("prune-proceed", "namespace")
 TOOL_CACHE_ALLOWED = ("cache-hit", "merge-group")
 
 
-# The cargo timing reports (`--timings`, the "CARGO TIMING REPORTS" comment in
-# ci.yml). Cargo writes them into `<target dir>/cargo-timings/`, inside the
-# directories the cache steps archive, so a job that passes the flag must move
-# them out before its cache save (R3 and R7 put the prune directly before the
-# save and the save last), or the save carries them and every later restore
-# uploads them again as that run's own.
 TIMINGS_FLAG_RE = re.compile(r"(?<![\w-])--timings(?![\w-])")
 TIMINGS_COLLECT_NAME = "Collect the cargo timing reports"
 TIMINGS_UPLOAD_NAME = "Upload the cargo timing reports"
@@ -919,12 +743,6 @@ TIMINGS_UPLOAD_USES_PREFIX = "actions/upload-artifact@"
 TIMINGS_UPLOAD_PATH = "${{ runner.temp }}/cargo-timings"
 CACHE_STEP_PREFIXES = ("actions/cache/restore@", SAVE_USES_PREFIX, COMBINED_USES_PREFIX)
 TIMINGS_COLLECT_FOR_RE = re.compile(r"^for dir in (?P<dirs>[^;\n]+); do\n")
-# The collect step's whole script, `%s` being its target directory list. Held
-# exactly so the copies in every job cannot drift: a report it cannot move it
-# deletes, and only a report it can neither move nor delete fails the step.
-# The list is checked against the target directories the job's cache steps
-# name; one nested inside them (a `CARGO_TARGET_DIR` under a cached `target`)
-# is not derived here and is listed by hand.
 TIMINGS_COLLECT_RUN = (
     'for dir in %s; do\n'
     '  if [ -d "$dir/cargo-timings" ]; then rm -f "$dir/cargo-timings/cargo-timing.html" || true; '
@@ -948,7 +766,6 @@ def _step_passes_timings(step):
 
 
 def _check_timings(add, job):
-    """TIMINGS_REPORTS for one job."""
     code = "TIMINGS_REPORTS"
     steps = job.steps
     if _env_passes_timings(job.env, "job %s env" % job.job_id):
@@ -985,9 +802,6 @@ def _check_timings(add, job):
             add(step.line, code,
                 "step %r saves a cache before %r runs, so the archive carries the reports"
                 % (step.label(), collect.label()))
-    # A job whose runner follows the classifier's `code` class gates every step
-    # on it, these two included: its cache steps skip on the same legs, so no
-    # report is left for a save there.
     timings_conds = ("always()", "always() && " + SELECTION_CODE_CLAUSE)
     for step in (collect, upload):
         if norm(step.cond) not in timings_conds:
@@ -1038,7 +852,6 @@ def _check_timings(add, job):
 
 
 def check_text(path, text):
-    """Return (violations, stats). Raises ParseError for a file outside the subset."""
     doc = Parser(text).parse()
     problems = []
 
@@ -1053,7 +866,6 @@ def check_text(path, text):
     save_count = sum(1 for job in jobs for step in job.steps if step.is_save)
     prune_count = sum(1 for job in jobs for step in job.steps if step.is_prune)
 
-    # ---- rules that apply to EVERY workflow in the directory ---------------
     for job in jobs:
         _check_local_policy_env(add, job)
         _check_timings(add, job)
@@ -1077,12 +889,8 @@ def check_text(path, text):
     )
     stats = {"saves": save_count, "prunes": prune_count, "policy": 1 if bears_policy else 0}
     if not bears_policy:
-        # A workflow that neither saves nor declares the policy has nothing to
-        # hold: restore-only caching costs the store nothing.
         return problems, stats
 
-    # R4, workflow half: the file itself may not hand `actions: write` to jobs
-    # that do not prune. A job that prunes opts in on its own line.
     wf_perm = _get_map(doc, "permissions", "workflow")
     if wf_perm is None:
         add(1, "R4_PERMISSIONS", "no workflow-level `permissions`; expected exactly {contents: read}")
@@ -1095,7 +903,6 @@ def check_text(path, text):
                 "workflow-level permissions are %s; expected exactly {contents: read}" % _fmt(got),
             )
 
-    # R5: the two policy variables and their defaults.
     if wf_env is None:
         add(1, "R5_POLICY_DEFAULT", "no workflow-level `env`; the cache-save policy lives there")
     else:
@@ -1119,7 +926,6 @@ def check_text(path, text):
         steps = job.steps
         has_prune = any(step.is_prune for step in steps)
 
-        # R4, job half.
         got = _permission_pairs(job.permissions, "job %s" % job.job_id) if job.permissions else {}
         if has_prune:
             if got != {"contents": "read", "actions": "write"}:
@@ -1129,7 +935,6 @@ def check_text(path, text):
                     "job %s prunes but its permissions are %s; expected exactly "
                     "{contents: read, actions: write}" % (job.job_id, _fmt(got)),
                 )
-        # Only the CI classifier needs read access to Actions run and job data.
         elif "actions" in got and not (
             os.path.basename(path) == "ci.yml"
             and job.job_id == "changes"
@@ -1156,7 +961,6 @@ def check_text(path, text):
                 )
                 continue
 
-            # R7 applies to every save, tool cache included.
             if index != len(steps) - 1:
                 add(
                     step.line,
@@ -1173,7 +977,6 @@ def check_text(path, text):
             _check_namespace_gate(add, step, key)
             _check_one_writer(add, job, step, key, cond)
 
-            # R2.
             if MAIN_ONLY_CLAUSE not in cond:
                 add(
                     step.cond_line,
@@ -1181,7 +984,6 @@ def check_text(path, text):
                     "save step %r does not carry the clause %s" % (step.label(), MAIN_ONLY_CLAUSE),
                 )
 
-            # R6.
             if MERGE_GROUP_CLAUSE not in cond:
                 add(
                     step.cond_line,
@@ -1191,13 +993,11 @@ def check_text(path, text):
                     % (step.label(), MERGE_GROUP_CLAUSE),
                 )
 
-            # R8.
             _check_closed_conjunction(
                 add, step.cond_line, "save step %r" % step.label(), cond,
                 SAVE_ALLOWED, namespace_clauses(key),
             )
 
-            # R3, the pairing half.
             _check_prune_before_save(add, steps, index, step, key)
 
     if save_count == 0:
@@ -1208,12 +1008,6 @@ def check_text(path, text):
 
 
 def _check_local_policy_env(add, job):
-    """R10. The policy lives at workflow level and nowhere else.
-
-    R5 pins the workflow-level values. A job- or step-level `env` of the same
-    name overrides them for exactly the steps whose gate reads them, which is a
-    policy change invisible to every other rule here.
-    """
     for name in POLICY_ENV_NAMES:
         if job.env is not None and job.env.has(name):
             add(
@@ -1233,25 +1027,6 @@ def _check_local_policy_env(add, job):
 
 
 def _check_tool_cache(add, steps, index, step, key):
-    """TOOL_CACHE.
-
-    A key with no `hashFiles(...)` has no lockfile generation, so
-    `ci_cache_prune.sh` refuses it and there is nothing for the namespace policy
-    to name -- gating it into a namespace the default never lists means the tool
-    is never cached and gets reinstalled on every run. Three shapes are allowed to
-    be keyed that way: a TOOL binary under `~/.cargo/bin/`, a few MB, whose key
-    names the pinned version; `~/.cache/cerulion-tool-tarballs`, the pinned
-    release tarballs `tools/scripts/tool_tarball_cache.sh` fills, whose key that
-    script derives from the pins; and `~/.cargo/git/db`, the clones
-    `tools/scripts/git_dep_cache.sh` fills, whose key that script derives from
-    the pinned revisions. Each keeps the cache-hit test (do not
-    re-upload what was restored) and the merge-queue test (nothing could restore
-    it), and carries no namespace gate and no prune step. Any other
-    lockhash-free key is a violation: a per-commit key inside a namespace the
-    policy does name would drift generation on generation with no prune. The key
-    of the last two is the output of the script that derives it
-    (TOOL_CACHE_KEY_SCRIPTS), run by an earlier step of the job.
-    """
     label = step.label()
     path = (step.path or "").strip()
     if "\n" in path or not TOOL_CACHE_PATH_RE.match(path):
@@ -1304,10 +1079,6 @@ def _check_tool_cache(add, steps, index, step, key):
             )
 
 
-# The key segments R12 reads as one archive per shard: the shard number
-# itself, or nothing on shard 0 and `-shard<k>` on every other shard. Any other
-# expression naming `matrix.shard` can give two shards one key, so it is refused
-# rather than read.
 SHARD_KEY_SEGMENTS = (
     "${{ matrix.shard }}",
     "${{ matrix.shard != 0 && format('-shard{0}', matrix.shard) || '' }}",
@@ -1315,7 +1086,6 @@ SHARD_KEY_SEGMENTS = (
 
 
 def _job_declares_shard_matrix(job):
-    """Whether the job's matrix declares `shard`, as a key or in an `include` entry."""
     strategy = job.node.get("strategy") if job.node.has("strategy") else None
     if not isinstance(strategy, Map) or not strategy.has("matrix"):
         return False
@@ -1331,15 +1101,6 @@ def _job_declares_shard_matrix(job):
 
 
 def _check_one_writer(add, job, step, key, cond):
-    """R12. A lockfile-keyed save in a sharded job has ONE writer per archive.
-
-    `actions/cache` reserves a key at save time, so shards sharing one key race:
-    all but the first upload an archive that is refused, and which shard's build
-    lands is arbitrary. A save in a job whose matrix declares `shard` therefore
-    either runs on shard 0 alone (the `matrix.shard == 0` conjunct) or carries
-    one of SHARD_KEY_SEGMENTS in its key, so every shard writes an archive of
-    its own.
-    """
     if not _job_declares_shard_matrix(job):
         return
     conjuncts, _ = split_conjuncts(cond)
@@ -1365,7 +1126,6 @@ def _check_one_writer(add, job, step, key, cond):
 
 
 def _check_namespace_gate(add, step, key):
-    """R1."""
     cond = norm(step.cond)
     wanted = namespace_clauses(key)
     if not any(clause in cond for clause in wanted):
@@ -1378,13 +1138,7 @@ def _check_namespace_gate(add, step, key):
 
 
 def _check_prune_step(add, job, steps, index, step):
-    """R3's orphan half, R2, R6, R8, R9 and R11 for one prune step."""
     label = step.label()
-    # R11. An unscoped keep key (`cargo-fuzz-<os>-<lockhash>`, the push-only
-    # namespaces) has no `-main-`/`-pr-` segment, so the prune's scope rule does
-    # not narrow it: it clears the WHOLE namespace, `main`'s archive included. A
-    # pull-request run must therefore never reach such a prune, and the only
-    # thing that can promise that is the job's own `if:`.
     mo = PRUNE_RUN_RE.match((step.run or "").strip())
     if mo is not None and is_unscoped_key(mo.group("key")) \
             and not job_excludes_pull_request(job.cond):
@@ -1424,9 +1178,6 @@ def _check_prune_step(add, job, steps, index, step):
     _check_closed_conjunction(
         add, step.cond_line, "prune step %r" % label, cond, PRUNE_ALLOWED, (),
     )
-    # R9: `gh` and `jq` are on every hosted runner image and on none of the
-    # container images the rmw lanes run in, where the prune died at its first
-    # `gh cache list` the moment the policy enabled that namespace.
     if not job.container:
         return
     prev = steps[index - 1] if index > 0 else None
@@ -1451,14 +1202,6 @@ def _check_prune_step(add, job, steps, index, step):
 
 
 def _check_prune_before_save(add, steps, index, step, key):
-    """R3.
-
-    A lockhash key with no `-main-`/`-pr-` scope (`cargo-cross-aarch64-<lock
-    hash>`, the push-only namespaces) is accepted here and by
-    `ci_cache_prune.sh`, which derives the namespace prefix from the hash
-    boundary in that case; the two tools agree on every key shape the
-    workflows carry.
-    """
     label = step.label()
     if index == 0:
         add(step.line, "R3_PRUNE_BEFORE_SAVE",
@@ -1497,11 +1240,6 @@ def _check_prune_before_save(add, steps, index, step, key):
         )
     prefix = mo.group("prefix")
     if prefix is not None:
-        # The explicit prefix widens the sweep across the generations of a key
-        # that carries a `${{ steps.<id>.outputs.<name> }}` segment (the rmw
-        # header hash). It must be the key text up to that segment EXACTLY: any
-        # shorter leading substring reaches into sibling namespaces, and "is a
-        # leading substring" alone does not say where the namespace ends.
         gen = STEPS_OUTPUT_EXPR_RE.search(key)
         if gen is None:
             add(
@@ -1553,9 +1291,6 @@ def _check_prune_before_save(add, steps, index, step, key):
             % (label, head, CACHE_HIT_MARKER),
         )
         return
-    # The save is the prune's own gate, plus the cache-hit test in front and the
-    # prune's verdict and the namespace gate behind: the save runs on a subset of
-    # the runs that prune, and only when the prune actually pruned.
     tail = " && " + PROCEED_CLAUSE + " && "
     expected = [head + prune_cond + tail + clause for clause in namespace_clauses(key)]
     if save_cond not in expected:
@@ -1583,9 +1318,6 @@ def _fmt(pairs):
     return "{" + ", ".join("%s: %s" % (k, v) for k, v in sorted(pairs.items())) + "}"
 
 
-# ---------------------------------------------------------------------------
-# self-test
-# ---------------------------------------------------------------------------
 
 CLEAN_WORKFLOW = """name: CI
 'on':
@@ -1946,9 +1678,6 @@ jobs:
     "".join("          " + line + "\n" for line in (TIMINGS_COLLECT_RUN % "target").splitlines()),
 )
 
-# A workflow that restores and never saves costs the store nothing, so it
-# carries no policy `env`, no `actions: write` and no prune step -- and the
-# policy rules must NOT fire on it. The structural rules still do.
 RESTORE_ONLY_WORKFLOW = """name: Release
 'on':
   push:
@@ -2017,10 +1746,6 @@ STRAY_PRUNE_STEP = """      - name: Stray prune with nothing to guard
 
 """.replace("<MAIN>", MAIN_ONLY_CLAUSE)
 
-# The `cross` job's two gates, quoted exactly as the fixture writes them. They
-# are the only gates in the fixture that carry a step-output guard, so each of
-# these anchors occurs exactly once and a mutation can move prune and save in
-# step (which is what an attack on R8 looks like: R3's equality still holds).
 CROSS_PRUNE_IF = (
     "          steps.present.outputs.present == 'true'\n"
     "          && github.event_name != 'merge_group'\n"
@@ -2038,11 +1763,6 @@ CROSS_NS_CLAUSE = (
 
 
 def _mut(text, old, new, total=1, occurrence=1):
-    """Replace one occurrence of `old`, asserting the anchor count first.
-
-    The count assertion is the point: a mutation whose anchor silently stopped
-    matching would test nothing and report a pass.
-    """
     found = text.count(old)
     if found != total:
         raise AssertionError(
@@ -2098,30 +1818,17 @@ def _codes(problems):
     return set(seen)
 
 
-# The pre-fork-condition main-only clause, used by the mutant that drops the
-# fork half: a fork pull request's token cannot hold `actions: write`, so the
-# prune's delete would fail the job.
 MAIN_ONLY_WITHOUT_FORK = "(github.ref == 'refs/heads/main' || env.CACHE_SAVE_ON_PULL_REQUEST != '')"
 
 
 def _mutants():
-    """(name, mutated text, expected rule codes).
-
-    `None` means the file must be refused with a parse error; an EMPTY set
-    means the variant must still pass (the near-miss beside a mutation, which
-    is what keeps a rule from passing by never firing).
-    """
     clean = CLEAN_WORKFLOW
     out = []
 
-    # R12: the sharded job's save loses `matrix.shard == 0` (from the prune too,
-    # so R3 still pairs them) and keeps the shared key: every shard races.
     shared = _mut(clean, "          matrix.shard == 0\n          && github.event_name != 'merge_group'\n",
                   "          github.event_name != 'merge_group'\n")
     shared = _mut(shared, "          && matrix.shard == 0\n", "", total=1)
     out.append(("R12 sharded save on a shared key with no shard clause", shared, {"R12_ONE_WRITER"}))
-    # The near-miss: the same gates with the shard in the key, a namespace per
-    # shard and the gate naming it, is one writer per archive and passes.
     seg = "${{ matrix.shard != 0 && format('-shard{0}', matrix.shard) || '' }}"
     per_shard = shared.replace(
         "cargo-${{ runner.os }}-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-${{ hashFiles('**/Cargo.lock') }}",
@@ -2134,7 +1841,6 @@ def _mutants():
         "matrix.shard != 0 && format('-shard{0}', matrix.shard) || '')))",
     )
     out.append(("R12 near-miss: a key per shard", per_shard, set()))
-    # A key that names the shard but gives shards 1 to 3 one value.
     repeated = per_shard.replace(seg, "${{ matrix.shard != 0 && '-shard' || '' }}")
     repeated = repeated.replace(
         "matrix.shard != 0 && format('-shard{0}', matrix.shard) || '')))",
@@ -2142,25 +1848,20 @@ def _mutants():
     )
     assert repeated != per_shard
     out.append(("R12 key names the shard but repeats a value", repeated, {"R12_ONE_WRITER"}))
-    # The shard declared through `include` entries is still a sharded job.
     included = _mut(shared, "        shard: [0, 1, 2, 3]\n",
                     "        include:\n          - shard: 0\n          - shard: 1\n")
     out.append(("R12 shard declared by include entries", included, {"R12_ONE_WRITER"}))
 
-    # R1: the lint job's token no longer matches its own key template.
     out.append((
         "R1 wrong token",
         _mut(clean, "format(' {0}-lint ', runner.os)))", "format(' {0}-lintx ', runner.os)))"),
         {"R1_NAMESPACE_GATE", "R3_PRUNE_BEFORE_SAVE", "R8_CLOSED_CONJUNCTION"},
     ))
-    # R1: the shard job keeps the shard key but carries the lint job's token.
-    # There is no `-<job id>` allowance, so the two must match exactly.
     out.append((
         "R1 shard key with the lint token",
         _mut(clean, "format(' {0} ', runner.os)))", "format(' {0}-lint ', runner.os)))"),
         {"R1_NAMESPACE_GATE", "R3_PRUNE_BEFORE_SAVE", "R8_CLOSED_CONJUNCTION"},
     ))
-    # R1: the `all` escape dropped from the literal-token job.
     out.append((
         "R1 missing the == 'all' alternative",
         _mut(
@@ -2171,8 +1872,6 @@ def _mutants():
         ),
         {"R1_NAMESPACE_GATE", "R3_PRUNE_BEFORE_SAVE", "R8_CLOSED_CONJUNCTION"},
     ))
-    # R2 on a save. The save and prune conditions must stay in step, so removing
-    # the clause from one side necessarily trips R3 as well.
     out.append((
         "R2 clause removed from a save",
         _mut(
@@ -2197,9 +1896,6 @@ def _mutants():
         ),
         {"R2_MAIN_ONLY", "R3_PRUNE_BEFORE_SAVE"},
     ))
-    # R2: the fork half dropped from BOTH sides, so R3's equality still holds
-    # and only the clause itself is wrong. A fork pull request's token is
-    # read-only, so the prune's delete would fail the job.
     forkless = _mut(clean, CROSS_PRUNE_IF,
                     CROSS_PRUNE_IF.replace(MAIN_ONLY_CLAUSE, MAIN_ONLY_WITHOUT_FORK))
     forkless = _mut(forkless, CROSS_SAVE_IF,
@@ -2209,8 +1905,6 @@ def _mutants():
         forkless,
         {"R2_MAIN_ONLY", "R8_CLOSED_CONJUNCTION"},
     ))
-    # R3: the prune keeps a key one character away from the one the save writes,
-    # so it would delete the entry the save is about to upload.
     out.append((
         "R3 prune key differs by one character",
         _mut(
@@ -2224,8 +1918,6 @@ def _mutants():
         ),
         {"R3_PRUNE_BEFORE_SAVE"},
     ))
-    # R3: the explicit prefix is a leading substring but not the structural one.
-    # `cargo-rmw-distros-` sweeps every distro's namespace, not this lane's.
     out.append((
         "R3 explicit prefix wider than the generation segment",
         _mut(clean, '" "cargo-rmw-distros-${{ matrix.distro }}-"', '" "cargo-rmw-distros-"'),
@@ -2263,10 +1955,6 @@ def _mutants():
              "          && true\n        uses: actions/cache/save@v4\n"),
         {"R3_PRUNE_BEFORE_SAVE", "R8_CLOSED_CONJUNCTION"},
     ))
-    # R3 + R8: the namespace gate back on the PRUNE, which is the shape this
-    # change removed. It left a namespace the policy does not name unpruned for
-    # ever, because nothing else ever deletes a cache entry a pull request keeps
-    # restoring.
     out.append((
         "R3 namespace gate back on the prune",
         _mut(clean, CROSS_PRUNE_IF, CROSS_PRUNE_IF + CROSS_NS_CLAUSE),
@@ -2312,7 +2000,6 @@ def _mutants():
         _mut(clean, "  CACHE_SAVE_ON_PULL_REQUEST: ${{ vars.CACHE_SAVE_ON_PULL_REQUEST }}\n", ""),
         {"R5_POLICY_DEFAULT"},
     ))
-    # R6 on both sides of the cross job, so R3's equality still holds.
     queue_ok = _mut(clean, CROSS_PRUNE_IF,
                     CROSS_PRUNE_IF.replace("          && github.event_name != 'merge_group'\n", ""))
     queue_ok = _mut(queue_ok, CROSS_SAVE_IF,
@@ -2323,19 +2010,14 @@ def _mutants():
         clean + "      - name: Report\n        run: echo done\n",
         {"R7_SAVE_IS_LAST"},
     ))
-    # R8: `|| true` appended to the prune AND the save. Every required substring
-    # is still there and R3's equality still holds -- the gate is simply off.
     or_true = _mut(clean, CROSS_PRUNE_IF,
                    CROSS_PRUNE_IF.replace(MAIN_ONLY_CLAUSE + "\n", MAIN_ONLY_CLAUSE + " || true\n"))
     or_true = _mut(or_true, CROSS_SAVE_IF,
                    CROSS_SAVE_IF.replace(MAIN_ONLY_CLAUSE + "\n", MAIN_ONLY_CLAUSE + " || true\n"))
     out.append(("R8 || true appended to both gates", or_true, {"R8_CLOSED_CONJUNCTION"}))
-    # R8: an unknown conjunct, added to both sides so nothing else fires.
     unknown = _mut(clean, CROSS_PRUNE_IF, CROSS_PRUNE_IF + "          && success()\n")
     unknown = _mut(unknown, CROSS_SAVE_IF, CROSS_SAVE_IF + "          && success()\n")
     out.append(("R8 an unknown conjunct", unknown, {"R8_CLOSED_CONJUNCTION"}))
-    # R8, the passing side: a complete conjunction in a different ORDER is fine,
-    # so the rule is about membership and not about the text of one file.
     reordered = _mut(
         clean, CROSS_PRUNE_IF,
         "          github.event_name != 'merge_group'\n"
@@ -2349,8 +2031,6 @@ def _mutants():
         "          && steps.present.outputs.present == 'true'\n",
     )
     out.append(("R8 a reordered but complete conjunction passes", reordered, set()))
-    # R8: the `code` routing conjunct on both gates is a member of the set, and
-    # the same conjunct with its literal flipped is not.
     routed = _mut(clean, CROSS_PRUNE_IF,
                   CROSS_PRUNE_IF + "          && " + SELECTION_CODE_CLAUSE + "\n")
     routed = _mut(routed, CROSS_SAVE_IF,
@@ -2360,8 +2040,6 @@ def _mutants():
     inverted = _mut(clean, CROSS_PRUNE_IF, CROSS_PRUNE_IF + "          && " + flipped + "\n")
     inverted = _mut(inverted, CROSS_SAVE_IF, CROSS_SAVE_IF + "          && " + flipped + "\n")
     out.append(("R8 the code routing conjunct inverted", inverted, {"R8_CLOSED_CONJUNCTION"}))
-    # R9: the container lane without the install step. `gh` and `jq` are on
-    # every hosted image and on none of the ros: images.
     install_step = (
         "      - name: Install the cache prune tools (gh, jq)\n"
         "        if: >-\n"
@@ -2382,7 +2060,6 @@ def _mutants():
              "        run: apt-get install -y gh jq\n"),
         {"R9_CONTAINER_TOOLS"},
     ))
-    # R10: the policy shadowed on a job, and on a step.
     out.append((
         "R10 job-level policy override",
         _mut(clean,
@@ -2406,8 +2083,6 @@ def _mutants():
              "${{ hashFiles('**/Cargo.lock') }}\""),
         {"R10_NO_LOCAL_POLICY_OVERRIDE"},
     ))
-    # TOOL_CACHE: the same lockhash-free key over a cargo target directory. That
-    # key has no generation to prune by, so the archive would accumulate.
     out.append((
         "TOOL_CACHE a lockhash-free key over target/",
         _mut(clean,
@@ -2419,8 +2094,6 @@ def _mutants():
              "          key: cargo-machete-bin-${{ runner.os }}-v0.9.2\n"),
         {"TOOL_CACHE"},
     ))
-    # TOOL_CACHE: the tarball cache's key over another directory under ~/.cache,
-    # which nothing prunes either.
     out.append((
         "TOOL_CACHE a lockhash-free key over another ~/.cache directory",
         _mut(clean,
@@ -2430,7 +2103,6 @@ def _mutants():
              "          path: ~/.cache\n"),
         {"TOOL_CACHE"},
     ))
-    # TOOL_CACHE: a key written by hand, which a moved pin keeps.
     out.append((
         "TOOL_CACHE the git dependency cache under a constant key",
         _mut(clean,
@@ -2438,7 +2110,6 @@ def _mutants():
              "          key: cargo-git-db-v1\n", total=2, occurrence=2),
         {"TOOL_CACHE"},
     ))
-    # TOOL_CACHE: the key output of a step that runs another script.
     out.append((
         "TOOL_CACHE the git dependency cache under another script's key",
         _mut(clean,
@@ -2446,7 +2117,6 @@ def _mutants():
              "        run: ./tools/scripts/other.sh key >> \"$GITHUB_OUTPUT\"\n"),
         {"TOOL_CACHE"},
     ))
-    # TOOL_CACHE: a key step that can be skipped, or fail unseen, leaves no key.
     for what, line in (
         ("can be skipped", "        if: false\n"),
         ("may fail", "        continue-on-error: true\n"),
@@ -2458,8 +2128,6 @@ def _mutants():
                  "        id: git-deps-key\n" + line),
             {"TOOL_CACHE"},
         ))
-    # TOOL_CACHE: the clones' key over all of ~/.cargo/git, whose checkouts
-    # nothing prunes.
     out.append((
         "TOOL_CACHE a lockhash-free key over all of ~/.cargo/git",
         _mut(clean,
@@ -2469,7 +2137,6 @@ def _mutants():
              "          path: ~/.cargo/git\n"),
         {"TOOL_CACHE"},
     ))
-    # TOOL_CACHE: the tarball cache's save without its merge-queue test.
     out.append((
         "TOOL_CACHE the tarball cache saved from the merge queue",
         _mut(clean,
@@ -2478,8 +2145,6 @@ def _mutants():
              "          steps.cache-restore-tool-tarballs.outputs.cache-hit != 'true'\n"),
         {"TOOL_CACHE"},
     ))
-    # R3: the save no longer asks whether the prune actually pruned. A run
-    # behind the default-branch tip then skips the prune and uploads anyway.
     out.append((
         "R3 save without the prune's proceed conjunct",
         _mut(clean,
@@ -2490,8 +2155,6 @@ def _mutants():
              "env.CACHE_SAVE_NAMESPACES), format(' {0} ', runner.os)))\n"),
         {"R3_PRUNE_BEFORE_SAVE"},
     ))
-    # R3: the prune drops the id the save's conjunct names, so `proceed` reads
-    # empty and every save is skipped in silence.
     out.append((
         "R3 prune without the id the save reads",
         _mut(clean,
@@ -2499,7 +2162,6 @@ def _mutants():
              "      - name: Prune the cache namespace, Linux shard\n"),
         {"R3_PRUNE_BEFORE_SAVE"},
     ))
-    # R11: the unscoped key reachable from a pull request, three ways.
     out.append((
         "R11 the job condition removed",
         _mut(clean,
@@ -2524,8 +2186,6 @@ def _mutants():
              "    if: github.event_name != 'merge_group'\n"),
         {"R11_UNSCOPED_KEY_NEVER_ON_PULL_REQUEST"},
     ))
-    # Removing every save leaves five prune steps guarding nothing, so this
-    # mutation necessarily trips R3 beside NO_SAVE_STEPS.
     out.append((
         "NO_SAVE_STEPS every save removed",
         _drop_all_save_steps(clean),
@@ -2537,8 +2197,6 @@ def _mutants():
              total=9, occurrence=1),
         None,
     ))
-    # TIMINGS_REPORTS: the reports must leave the target directory before any
-    # trim, prune or save, through the one collect script, and no build after.
     trim = (
         "      - name: Trim the units this run did not use\n"
         "        run: bash tools/scripts/ci_cache_trim_target.sh trim target\n\n"
@@ -2624,8 +2282,6 @@ def _mutants():
              "    steps:\n"),
         {"TIMINGS_REPORTS"},
     ))
-    # The near miss: the flag through a step `env` counts as passing it, so the
-    # job stays clean with its steps in place.
     out.append((
         "TIMINGS --timings through a step env passes",
         _mut(clean, "      - name: Build and test\n        run: |\n"
@@ -2634,7 +2290,6 @@ def _mutants():
              "        run: |\n          ./tools/scripts/ci_test_shard.sh cerulion_core 0 4\n"),
         set(),
     ))
-    # The restore-only workflow and its two structural failures.
     out.append(("restore-only workflow passes", RESTORE_ONLY_WORKFLOW, set()))
     out.append((
         "NO_COMBINED_CACHE_ACTION the combined action saves ungated",
@@ -2654,8 +2309,6 @@ def self_test():
     problems, stats = check_text("mem.yml", CLEAN_WORKFLOW)
     if problems:
         fails.append("clean workflow reported %d violation(s): %s" % (len(problems), problems))
-    # Guard against a fixture or reader that silently stopped seeing the steps:
-    # every rule below would pass vacuously on an empty step list.
     if stats != {"saves": 9, "prunes": 6, "policy": 1}:
         fails.append("clean workflow parsed to %r, expected 9 saves and 6 prunes" % (stats,))
 
@@ -2666,7 +2319,6 @@ def self_test():
     if stats != {"saves": 0, "prunes": 0, "policy": 0}:
         fails.append("restore-only workflow parsed to %r, expected no saves and no policy" % (stats,))
 
-    # Read-only Actions access is scoped to the job that proves queue reuse.
     lookup = (
         "  changes:\n    runs-on: ubuntu-latest\n    permissions:\n"
         "      contents: read\n      actions: read\n    steps:\n      - run: true\n"
@@ -2702,7 +2354,6 @@ def self_test():
                 % (name, sorted(got), sorted(expected), "\n    ".join(problems) or "(nothing)")
             )
 
-    # Usage half: a file with no jobs is a parse error, not a quiet pass.
     cases += 1
     try:
         check_text("mem.yml", "name: CI\npermissions:\n  contents: read\nenv:\n"
@@ -2722,9 +2373,6 @@ def self_test():
     return 0
 
 
-# ---------------------------------------------------------------------------
-# entry point
-# ---------------------------------------------------------------------------
 
 USAGE = (
     "usage: python3 tools/scripts/ci_cache_policy_check.py <workflow.yml|directory>...\n"
@@ -2733,11 +2381,6 @@ USAGE = (
 
 
 def expand(paths):
-    """Every argument that names a directory contributes its workflow files.
-
-    A directory is the form the Lint step uses, so a new workflow is covered the
-    day it lands rather than the day somebody remembers to add it to a list.
-    """
     out = []
     for path in paths:
         if os.path.isdir(path):
