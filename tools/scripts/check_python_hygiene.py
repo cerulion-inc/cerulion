@@ -32,7 +32,8 @@ def maintained(root):
             raise OSError(f"{scope}: restore the maintained Python source directory")
         for directory, dirs, files in os.walk(root / scope, onerror=unreadable):
             parent = Path(directory).relative_to(root)
-            dirs[:] = sorted(d for d in dirs if parent / d not in FROZEN and d not in CACHE)
+            generated = {"bx", "venv", "out"} if parent == Path("harness") else set()
+            dirs[:] = sorted(d for d in dirs if parent / d not in FROZEN and d not in CACHE | generated)
             for name in sorted(files):
                 if name.endswith((".py", ".pyi")):
                     yield parent / name
@@ -419,6 +420,11 @@ def self_test():
         init.write_text('__all__ = ["sample"]\n__all__.append("extra")\n', encoding="utf-8")
         expect(1, "dynamic exports", "declare exports statically")
         init.write_text('__all__ = ["sample"]\n', encoding="utf-8")
+        for generated in ("bx", "venv", "out"):
+            third_party = root / "harness" / generated / "dep.py"
+            third_party.parent.mkdir(parents=True, exist_ok=True)
+            third_party.write_text("try:\n    pass\nexcept:\n    pass\n", encoding="utf-8")
+        expect(0, "generated harness environments ignored", "bidirectional package exports")
         expect(2, "missing external tools", "--require-external-tools", "--require-external-tools")
     return 0
 

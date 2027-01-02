@@ -251,6 +251,64 @@ SHELL_QUOTED = re.compile(r"""\\.|"(?:\\.|[^"\\])*"|\$'(?:\\.|[^'\\])*'|'[^']*'"
 SHELL_PREFIX = re.compile(r"^(?:(?:if|then|elif|else|do|while|until|!|\{)\s+)+")
 SHELL_TEST = re.compile(r"^(?:\[\[?|test)\s+")
 SHELL_FOR = re.compile(rf"^for\s+({SHELL_NAME})\s+in\s+(.*)")
+SHELL_NONZERO_EXIT = re.compile(r"^exit\s+[1-9][0-9]*$")
+SHELL_ASSIGN = re.compile(rf"^({SHELL_NAME})=")
+SHELL_COND_HEAD = re.compile(r"^(?:if|elif|while|until)\s+")
+SHELL_SEP = re.compile(r"\s*(;;|&&|\|\||[;|&)])")
+
+
+def shell_test_args(active):
+    if not SHELL_TEST.match(active):
+        return None
+    try:
+        head, *args = shlex.split(active)
+    except ValueError:
+        return None
+    if head in ("[", "[["):
+        end = "]" if head == "[" else "]]"
+        if not args or args.pop() != end:
+            return None
+    if head != "[[" and args[:1] == ["!"]:
+        args = args[1:]
+    return head, args
+
+
+def shell_block_end(items, index, opener, closer):
+    depth = 1
+    for j in range(index + 1, len(items)):
+        head = items[j][0].split(None, 1)[0] if items[j][0] else ""
+        if head == opener:
+            depth += 1
+        elif head == closer:
+            depth -= 1
+            if depth == 0:
+                return j
+    return len(items)
+
+
+def shell_or_chain_end(items, index):
+    depth = 0
+    for j in range(index + 1, len(items)):
+        raw, sep = items[j]
+        stripped = raw.strip()
+        if stripped.startswith("{"):
+            depth += 1
+        if stripped == "}" or stripped.endswith("}"):
+            depth = max(0, depth - 1)
+        if depth == 0 and sep not in ("||", "&&"):
+            return j + 1
+    return len(items)
+
+
+def shell_effects(items, start, end):
+    exits, assigned = False, set()
+    for raw, _ in items[start:end]:
+        command = SHELL_PREFIX.sub("", raw).strip()
+        if SHELL_NONZERO_EXIT.fullmatch(command):
+            exits = True
+        elif match := SHELL_ASSIGN.match(command):
+            assigned.add(match[1])
+    return exits, assigned
 
 
 def tested_results(script, sources):
@@ -270,7 +328,46 @@ def tested_results(script, sources):
         script = script[:left] + " " * (right - left) + script[right:]
     for left, right in sorted(lexer.substitutions, reverse=True):
         script = script[:left] + " " * (right - left) + script[right:]
+    spans = sorted(lexer.commands)
+    items = []
+    for index, (left, right) in enumerate(spans):
+        next_left = spans[index + 1][0] if index + 1 < len(spans) else len(script)
+        sep_match = SHELL_SEP.match(script[right:next_left])
+        sep = sep_match[1] if sep_match else ""
+        items.append((script[left:right].replace("\\\n", "").strip(), sep))
+
+    def branch_effects(index, raw, sep, errexit):
+        if re.match(r"^(?:if|elif)\s+", raw):
+            return shell_effects(items, index + 1, shell_block_end(items, index, "if", "fi"))
+        if re.match(r"^case\s+", raw):
+            return shell_effects(items, index + 1, shell_block_end(items, index, "case", "esac"))
+        if SHELL_COND_HEAD.match(raw):
+            return False, set()
+        if sep == "||":
+            return shell_effects(items, index + 1, shell_or_chain_end(items, index))
+        if sep in ("", ";") and errexit:
+            return True, set()
+        return False, set()
+
+    def checked_vars(active):
+        parsed = shell_test_args(active)
+        if parsed is None:
+            return set()
+        head, args = parsed
+        found = set()
+        if len(args) == 2 and args[0] in ("-n", "-z"):
+            found.update(m[1] or m[2] for m in SHELL_VAR.finditer(args[1]))
+        elif head == "[[" or len(args) == 3:
+            for i, op in enumerate(args[1:-1], 1):
+                if op in ("=", "==", "!="):
+                    found.update(m[1] or m[2] for m in SHELL_VAR.finditer(args[i - 1]))
+                    found.update(m[1] or m[2] for m in SHELL_VAR.finditer(args[i + 1]))
+        return found
+
     loops = []
+    errexit = True
+    checks = []
+    failing_vars = {}
 
     def dependencies(text):
         loop_inputs = dict(loops)
@@ -281,36 +378,43 @@ def tested_results(script, sources):
             elif name in sources:
                 yield sources[name]
 
-    for left, right in sorted(lexer.commands):
-        command = script[left:right].replace("\\\n", "").strip()
-        command = SHELL_PREFIX.sub("", command)
+    for index, (raw, sep) in enumerate(items):
+        command = SHELL_PREFIX.sub("", raw)
         if command == "done" and loops:
             loops.pop()
+            continue
+        if re.fullmatch(r"set\s+(?:\+e|\+o\s+errexit)", command):
+            errexit = False
+            continue
+        if re.fullmatch(r"set\s+(?:-[a-zA-Z]*e[a-zA-Z]*|-o\s+errexit)", command):
+            errexit = True
             continue
         active = SHELL_QUOTED.sub(
             lambda match: re.sub(r"\\.", " ", match[0]) if match[0].startswith('"') else "''", command
         )
         if match := SHELL_FOR.match(active):
             loops.append((match[1], set(dependencies(match[2]))))
-        elif SHELL_TEST.match(active):
-            try:
-                head, *args = shlex.split(active)
-            except ValueError:
-                continue
-            if head in ("[", "[["):
-                end = "]" if head == "[" else "]]"
-                if not args or args.pop() != end:
-                    continue
-            if head != "[[" and args[:1] == ["!"]:
-                args = args[1:]
-            if head != "[[" and len(args) != 3:
-                continue
-            for i, op in enumerate(args[1:-1], 1):
-                if op in ("=", "==", "!="):
-                    yield from dependencies(args[i - 1])
-                    yield from dependencies(args[i + 1])
+            continue
+        exits, assigned = branch_effects(index, raw, sep, errexit)
+        if exits:
+            for var in checked_vars(active):
+                failing_vars[var] = max(failing_vars.get(var, -1), index)
+        deps = set()
+        if parsed := shell_test_args(active):
+            head, args = parsed
+            if head == "[[" or len(args) == 3:
+                for i, op in enumerate(args[1:-1], 1):
+                    if op in ("=", "==", "!="):
+                        deps.update(dependencies(args[i - 1]))
+                        deps.update(dependencies(args[i + 1]))
         elif match := re.match(r"case\s+(.+?)\s+in(?:\s|$)", active):
-            yield from dependencies(match[1])
+            deps.update(dependencies(match[1]))
+        if deps:
+            checks.append((index, deps, exits, assigned))
+
+    for index, deps, exits, assigned in checks:
+        if exits or any(failing_vars.get(var, -1) > index for var in assigned):
+            yield from deps
 
 
 def unchecked_results(job, needs, workflow):
@@ -599,6 +703,21 @@ def self_test():
          0, "checked 1 workflow"),
         ("fan-in case result comparison", missing_extra +
          '          case "$LINT_CLIPPY_EXTRA" in success) ;; *) exit 1 ;; esac\n',
+         0, "checked 1 workflow"),
+        *((f"fan-in non-failing check: {label}", missing_extra + body, 1, extra_fixture)
+          for label, body in (
+              ("warning-only if", '          if [ "$LINT_CLIPPY_EXTRA" != success ]; then echo failed; fi\n'),
+              ("exit zero if", '          if [ "$LINT_CLIPPY_EXTRA" != success ]; then exit 0; fi\n'),
+              ("unchecked accumulator", '          if [ "$LINT_CLIPPY_EXTRA" != success ]; then bad="x"; fi\n'),
+              ("warning-only or", '          [ "$LINT_CLIPPY_EXTRA" = success ] || echo failed\n'),
+              ("true fallback", '          [ "$LINT_CLIPPY_EXTRA" = success ] || true\n'),
+              ("and list", '          test "$LINT_CLIPPY_EXTRA" = success && echo ok\n          echo done\n'),
+              ("warning-only case", '          case "$LINT_CLIPPY_EXTRA" in success) ;; *) echo failed ;; esac\n'),
+              ("errexit disabled", '          set +e\n          test "$LINT_CLIPPY_EXTRA" = success\n'),
+          )),
+        ("fan-in accumulator fails step", missing_extra +
+         '          if [ "$LINT_CLIPPY_EXTRA" != success ]; then bad="$bad extra"; fi\n'
+         '          if [ -n "$bad" ]; then echo failed; exit 1; fi\n',
          0, "checked 1 workflow"),
         ("fan-in stderr echo", valid_fan_in.replace("            exit 1", '            echo "failed" >&2\n'
          "            exit 1"), 0, "checked 1 workflow"),

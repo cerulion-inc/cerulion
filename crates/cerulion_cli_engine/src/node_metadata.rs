@@ -203,6 +203,14 @@ pub fn parse_node_metadata(node_dir: &Path) -> CliResult<NodeMetadata> {
 /// `Ok(Some(metadata))` if a `#[cerulion_node]` struct is found,
 /// `Ok(None)` if not, `Err` if syn-parse fails.
 fn try_parse_macro_node(source: &str, node_type: &str) -> CliResult<Option<NodeMetadata>> {
+    try_parse_macro_node_inner(source, node_type, false)
+}
+
+fn try_parse_macro_node_inner(
+    source: &str,
+    node_type: &str,
+    strict_triggers: bool,
+) -> CliResult<Option<NodeMetadata>> {
     let file = match syn::parse_file(source) {
         Ok(f) => f,
         Err(e) => {
@@ -627,8 +635,18 @@ fn try_parse_macro_node(source: &str, node_type: &str) -> CliResult<Option<NodeM
         }
     }
 
-    let attrs = MacroTriggerAttrs::read(macro_attr, node_type)?;
-    let policy = attrs.policy(node_type, &inputs)?;
+    let (attrs, attr_error) = MacroTriggerAttrs::parse(macro_attr, node_type);
+    if strict_triggers {
+        if let Some(err) = attr_error {
+            return Err(err);
+        }
+    }
+    let (policy, policy_error) = attrs.resolve_policy(node_type, &inputs);
+    if strict_triggers {
+        if let Some(err) = policy_error {
+            return Err(err);
+        }
+    }
     // The macro refuses `consume = latest` on any input of a Sync node.
     if matches!(
         policy,
@@ -2419,18 +2437,25 @@ struct MacroTriggerAttrs {
 }
 
 impl MacroTriggerAttrs {
-    fn read(attr: Option<&syn::Attribute>, node_type: &str) -> CliResult<Self> {
+    fn parse(attr: Option<&syn::Attribute>, node_type: &str) -> (Self, Option<CliError>) {
         let mut values = Self::default();
         let Some(attr) = attr.filter(|attr| matches!(attr.meta, syn::Meta::List(_))) else {
-            return Ok(values);
+            return (values, None);
         };
         let invalid =
             |message: &str| CliError::Validation(format!("node `{node_type}`: {message}"));
-        let args = attr
-            .parse_args_with(
-                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
-            )
-            .map_err(|e| invalid(&e.to_string()))?;
+        let mut first_error: Option<CliError> = None;
+        let mut note_error = |message: &str| {
+            if first_error.is_none() {
+                first_error = Some(invalid(message));
+            }
+        };
+        let args = match attr.parse_args_with(
+            syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+        ) {
+            Ok(args) => args,
+            Err(e) => return (values, Some(invalid(&e.to_string()))),
+        };
         for arg in args {
             let Some(key) = arg.path().get_ident() else {
                 continue;
@@ -2443,7 +2468,8 @@ impl MacroTriggerAttrs {
                 "tick_within_ms" => &mut values.tick_within,
                 "unbounded_sync" | "external" => {
                     if !matches!(arg, syn::Meta::Path(_)) {
-                        return Err(invalid(&format!("`{key}` must be a bare flag")));
+                        note_error(&format!("`{key}` must be a bare flag"));
+                        continue;
                     }
                     if key == "unbounded_sync" {
                         values.unbounded = true;
@@ -2455,20 +2481,21 @@ impl MacroTriggerAttrs {
                 _ => continue,
             };
             let syn::Meta::NameValue(arg) = arg else {
-                return Err(invalid(&format!("`{key}` requires an integer")));
+                note_error(&format!("`{key}` requires an integer"));
+                continue;
             };
             let syn::Expr::Lit(syn::ExprLit {
                 lit: syn::Lit::Int(literal),
                 ..
             }) = arg.value
             else {
-                return Err(invalid(&format!("`{key}` requires an integer")));
+                note_error(&format!("`{key}` requires an integer"));
+                continue;
             };
-            *slot = Some(
-                literal
-                    .base10_parse()
-                    .map_err(|e| invalid(&format!("`{key}`: {e}")))?,
-            );
+            match literal.base10_parse() {
+                Ok(parsed) => *slot = Some(parsed),
+                Err(e) => note_error(&format!("`{key}`: {e}")),
+            }
         }
         for (key, value) in [
             ("period_ms", values.period),
@@ -2477,48 +2504,50 @@ impl MacroTriggerAttrs {
             ("tick_within_ms", values.tick_within),
         ] {
             if value == Some(0) {
-                return Err(invalid(&format!("`{key}` must be > 0")));
+                note_error(&format!("`{key}` must be > 0"));
             }
         }
         if values.throttle.is_some() && values.period.is_some() {
-            return Err(invalid("`throttle_ms` cannot be combined with `period_ms`"));
+            note_error("`throttle_ms` cannot be combined with `period_ms`");
         }
-        Ok(values)
+        (values, first_error)
     }
 
-    fn policy(&self, node_type: &str, inputs: &[PortDef]) -> CliResult<Option<MacroPolicy>> {
+    fn resolve_policy(
+        &self,
+        node_type: &str,
+        inputs: &[PortDef],
+    ) -> (Option<MacroPolicy>, Option<CliError>) {
         let mut triggers = inputs.iter().filter(|input| input.trigger);
         let (first, multiple) = (triggers.next(), triggers.next().is_some());
         let invalid =
             |message: &str| CliError::Validation(format!("node `{node_type}`: {message}"));
         let sync = self.window.is_some() || self.unbounded;
-        if first.is_some() && (self.period.is_some() || self.external) {
-            return Err(invalid(
+        let error = if first.is_some() && (self.period.is_some() || self.external) {
+            Some(invalid(
                 "cannot combine `#[input(trigger)]` with `period_ms` or `external`",
-            ));
-        }
-        if self.window.is_some() && self.unbounded {
-            return Err(invalid(
+            ))
+        } else if self.window.is_some() && self.unbounded {
+            Some(invalid(
                 "cannot specify both `sync_window_ms` and `unbounded_sync`",
-            ));
-        }
-        if [self.period.is_some(), self.external, sync]
+            ))
+        } else if [self.period.is_some(), self.external, sync]
             .into_iter()
             .filter(|set| *set)
             .count()
             > 1
         {
-            return Err(invalid("only one of `period_ms`, `sync_window_ms`, `unbounded_sync`, or `external` can be specified"));
-        }
-        if sync && first.is_none() {
-            return Err(invalid("sync requires trigger inputs"));
-        }
-        if multiple && !sync {
-            return Err(invalid(
+            Some(invalid("only one of `period_ms`, `sync_window_ms`, `unbounded_sync`, or `external` can be specified"))
+        } else if sync && first.is_none() {
+            Some(invalid("sync requires trigger inputs"))
+        } else if multiple && !sync {
+            Some(invalid(
                 "multiple trigger inputs require `sync_window_ms` or `unbounded_sync`",
-            ));
-        }
-        Ok(if let Some(period_ms) = self.period {
+            ))
+        } else {
+            None
+        };
+        let policy = if let Some(period_ms) = self.period {
             Some(MacroPolicy::Period { period_ms })
         } else if let Some(window_ms) = self.window {
             Some(MacroPolicy::Sync { window_ms })
@@ -2526,11 +2555,14 @@ impl MacroTriggerAttrs {
             Some(MacroPolicy::UnboundedSync)
         } else if self.external {
             Some(MacroPolicy::External)
+        } else if multiple {
+            None
         } else {
             first.map(|input| MacroPolicy::DataTrigger {
                 input_name: input.name.clone(),
             })
-        })
+        };
+        (policy, error)
     }
 }
 
@@ -2556,7 +2588,7 @@ mod tests {
     fn macro_policy_inference_matches_canonical_trigger_rules() {
         for (attrs, fields, expected) in trigger_cases::CASES {
             let source = format!("#[cerulion_node({attrs})] struct PolicyProbe {{ {fields} }}");
-            let actual = match try_parse_macro_node(&source, "policy_probe") {
+            let actual = match try_parse_macro_node_inner(&source, "policy_probe", true) {
                 Ok(Some(metadata)) => match metadata.policy {
                     Some(MacroPolicy::Period { period_ms }) => format!("period:{period_ms}"),
                     Some(MacroPolicy::Sync { window_ms }) => format!("sync:{window_ms}"),
@@ -2570,6 +2602,36 @@ mod tests {
             };
             assert_eq!(&actual, expected, "{source}");
         }
+    }
+
+    #[test]
+    fn permissive_macro_metadata_scan_preserves_ports_for_in_progress_nodes() {
+        let two_triggers = r#"
+#[cerulion_node]
+struct Join {
+    #[input(trigger)]
+    a: Vector3,
+    #[input(trigger)]
+    b: Vector3,
+    #[output]
+    out: Vector3,
+}
+"#;
+        let join = try_parse_macro_node(two_triggers, "join").unwrap().unwrap();
+        assert_eq!(join.policy, None);
+        assert_eq!(join.inputs.len(), 2);
+        assert_eq!(join.outputs.len(), 1);
+
+        let mixed = r#"
+#[cerulion_node(period_ms = 10)]
+struct Sink {
+    #[input(trigger)]
+    frame: Vector3,
+}
+"#;
+        let sink = try_parse_macro_node(mixed, "sink").unwrap().unwrap();
+        assert_eq!(sink.policy, Some(MacroPolicy::Period { period_ms: 10 }));
+        assert_eq!(sink.inputs.len(), 1);
     }
 
     #[test]

@@ -419,6 +419,11 @@ def contract_selftest():
             print(f"verdict fixture: {message}: exit {code}")
 
         assert_run([], 2, "python3 is required")
+        old_python = root / "python3"
+        old_python.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        old_python.chmod(0o755)
+        assert_run([], 2, "Python 3.11 or newer is required")
+        old_python.unlink()
         (root / "python3").symlink_to(sys.executable)
         assert_run([], 2, "actionlint=2")
         assert_run(["red"], 1, "actionlint=2,failure=1")
@@ -448,6 +453,10 @@ def build_parser():
 
 
 def main(argv=None):
+    if sys.version_info < (3, 11):
+        version = ".".join(str(part) for part in sys.version_info[:3])
+        print(f"verdict: Python 3.11 or newer is required (found {version})", file=sys.stderr)
+        return 2
     args = build_parser().parse_args(argv)
     if args.contract_selftest:
         return contract_selftest()

@@ -611,6 +611,13 @@ def check(root):
 
 
 def self_test():
+    for parser in ("ruby", "bash"):
+        if not shutil.which(parser):
+            raise CannotRun(f"{parser}: install the required parser")
+    try:
+        import tomllib  # noqa: F401
+    except ImportError as exc:
+        raise CannotRun("tomllib: install Python 3.11 or newer") from exc
     guides = {
         "AGENTS.md": "# Guide\n\nSee [core CI shards](docs/internals/core-testing.md).\n",
         "CLAUDE.md": "@AGENTS.md\n",
