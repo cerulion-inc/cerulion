@@ -6,6 +6,7 @@ import importlib.util
 import os
 from pathlib import Path
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -26,6 +27,8 @@ def tracked_tests(harness):
 
 
 def run_tests(harness):
+    if hasattr(signal, "SIGHUP") and signal.getsignal(signal.SIGHUP) == signal.SIG_IGN:
+        signal.signal(signal.SIGHUP, signal.SIG_DFL)
     try:
         paths = tracked_tests(harness)
     except (OSError, subprocess.CalledProcessError) as error:
@@ -84,6 +87,9 @@ def self_test():
     cases = (
         ("documented invocation", "test_planted.py", "import sys\n" + baseline +
          "self.assertEqual((sys.flags.isolated, sys.flags.dont_write_bytecode), (1, 1))\n", 0, "Ran 1 test"),
+        ("restores sighup", "test_sighup.py", "import signal\n" + baseline +
+         "if hasattr(signal, 'SIGHUP'): self.assertNotEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)\n",
+         0, "Ran 1 test"),
         ("failing", "test_planted.py", baseline + "self.fail('planted failure')\n", 1, "planted failure"),
         ("empty", "test_empty.py", "# No tests here.\n", 1, "holding no test: test_empty.py"),
         ("import exits", "test_exit.py", "raise SystemExit(0)\n", 1, "cannot load test_exit.py"),
@@ -102,8 +108,11 @@ def self_test():
                 path.write_text(source, encoding="utf-8")
                 subprocess.run(["git", "add", "--", f"harness/{name}"], cwd=root, check=True)
             folder = harness if name is not None else root / "absent"
+            def ignore_sighup():
+                signal.signal(signal.SIGHUP, signal.SIG_IGN)
+            preexec = ignore_sighup if label == "restores sighup" and hasattr(signal, "SIGHUP") else None
             run = subprocess.run([*documented, "--harness-dir", str(folder)],
-                                 capture_output=True, text=True)
+                                 capture_output=True, text=True, preexec_fn=preexec)
             if run.returncode != expected or diagnostic not in run.stdout + run.stderr:
                 print(f"{label}: expected exit {expected}, got {run.returncode}\n{run.stdout}{run.stderr}",
                       file=sys.stderr)
